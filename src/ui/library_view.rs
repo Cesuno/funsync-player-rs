@@ -636,7 +636,7 @@ fn render_header_toolbar(
             .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 80)))
             .rounding(Rounding::same(7.0));
 
-            if ui.add(shuffle_btn).on_hover_text("Shuffle play random library video [S]").clicked() {
+            if ui.add_sized([120.0, 28.0], shuffle_btn).on_hover_text("Shuffle play random library video [S]").clicked() {
                 events.push(LibraryEvent::PlayRandom);
             }
         });
@@ -644,27 +644,41 @@ fn render_header_toolbar(
 
     ui.add_space(8.0);
 
-    // TIER 2: Search Box, Filter Chips, Sort Dropdown & View Mode with Wrapping (Zero Overlap)
+    // TIER 2: Search Box, Filter Chips, Sort Dropdown & View Mode with Wrapping (Zero Overlap & 26px Laser Alignment)
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
-        // Search input & clear button
-        ui.label(RichText::new("🔍").size(13.0));
-        let search_edit = egui::TextEdit::singleline(search_query)
-            .hint_text("Search library videos...")
-            .desired_width(150.0);
-        ui.add(search_edit);
-        if !search_query.is_empty() {
-            if ui.small_button("✕").on_hover_text("Clear search").clicked() {
-                search_query.clear();
-            }
-        }
+        // Search Capsule (26.0px height, rounded 13.0 matching pill buttons)
+        Frame::none()
+            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 25)))
+            .rounding(Rounding::same(13.0))
+            .inner_margin(Margin::symmetric(9.0, 4.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(RichText::new("🔍").size(11.0).color(Color32::from_rgb(140, 155, 175)));
+                    let search_edit = egui::TextEdit::singleline(search_query)
+                        .hint_text("Search videos...")
+                        .desired_width(135.0)
+                        .frame(false);
+                    ui.add(search_edit);
+                    if !search_query.is_empty() {
+                        if ui.add(egui::Button::new(RichText::new("✕").size(10.5).color(Color32::from_rgb(180, 195, 215))).frame(false))
+                            .on_hover_text("Clear search")
+                            .clicked()
+                        {
+                            search_query.clear();
+                        }
+                    }
+                });
+            });
 
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         ui.separator();
-        ui.add_space(4.0);
+        ui.add_space(2.0);
 
-        // Filter Pills
+        // Filter Pills (26.0px)
         if pill_button(ui, "⚡ Funscripts", *filter_only_scripts, COLOR_EMERALD).clicked() {
             *filter_only_scripts = !*filter_only_scripts;
             events.push(LibraryEvent::SetFilterOnlyScripts(*filter_only_scripts));
@@ -675,27 +689,41 @@ fn render_header_toolbar(
             events.push(LibraryEvent::SetFilterOnlyFavorites(*filter_only_favorites));
         }
 
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         ui.separator();
-        ui.add_space(4.0);
+        ui.add_space(2.0);
 
-        // Sort Options
+        // Sort Options (uniform 26.0px button matching pill/segmented style)
         let cur_sort = cfg.sort_by;
-        egui::ComboBox::from_id_salt("lib_sort_by_combo")
-            .selected_text(format!("↕ {}", cur_sort.display_name()))
-            .show_ui(ui, |ui| {
-                for &opt in &SortOption::ALL {
-                    if ui.selectable_label(cur_sort == opt, opt.display_name()).clicked() {
-                        events.push(LibraryEvent::SetSort(opt));
-                    }
+        let sort_btn = egui::Button::new(
+            RichText::new(format!("↕ {}", cur_sort.display_name()))
+                .color(Color32::from_rgb(200, 215, 235))
+                .strong()
+                .size(11.5),
+        )
+        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 25)))
+        .rounding(Rounding::same(6.0));
+
+        let sort_resp = ui.add_sized([0.0, 26.0], sort_btn);
+        let sort_popup_id = ui.id().with("lib_sort_popup");
+        if sort_resp.clicked() {
+            ui.memory_mut(|mem| mem.toggle_popup(sort_popup_id));
+        }
+        egui::popup_below_widget(ui, sort_popup_id, &sort_resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+            ui.set_min_width(140.0);
+            for &opt in &SortOption::ALL {
+                if ui.selectable_label(cur_sort == opt, opt.display_name()).clicked() {
+                    events.push(LibraryEvent::SetSort(opt));
                 }
-            });
+            }
+        });
 
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         ui.separator();
-        ui.add_space(4.0);
+        ui.add_space(2.0);
 
-        // Segmented View Mode Control
+        // Segmented View Mode Control (26.0px)
         let cur_view = cfg.view_mode;
         if segmented_button(ui, "⊞ Grid", cur_view == ViewMode::Grid).clicked() {
             events.push(LibraryEvent::SetViewMode(ViewMode::Grid));
@@ -722,25 +750,25 @@ fn render_grid(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let scrollbar_margin = 12.0_f32;
+            let scrollbar_margin = 14.0_f32;
             let available_width = (ui.available_width() - scrollbar_margin).max(220.0);
 
             let min_card_width = 180.0_f32;
             let spacing = 12.0_f32;
-            let card_padding = 12.0_f32; // 6.0 left + 6.0 right inside card
+            let card_pad = 6.0_f32; // 6.0 left + 6.0 right inside card
 
             let cols = (((available_width + spacing) / (min_card_width + spacing)).floor() as usize).clamp(2, 8);
-            let outer_card_width = ((available_width - (cols as f32 - 1.0) * spacing) / cols as f32).max(min_card_width);
-            let inner_card_width = outer_card_width - card_padding;
+            let outer_card_width = ((available_width - (cols as f32 - 1.0) * spacing) / cols as f32).floor().max(min_card_width);
+            let inner_card_width = outer_card_width - card_pad * 2.0;
 
             // Pure 16:9 aspect ratio thumbnail height
             let img_height = (inner_card_width * 9.0 / 16.0).round();
-            let card_height = img_height + 72.0;
+            let card_height = img_height + 76.0;
 
             let mut any_card_hovered = false;
 
             for chunk in items.chunks(cols) {
-                ui.horizontal(|ui| {
+                ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
                     for item in chunk {
                         thumbnails.ensure_thumbnails(ctx, &item.video_path, item.duration_secs);
@@ -754,6 +782,7 @@ fn render_grid(
                             inner_card_width,
                             card_height,
                             img_height,
+                            card_pad,
                             cfg,
                             thumbnails,
                             events,
@@ -782,6 +811,7 @@ fn render_grid_card(
     inner_card_width: f32,
     card_height: f32,
     img_height: f32,
+    pad: f32,
     cfg: &AppConfig,
     thumbnails: &Arc<ThumbnailManager>,
     events: &mut Vec<LibraryEvent>,
@@ -819,6 +849,30 @@ fn render_grid_card(
     ui.painter().rect_filled(card_rect, 8.0, card_bg);
     ui.painter().rect_stroke(card_rect, 8.0, card_stroke);
 
+    let mut clicked_inner = false;
+
+    // Fixed Geometric Coordinate Slots relative to card_rect.min
+    let poster_rect = Rect::from_min_size(
+        Pos2::new(card_rect.min.x + pad, card_rect.min.y + pad),
+        Vec2::new(inner_card_width, img_height),
+    );
+
+    let title_rect = Rect::from_min_size(
+        Pos2::new(card_rect.min.x + pad, poster_rect.max.y + 5.0),
+        Vec2::new(inner_card_width, 16.0),
+    );
+
+    let meta_rect = Rect::from_min_size(
+        Pos2::new(card_rect.min.x + pad, poster_rect.max.y + 24.0),
+        Vec2::new(inner_card_width, 14.0),
+    );
+
+    let buttons_rect = Rect::from_min_size(
+        Pos2::new(card_rect.min.x + pad, poster_rect.max.y + 42.0),
+        Vec2::new(inner_card_width, 22.0),
+    );
+
+    // 1. Poster Rendering
     let hover_elapsed = if is_this_hovered {
         state
             .hovered_video
@@ -836,122 +890,123 @@ fn render_grid_card(
         thumbnails.get_poster_texture(ctx, &item.video_path)
     };
 
-    let inner_rect = card_rect.shrink(6.0);
-    let mut clicked_inner = false;
+    if let Some(texture) = tex {
+        ui.painter().image(
+            texture.id(),
+            poster_rect,
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        ui.painter().rect_filled(poster_rect, 4.0, Color32::from_rgb(22, 28, 42));
+        ui.painter().text(
+            poster_rect.center(),
+            Align2::CENTER_CENTER,
+            "🎬",
+            FontId::proportional(22.0),
+            Color32::from_rgb(80, 95, 120),
+        );
+    }
 
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |inner_ui| {
-        inner_ui.with_layout(Layout::top_down(Align::Min), |ui| {
-            // 1. 16:9 Thumbnail Poster Rect
-            let img_size = Vec2::new(inner_card_width, img_height);
-            let (poster_rect, poster_resp) = ui.allocate_exact_size(img_size, Sense::click());
+    // Capability Badges (Top-Left of Poster)
+    let mut badge_x = poster_rect.min.x + 5.0;
+    let badge_y = poster_rect.min.y + 5.0;
+    let badge_h = 15.0;
+    if item.available_funscripts.len() > 1 {
+        let badge_txt = format!("⚡ {} Scripts", item.available_funscripts.len());
+        let b_w = 68.0;
+        let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
+        ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(16, 185, 129, 220));
+        ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, badge_txt, FontId::proportional(9.0), Color32::WHITE);
+        badge_x += b_w + 4.0;
+    } else if item.primary_funscript.is_some() {
+        let b_w = 54.0;
+        let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
+        ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(16, 185, 129, 220));
+        ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "⚡ Script", FontId::proportional(9.0), Color32::WHITE);
+        badge_x += b_w + 4.0;
+    }
+    if item.edge_funscript.is_some() {
+        let b_w = 34.0;
+        let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
+        ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(245, 158, 11, 220));
+        ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "Edge", FontId::proportional(9.0), Color32::WHITE);
+        badge_x += b_w + 4.0;
+    }
+    if item.gush_funscript.is_some() {
+        let b_w = 34.0;
+        let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
+        ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(244, 63, 94, 220));
+        ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "Gush", FontId::proportional(9.0), Color32::WHITE);
+    }
 
-            if let Some(texture) = tex {
-                ui.painter().image(
-                    texture.id(),
-                    poster_rect,
-                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else {
-                ui.painter().rect_filled(poster_rect, 4.0, Color32::from_rgb(22, 28, 42));
-                ui.painter().text(
-                    poster_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "🎬",
-                    FontId::proportional(22.0),
-                    Color32::from_rgb(80, 95, 120),
-                );
-            }
+    // Duration Pill (Bottom-Right of Poster)
+    if let Some(dur) = item.duration_secs {
+        let dur_str = format_time(dur);
+        let dur_w = if dur >= 3600.0 { 54.0 } else { 38.0 };
+        let dur_h = 16.0;
+        let dur_rect = Rect::from_min_max(
+            Pos2::new(poster_rect.max.x - dur_w - 5.0, poster_rect.max.y - dur_h - 4.0),
+            Pos2::new(poster_rect.max.x - 5.0, poster_rect.max.y - 4.0),
+        );
+        ui.painter().rect_filled(dur_rect, 3.0, Color32::from_black_alpha(210));
+        ui.painter().text(
+            dur_rect.center(),
+            Align2::CENTER_CENTER,
+            dur_str,
+            FontId::monospace(9.5),
+            Color32::WHITE,
+        );
+    }
 
-            // Capability Badges (Top-Left of Poster)
-            let mut badge_x = poster_rect.min.x + 5.0;
-            let badge_y = poster_rect.min.y + 5.0;
-            let badge_h = 15.0;
-            if item.available_funscripts.len() > 1 {
-                let badge_txt = format!("⚡ {} Scripts", item.available_funscripts.len());
-                let b_w = 68.0;
-                let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
-                ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(16, 185, 129, 220));
-                ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, badge_txt, FontId::proportional(9.0), Color32::WHITE);
-                badge_x += b_w + 4.0;
-            } else if item.primary_funscript.is_some() {
-                let b_w = 54.0;
-                let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
-                ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(16, 185, 129, 220));
-                ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "⚡ Script", FontId::proportional(9.0), Color32::WHITE);
-                badge_x += b_w + 4.0;
-            }
-            if item.edge_funscript.is_some() {
-                let b_w = 34.0;
-                let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
-                ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(245, 158, 11, 220));
-                ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "Edge", FontId::proportional(9.0), Color32::WHITE);
-                badge_x += b_w + 4.0;
-            }
-            if item.gush_funscript.is_some() {
-                let b_w = 34.0;
-                let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
-                ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(244, 63, 94, 220));
-                ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "Gush", FontId::proportional(9.0), Color32::WHITE);
-            }
+    // Interactive Favorite Star (Top-Right of Poster)
+    let star_rect = Rect::from_min_size(Pos2::new(poster_rect.max.x - 24.0, poster_rect.min.y + 4.0), Vec2::new(20.0, 20.0));
+    let star_resp = ui.interact(star_rect, ui.id().with(("fav_star", &item.video_path)), Sense::click());
+    let star_icon = if is_fav { "★" } else { "☆" };
+    let star_col = if is_fav { Color32::GOLD } else { Color32::from_rgba_unmultiplied(255, 255, 255, 180) };
+    if is_fav || is_this_hovered {
+        ui.painter().rect_filled(star_rect, 3.0, Color32::from_black_alpha(160));
+        ui.painter().text(star_rect.center(), Align2::CENTER_CENTER, star_icon, FontId::proportional(13.0), star_col);
+    }
+    if star_resp.clicked() {
+        clicked_inner = true;
+        events.push(LibraryEvent::ToggleFavorite(item.video_path.clone()));
+    }
 
-            // Duration Pill (Bottom-Right of Poster, dynamic width so long timestamps never bleed)
-            if let Some(dur) = item.duration_secs {
-                let dur_str = format_time(dur);
-                let dur_w = if dur >= 3600.0 { 54.0 } else { 38.0 };
-                let dur_h = 16.0;
-                let dur_rect = Rect::from_min_max(
-                    Pos2::new(poster_rect.max.x - dur_w - 5.0, poster_rect.max.y - dur_h - 4.0),
-                    Pos2::new(poster_rect.max.x - 5.0, poster_rect.max.y - 4.0),
-                );
-                ui.painter().rect_filled(dur_rect, 3.0, Color32::from_black_alpha(210));
-                ui.painter().text(
-                    dur_rect.center(),
-                    Align2::CENTER_CENTER,
-                    dur_str,
-                    FontId::monospace(9.5),
-                    Color32::WHITE,
-                );
-            }
+    // Play Overlay on Hover
+    if is_this_hovered {
+        ui.painter().rect_filled(poster_rect, 4.0, Color32::from_black_alpha(70));
+        let circle_center = poster_rect.center();
+        ui.painter().circle_filled(circle_center, 18.0, Color32::from_rgba_unmultiplied(2, 132, 199, 230));
+        ui.painter().circle_stroke(circle_center, 18.0, Stroke::new(1.5_f32, COLOR_CYAN));
+        ui.painter().text(circle_center, Align2::CENTER_CENTER, "▶", FontId::proportional(14.0), Color32::WHITE);
+    }
 
-            // Interactive Favorite Star (Top-Right of Poster)
-            let star_rect = Rect::from_min_size(Pos2::new(poster_rect.max.x - 24.0, poster_rect.min.y + 4.0), Vec2::new(20.0, 20.0));
-            let star_resp = ui.interact(star_rect, ui.id().with(("fav_star", &item.video_path)), Sense::click());
-            let star_icon = if is_fav { "★" } else { "☆" };
-            let star_col = if is_fav { Color32::GOLD } else { Color32::from_rgba_unmultiplied(255, 255, 255, 180) };
-            if is_fav || is_this_hovered {
-                ui.painter().rect_filled(star_rect, 3.0, Color32::from_black_alpha(160));
-                ui.painter().text(star_rect.center(), Align2::CENTER_CENTER, star_icon, FontId::proportional(13.0), star_col);
-            }
-            if star_resp.clicked() {
-                clicked_inner = true;
-                events.push(LibraryEvent::ToggleFavorite(item.video_path.clone()));
-            }
+    let poster_resp = ui.interact(poster_rect, ui.id().with(("poster_click", &item.video_path)), Sense::click());
+    if poster_resp.clicked() && !star_resp.clicked() {
+        clicked_inner = true;
+        events.push(LibraryEvent::PlayItem(item.clone()));
+    }
 
-            // Play Overlay on Hover
-            if is_this_hovered {
-                ui.painter().rect_filled(poster_rect, 4.0, Color32::from_black_alpha(70));
-                let circle_center = poster_rect.center();
-                ui.painter().circle_filled(circle_center, 18.0, Color32::from_rgba_unmultiplied(2, 132, 199, 230));
-                ui.painter().circle_stroke(circle_center, 18.0, Stroke::new(1.5_f32, COLOR_CYAN));
-                ui.painter().text(circle_center, Align2::CENTER_CENTER, "▶", FontId::proportional(14.0), Color32::WHITE);
-            }
-
-            if poster_resp.clicked() && !star_resp.clicked() {
-                clicked_inner = true;
-                events.push(LibraryEvent::PlayItem(item.clone()));
-            }
-
-            ui.add_space(3.0);
-
-            // 2. Title (Compact, 1-line bold truncated)
-            let title_label = ui.add(
-                egui::Label::new(RichText::new(&item.title).size(11.5).strong().color(Color32::WHITE))
-                    .truncate(),
+    // 2. Title (Fixed Slot)
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(title_rect), |ui| {
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let title_lbl = ui.add(
+                egui::Label::new(
+                    RichText::new(&item.title)
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .truncate(),
             );
-            title_label.on_hover_text(&item.title);
+            title_lbl.on_hover_text(&item.title);
+        });
+    });
 
-            // 3. Metadata Line (Duration • File Size)
+    // 3. Metadata Line (Fixed Slot)
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(meta_rect), |ui| {
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             let size_str = format_file_size(item.file_size_bytes);
             let meta_text = if let Some(dur) = item.duration_secs {
                 format!("{} • {}", format_time(dur), size_str)
@@ -959,58 +1014,66 @@ fn render_grid_card(
                 size_str
             };
             ui.label(RichText::new(meta_text).size(10.0).color(COLOR_TEXT_MUTED));
+        });
+    });
 
-            ui.add_space(3.0);
+    // 4. Action Buttons (Fixed Slot)
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(buttons_rect), |ui| {
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let btn_h = 22.0;
 
-            // 4. Uniform Action Buttons Row (Play, AI, + List)
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let btn_h = 20.0;
+            // Play Button
+            let play_w = (inner_card_width - 38.0 - 52.0 - 8.0).max(46.0);
+            let play_btn = egui::Button::new(RichText::new("▶ Play").strong().size(10.0))
+                .fill(Color32::from_rgb(2, 132, 199))
+                .stroke(Stroke::new(1.0_f32, COLOR_CYAN))
+                .rounding(Rounding::same(5.0));
+            if ui.add_sized([play_w, btn_h], play_btn).on_hover_text("Play this video").clicked() {
+                clicked_inner = true;
+                events.push(LibraryEvent::PlayItem(item.clone()));
+            }
 
-                // Play Button (fills remaining width, min 46px)
-                let play_w = (inner_card_width - 38.0 - 55.0 - 8.0).max(46.0);
-                let play_btn = egui::Button::new(RichText::new("▶ Play").strong().size(10.0))
-                    .fill(Color32::from_rgb(2, 132, 199))
-                    .stroke(Stroke::new(1.0_f32, COLOR_CYAN))
-                    .rounding(Rounding::same(5.0));
-                if ui.add_sized([play_w, btn_h], play_btn).on_hover_text("Play this video").clicked() {
-                    clicked_inner = true;
-                    events.push(LibraryEvent::PlayItem(item.clone()));
-                }
+            // AI Generator Button
+            let ai_btn = egui::Button::new(RichText::new("✨ AI").color(COLOR_CYAN).size(9.5).strong())
+                .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 18))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
+                .rounding(Rounding::same(5.0));
+            if ui.add_sized([38.0, btn_h], ai_btn).on_hover_text("Generate beat-synced funscript with AI").clicked() {
+                clicked_inner = true;
+                events.push(LibraryEvent::OpenAiDialog(item.video_path.clone()));
+            }
 
-                // AI Funscript Generator Button
-                let ai_btn = egui::Button::new(RichText::new("✨ AI").color(COLOR_CYAN).size(9.5).strong())
-                    .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 18))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
-                    .rounding(Rounding::same(5.0));
-                if ui.add_sized([38.0, btn_h], ai_btn).on_hover_text("Generate beat-synced funscript with AI").clicked() {
-                    clicked_inner = true;
-                    events.push(LibraryEvent::OpenAiDialog(item.video_path.clone()));
-                }
+            // Add to Playlist Button with Popup Menu
+            let list_btn = egui::Button::new(
+                RichText::new("+ List")
+                    .color(Color32::from_rgb(180, 195, 215))
+                    .size(9.5)
+                    .strong(),
+            )
+            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 25)))
+            .rounding(Rounding::same(5.0));
 
-                // Add to Playlist Dropdown (unique ID per video path)
-                let mut add_to_playlist = None;
-                let pl_combo = egui::ComboBox::from_id_salt(ui.id().with(("card_pl_combo", &item.video_path)))
-                    .selected_text("+ List")
-                    .width(55.0);
-                pl_combo.show_ui(ui, |ui| {
-                    if cfg.playlists.is_empty() {
-                        ui.label(RichText::new("No playlists yet").size(10.5).color(Color32::GRAY));
-                    } else {
-                        for (pl_name, _) in &cfg.playlists {
-                            if ui.selectable_label(false, pl_name).clicked() {
-                                add_to_playlist = Some(pl_name.clone());
-                            }
+            let list_resp = ui.add_sized([52.0, btn_h], list_btn).on_hover_text("Add to playlist");
+            let popup_id = ui.id().with(("card_pl_popup", &item.video_path));
+            if list_resp.clicked() {
+                clicked_inner = true;
+                ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+            }
+            egui::popup_below_widget(ui, popup_id, &list_resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                ui.set_min_width(120.0);
+                if cfg.playlists.is_empty() {
+                    ui.label(RichText::new("No playlists yet").size(10.5).color(Color32::GRAY));
+                } else {
+                    for (pl_name, _) in &cfg.playlists {
+                        if ui.button(format!("🎵 {}", pl_name)).clicked() {
+                            events.push(LibraryEvent::AddToPlaylist {
+                                video: item.video_path.clone(),
+                                playlist: pl_name.clone(),
+                            });
                         }
                     }
-                });
-
-                if let Some(target_pl) = add_to_playlist {
-                    clicked_inner = true;
-                    events.push(LibraryEvent::AddToPlaylist {
-                        video: item.video_path.clone(),
-                        playlist: target_pl,
-                    });
                 }
             });
         });
@@ -1190,23 +1253,36 @@ fn render_list(
                                 events.push(LibraryEvent::ToggleFavorite(item.video_path.clone()));
                             }
 
-                            let mut add_to_playlist = None;
-                            egui::ComboBox::from_id_salt(format!("list_card_pl_{}", i))
-                                .selected_text("+ List")
-                                .show_ui(ui, |ui| {
+                            let list_btn = egui::Button::new(
+                                RichText::new("+ List")
+                                    .color(Color32::from_rgb(180, 195, 215))
+                                    .strong()
+                                    .size(11.5),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 25)))
+                            .rounding(Rounding::same(6.0));
+
+                            let list_resp = ui.add(list_btn).on_hover_text("Add to playlist");
+                            let popup_id = ui.id().with(("list_row_pl_popup", &item.video_path));
+                            if list_resp.clicked() {
+                                ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+                            }
+                            egui::popup_below_widget(ui, popup_id, &list_resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                                ui.set_min_width(130.0);
+                                if cfg.playlists.is_empty() {
+                                    ui.label(RichText::new("No playlists yet").size(11.0).color(Color32::GRAY));
+                                } else {
                                     for (pl_name, _) in &cfg.playlists {
-                                        if ui.selectable_label(false, pl_name).clicked() {
-                                            add_to_playlist = Some(pl_name.clone());
+                                        if ui.button(format!("🎵 {}", pl_name)).clicked() {
+                                            events.push(LibraryEvent::AddToPlaylist {
+                                                video: item.video_path.clone(),
+                                                playlist: pl_name.clone(),
+                                            });
                                         }
                                     }
-                                });
-
-                            if let Some(target_pl) = add_to_playlist {
-                                events.push(LibraryEvent::AddToPlaylist {
-                                    video: item.video_path.clone(),
-                                    playlist: target_pl,
-                                });
-                            }
+                                }
+                            });
                         });
                     });
                 });

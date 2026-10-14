@@ -33,11 +33,11 @@ pub fn pill_button(ui: &mut Ui, text: &str, active: bool, accent: Color32) -> Re
     let bg_col = if active { accent.gamma_multiply(0.25) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 12) };
     let stroke_col = if active { accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 25) };
 
-    let btn = egui::Button::new(RichText::new(text).color(text_col).strong().size(12.0))
+    let btn = egui::Button::new(RichText::new(text).color(text_col).strong().size(11.5))
         .fill(bg_col)
         .stroke(Stroke::new(1.0_f32, stroke_col))
-        .rounding(Rounding::same(14.0));
-    ui.add(btn)
+        .rounding(Rounding::same(13.0));
+    ui.add_sized([0.0, 26.0], btn)
 }
 
 pub const COLOR_SURFACE_HOVER: Color32 = Color32::from_rgb(28, 38, 58);
@@ -74,7 +74,7 @@ pub fn segmented_button(ui: &mut Ui, text: &str, selected: bool) -> Response {
         .fill(bg)
         .stroke(stroke)
         .rounding(Rounding::same(6.0));
-    ui.add(btn)
+    ui.add_sized([55.0, 26.0], btn)
 }
 
 /// Applies the cinematic obsidian/slate immediate-mode theme.
