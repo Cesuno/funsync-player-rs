@@ -616,40 +616,43 @@ fn render_header_toolbar(
 
     let (item_count, total_dur, synced_count) = calculate_library_stats(active_items);
     let dur_str = format_total_duration(total_dur);
+    let meta_str = format!("{} items • {} total • {} with Funscripts", item_count, dur_str, synced_count);
 
-    // TIER 1: Header Title, Stats & Primary Action (Shuffle Play)
+    // TIER 1: Header Title & Subtitle Stack on Left, Shuffle Play on Right
     ui.horizontal(|ui| {
-        ui.heading(RichText::new(title).size(19.0).strong().color(Color32::WHITE));
-        ui.add_space(8.0);
-        let meta_str = format!("{} items • {} total • {} with Funscripts", item_count, dur_str, synced_count);
-        ui.label(RichText::new(meta_str).size(11.5).color(COLOR_TEXT_MUTED));
+        ui.vertical(|ui| {
+            ui.heading(RichText::new(title).size(20.0).strong().color(Color32::WHITE));
+            ui.label(RichText::new(meta_str).size(11.5).color(COLOR_TEXT_MUTED));
+        });
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let shuffle_btn = egui::Button::new(
                 RichText::new("🔀 Shuffle Play")
                     .color(COLOR_CYAN)
                     .strong()
-                    .size(11.5),
+                    .size(12.0),
             )
             .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 20))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
-            .rounding(Rounding::same(6.0));
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 80)))
+            .rounding(Rounding::same(7.0));
 
-            if ui.add(shuffle_btn).clicked() {
+            if ui.add(shuffle_btn).on_hover_text("Shuffle play random library video [S]").clicked() {
                 events.push(LibraryEvent::PlayRandom);
             }
         });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
-    // TIER 2: Search Box + Filters on Left, Sort + View Mode on Right
-    ui.horizontal(|ui| {
-        // Left: Search input & clear button
+    // TIER 2: Search Box, Filter Chips, Sort Dropdown & View Mode with Wrapping (Zero Overlap)
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+
+        // Search input & clear button
         ui.label(RichText::new("🔍").size(13.0));
         let search_edit = egui::TextEdit::singleline(search_query)
             .hint_text("Search library videos...")
-            .desired_width(170.0);
+            .desired_width(150.0);
         ui.add(search_edit);
         if !search_query.is_empty() {
             if ui.small_button("✕").on_hover_text("Clear search").clicked() {
@@ -661,6 +664,7 @@ fn render_header_toolbar(
         ui.separator();
         ui.add_space(4.0);
 
+        // Filter Pills
         if pill_button(ui, "⚡ Funscripts", *filter_only_scripts, COLOR_EMERALD).clicked() {
             *filter_only_scripts = !*filter_only_scripts;
             events.push(LibraryEvent::SetFilterOnlyScripts(*filter_only_scripts));
@@ -671,31 +675,34 @@ fn render_header_toolbar(
             events.push(LibraryEvent::SetFilterOnlyFavorites(*filter_only_favorites));
         }
 
-        // Right: Sort combobox and Grid/List segmented control
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let cur_view = cfg.view_mode;
-            if segmented_button(ui, "☰ List", cur_view == ViewMode::List).clicked() {
-                events.push(LibraryEvent::SetViewMode(ViewMode::List));
-            }
-            if segmented_button(ui, "⊞ Grid", cur_view == ViewMode::Grid).clicked() {
-                events.push(LibraryEvent::SetViewMode(ViewMode::Grid));
-            }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
 
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(4.0);
-
-            let cur_sort = cfg.sort_by;
-            egui::ComboBox::from_id_salt("lib_sort_by_combo")
-                .selected_text(format!("↕ {}", cur_sort.display_name()))
-                .show_ui(ui, |ui| {
-                    for &opt in &SortOption::ALL {
-                        if ui.selectable_label(cur_sort == opt, opt.display_name()).clicked() {
-                            events.push(LibraryEvent::SetSort(opt));
-                        }
+        // Sort Options
+        let cur_sort = cfg.sort_by;
+        egui::ComboBox::from_id_salt("lib_sort_by_combo")
+            .selected_text(format!("↕ {}", cur_sort.display_name()))
+            .show_ui(ui, |ui| {
+                for &opt in &SortOption::ALL {
+                    if ui.selectable_label(cur_sort == opt, opt.display_name()).clicked() {
+                        events.push(LibraryEvent::SetSort(opt));
                     }
-                });
-        });
+                }
+            });
+
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        // Segmented View Mode Control
+        let cur_view = cfg.view_mode;
+        if segmented_button(ui, "⊞ Grid", cur_view == ViewMode::Grid).clicked() {
+            events.push(LibraryEvent::SetViewMode(ViewMode::Grid));
+        }
+        if segmented_button(ui, "☰ List", cur_view == ViewMode::List).clicked() {
+            events.push(LibraryEvent::SetViewMode(ViewMode::List));
+        }
     });
 }
 
@@ -728,15 +735,17 @@ fn render_grid(
 
             // Pure 16:9 aspect ratio thumbnail height
             let img_height = (inner_card_width * 9.0 / 16.0).round();
-            let card_height = img_height + 66.0;
+            let card_height = img_height + 72.0;
+
+            let mut any_card_hovered = false;
 
             for chunk in items.chunks(cols) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
-                    for (i, item) in chunk.iter().enumerate() {
+                    for item in chunk {
                         thumbnails.ensure_thumbnails(ctx, &item.video_path, item.duration_secs);
 
-                        render_grid_card(
+                        let hovered = render_grid_card(
                             ctx,
                             ui,
                             state,
@@ -745,15 +754,20 @@ fn render_grid(
                             inner_card_width,
                             card_height,
                             img_height,
-                            chunk.len(),
-                            i,
                             cfg,
                             thumbnails,
                             events,
                         );
+                        if hovered {
+                            any_card_hovered = true;
+                        }
                     }
                 });
                 ui.add_space(spacing);
+            }
+
+            if !any_card_hovered {
+                state.hovered_video = None;
             }
         });
 }
@@ -768,14 +782,33 @@ fn render_grid_card(
     inner_card_width: f32,
     card_height: f32,
     img_height: f32,
-    chunk_len: usize,
-    card_idx: usize,
     cfg: &AppConfig,
     thumbnails: &Arc<ThumbnailManager>,
     events: &mut Vec<LibraryEvent>,
-) {
+) -> bool {
     let is_fav = cfg.favorites.contains(&item.video_path);
-    let is_this_hovered = state.hovered_video.as_ref().map(|(p, _)| p == &item.video_path).unwrap_or(false);
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+
+    // Allocate exact outer card dimensions
+    let (card_rect, card_resp) = ui.allocate_exact_size(
+        Vec2::new(outer_card_width, card_height),
+        Sense::click(),
+    );
+
+    let is_this_hovered = card_resp.hovered()
+        || pointer_pos.map_or(false, |p| card_rect.contains(p));
+
+    if is_this_hovered {
+        thumbnails.ensure_hover_previews(ctx, &item.video_path, item.duration_secs);
+        if let Some((ref p, _)) = state.hovered_video {
+            if p != &item.video_path {
+                state.hovered_video = Some((item.video_path.clone(), Instant::now()));
+            }
+        } else {
+            state.hovered_video = Some((item.video_path.clone(), Instant::now()));
+        }
+    }
+
     let card_bg = if is_this_hovered { COLOR_SURFACE_HOVER } else { COLOR_CARD };
     let card_stroke = if is_this_hovered {
         Stroke::new(1.2_f32, COLOR_CARD_HOVER_BORDER)
@@ -783,192 +816,211 @@ fn render_grid_card(
         Stroke::new(1.0_f32, Color32::from_rgb(28, 38, 56))
     };
 
-    // Top-down vertical layout so card elements stack vertically and never bleed horizontally
-    ui.allocate_ui_with_layout(
-        Vec2::new(outer_card_width, card_height),
-        Layout::top_down(Align::Min),
-        |ui| {
-            Frame::none()
-                .fill(card_bg)
-                .stroke(card_stroke)
-                .rounding(Rounding::same(8.0))
-                .inner_margin(Margin::same(6.0))
-                .show(ui, |ui| {
-                    ui.set_width(inner_card_width);
-                    ui.set_height(card_height - 12.0);
+    ui.painter().rect_filled(card_rect, 8.0, card_bg);
+    ui.painter().rect_stroke(card_rect, 8.0, card_stroke);
 
-                    // 1. 16:9 Thumbnail Poster Rect
-                    let img_size = Vec2::new(inner_card_width, img_height);
-                    let (rect, resp) = ui.allocate_exact_size(img_size, Sense::click());
+    let hover_elapsed = if is_this_hovered {
+        state
+            .hovered_video
+            .as_ref()
+            .filter(|(p, _)| p == &item.video_path)
+            .map(|(_, t)| t.elapsed())
+            .unwrap_or(std::time::Duration::ZERO)
+    } else {
+        std::time::Duration::ZERO
+    };
 
-                    let is_hovered = resp.hovered();
-                    if is_hovered {
-                        thumbnails.ensure_hover_previews(ctx, &item.video_path, item.duration_secs);
-                        if let Some((ref p, _)) = state.hovered_video {
-                            if p != &item.video_path {
-                                state.hovered_video = Some((item.video_path.clone(), Instant::now()));
+    let tex = if is_this_hovered && hover_elapsed.as_millis() > 100 {
+        thumbnails.get_hover_texture(ctx, &item.video_path, hover_elapsed)
+    } else {
+        thumbnails.get_poster_texture(ctx, &item.video_path)
+    };
+
+    let inner_rect = card_rect.shrink(6.0);
+    let mut clicked_inner = false;
+
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |inner_ui| {
+        inner_ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            // 1. 16:9 Thumbnail Poster Rect
+            let img_size = Vec2::new(inner_card_width, img_height);
+            let (poster_rect, poster_resp) = ui.allocate_exact_size(img_size, Sense::click());
+
+            if let Some(texture) = tex {
+                ui.painter().image(
+                    texture.id(),
+                    poster_rect,
+                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                ui.painter().rect_filled(poster_rect, 4.0, Color32::from_rgb(22, 28, 42));
+                ui.painter().text(
+                    poster_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "🎬",
+                    FontId::proportional(22.0),
+                    Color32::from_rgb(80, 95, 120),
+                );
+            }
+
+            // Capability Badges (Top-Left of Poster)
+            let mut badge_x = poster_rect.min.x + 5.0;
+            let badge_y = poster_rect.min.y + 5.0;
+            let badge_h = 15.0;
+            if item.available_funscripts.len() > 1 {
+                let badge_txt = format!("⚡ {} Scripts", item.available_funscripts.len());
+                let b_w = 68.0;
+                let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
+                ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(16, 185, 129, 220));
+                ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, badge_txt, FontId::proportional(9.0), Color32::WHITE);
+                badge_x += b_w + 4.0;
+            } else if item.primary_funscript.is_some() {
+                let b_w = 54.0;
+                let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
+                ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(16, 185, 129, 220));
+                ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "⚡ Script", FontId::proportional(9.0), Color32::WHITE);
+                badge_x += b_w + 4.0;
+            }
+            if item.edge_funscript.is_some() {
+                let b_w = 34.0;
+                let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
+                ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(245, 158, 11, 220));
+                ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "Edge", FontId::proportional(9.0), Color32::WHITE);
+                badge_x += b_w + 4.0;
+            }
+            if item.gush_funscript.is_some() {
+                let b_w = 34.0;
+                let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
+                ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(244, 63, 94, 220));
+                ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "Gush", FontId::proportional(9.0), Color32::WHITE);
+            }
+
+            // Duration Pill (Bottom-Right of Poster, dynamic width so long timestamps never bleed)
+            if let Some(dur) = item.duration_secs {
+                let dur_str = format_time(dur);
+                let dur_w = if dur >= 3600.0 { 54.0 } else { 38.0 };
+                let dur_h = 16.0;
+                let dur_rect = Rect::from_min_max(
+                    Pos2::new(poster_rect.max.x - dur_w - 5.0, poster_rect.max.y - dur_h - 4.0),
+                    Pos2::new(poster_rect.max.x - 5.0, poster_rect.max.y - 4.0),
+                );
+                ui.painter().rect_filled(dur_rect, 3.0, Color32::from_black_alpha(210));
+                ui.painter().text(
+                    dur_rect.center(),
+                    Align2::CENTER_CENTER,
+                    dur_str,
+                    FontId::monospace(9.5),
+                    Color32::WHITE,
+                );
+            }
+
+            // Interactive Favorite Star (Top-Right of Poster)
+            let star_rect = Rect::from_min_size(Pos2::new(poster_rect.max.x - 24.0, poster_rect.min.y + 4.0), Vec2::new(20.0, 20.0));
+            let star_resp = ui.interact(star_rect, ui.id().with(("fav_star", &item.video_path)), Sense::click());
+            let star_icon = if is_fav { "★" } else { "☆" };
+            let star_col = if is_fav { Color32::GOLD } else { Color32::from_rgba_unmultiplied(255, 255, 255, 180) };
+            if is_fav || is_this_hovered {
+                ui.painter().rect_filled(star_rect, 3.0, Color32::from_black_alpha(160));
+                ui.painter().text(star_rect.center(), Align2::CENTER_CENTER, star_icon, FontId::proportional(13.0), star_col);
+            }
+            if star_resp.clicked() {
+                clicked_inner = true;
+                events.push(LibraryEvent::ToggleFavorite(item.video_path.clone()));
+            }
+
+            // Play Overlay on Hover
+            if is_this_hovered {
+                ui.painter().rect_filled(poster_rect, 4.0, Color32::from_black_alpha(70));
+                let circle_center = poster_rect.center();
+                ui.painter().circle_filled(circle_center, 18.0, Color32::from_rgba_unmultiplied(2, 132, 199, 230));
+                ui.painter().circle_stroke(circle_center, 18.0, Stroke::new(1.5_f32, COLOR_CYAN));
+                ui.painter().text(circle_center, Align2::CENTER_CENTER, "▶", FontId::proportional(14.0), Color32::WHITE);
+            }
+
+            if poster_resp.clicked() && !star_resp.clicked() {
+                clicked_inner = true;
+                events.push(LibraryEvent::PlayItem(item.clone()));
+            }
+
+            ui.add_space(3.0);
+
+            // 2. Title (Compact, 1-line bold truncated)
+            let title_label = ui.add(
+                egui::Label::new(RichText::new(&item.title).size(11.5).strong().color(Color32::WHITE))
+                    .truncate(),
+            );
+            title_label.on_hover_text(&item.title);
+
+            // 3. Metadata Line (Duration • File Size)
+            let size_str = format_file_size(item.file_size_bytes);
+            let meta_text = if let Some(dur) = item.duration_secs {
+                format!("{} • {}", format_time(dur), size_str)
+            } else {
+                size_str
+            };
+            ui.label(RichText::new(meta_text).size(10.0).color(COLOR_TEXT_MUTED));
+
+            ui.add_space(3.0);
+
+            // 4. Uniform Action Buttons Row (Play, AI, + List)
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let btn_h = 20.0;
+
+                // Play Button (fills remaining width, min 46px)
+                let play_w = (inner_card_width - 38.0 - 55.0 - 8.0).max(46.0);
+                let play_btn = egui::Button::new(RichText::new("▶ Play").strong().size(10.0))
+                    .fill(Color32::from_rgb(2, 132, 199))
+                    .stroke(Stroke::new(1.0_f32, COLOR_CYAN))
+                    .rounding(Rounding::same(5.0));
+                if ui.add_sized([play_w, btn_h], play_btn).on_hover_text("Play this video").clicked() {
+                    clicked_inner = true;
+                    events.push(LibraryEvent::PlayItem(item.clone()));
+                }
+
+                // AI Funscript Generator Button
+                let ai_btn = egui::Button::new(RichText::new("✨ AI").color(COLOR_CYAN).size(9.5).strong())
+                    .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 18))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
+                    .rounding(Rounding::same(5.0));
+                if ui.add_sized([38.0, btn_h], ai_btn).on_hover_text("Generate beat-synced funscript with AI").clicked() {
+                    clicked_inner = true;
+                    events.push(LibraryEvent::OpenAiDialog(item.video_path.clone()));
+                }
+
+                // Add to Playlist Dropdown (unique ID per video path)
+                let mut add_to_playlist = None;
+                let pl_combo = egui::ComboBox::from_id_salt(ui.id().with(("card_pl_combo", &item.video_path)))
+                    .selected_text("+ List")
+                    .width(55.0);
+                pl_combo.show_ui(ui, |ui| {
+                    if cfg.playlists.is_empty() {
+                        ui.label(RichText::new("No playlists yet").size(10.5).color(Color32::GRAY));
+                    } else {
+                        for (pl_name, _) in &cfg.playlists {
+                            if ui.selectable_label(false, pl_name).clicked() {
+                                add_to_playlist = Some(pl_name.clone());
                             }
-                        } else {
-                            state.hovered_video = Some((item.video_path.clone(), Instant::now()));
                         }
                     }
-
-                    let hover_elapsed = if is_hovered {
-                        state
-                            .hovered_video
-                            .as_ref()
-                            .filter(|(p, _)| p == &item.video_path)
-                            .map(|(_, t)| t.elapsed())
-                            .unwrap_or(std::time::Duration::ZERO)
-                    } else {
-                        std::time::Duration::ZERO
-                    };
-
-                    let tex = if is_hovered && hover_elapsed.as_millis() > 100 {
-                        thumbnails.get_hover_texture(ctx, &item.video_path, hover_elapsed)
-                    } else {
-                        thumbnails.get_poster_texture(ctx, &item.video_path)
-                    };
-
-                    // Paint Poster Image or placeholder
-                    if let Some(texture) = tex {
-                        ui.painter().image(
-                            texture.id(),
-                            rect,
-                            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    } else {
-                        ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(22, 28, 42));
-                        ui.painter().text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            "🎬",
-                            FontId::proportional(22.0),
-                            Color32::from_rgb(80, 95, 120),
-                        );
-                    }
-
-                    // Capability Badges (Top-Left of Poster)
-                    let mut badge_x = rect.min.x + 5.0;
-                    let badge_y = rect.min.y + 5.0;
-                    if item.available_funscripts.len() > 1 {
-                        let badge_txt = format!("⚡ {}", item.available_funscripts.len());
-                        let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(32.0, 14.0));
-                        ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(16, 185, 129, 220));
-                        ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, badge_txt, FontId::proportional(9.0), Color32::WHITE);
-                        badge_x += 35.0;
-                    } else if item.primary_funscript.is_some() {
-                        let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(42.0, 14.0));
-                        ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(16, 185, 129, 220));
-                        ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "⚡ Script", FontId::proportional(8.5), Color32::WHITE);
-                        badge_x += 45.0;
-                    }
-                    if item.edge_funscript.is_some() {
-                        let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(30.0, 14.0));
-                        ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(245, 158, 11, 220));
-                        ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "Edge", FontId::proportional(8.5), Color32::WHITE);
-                    }
-
-                    // Duration Pill (Bottom-Right of Poster)
-                    if let Some(dur) = item.duration_secs {
-                        let dur_str = format_time(dur);
-                        let dur_rect = Rect::from_min_max(
-                            Pos2::new(rect.max.x - 42.0, rect.max.y - 17.0),
-                            Pos2::new(rect.max.x - 4.0, rect.max.y - 4.0),
-                        );
-                        ui.painter().rect_filled(dur_rect, 3.0, Color32::from_black_alpha(210));
-                        ui.painter().text(
-                            dur_rect.center(),
-                            Align2::CENTER_CENTER,
-                            dur_str,
-                            FontId::monospace(9.5),
-                            Color32::WHITE,
-                        );
-                    }
-
-                    // Interactive Favorite Star (Top-Right of Poster)
-                    let star_rect = Rect::from_min_size(Pos2::new(rect.max.x - 24.0, rect.min.y + 4.0), Vec2::new(20.0, 20.0));
-                    let star_resp = ui.interact(star_rect, ui.id().with(("fav_star", &item.video_path)), Sense::click());
-                    let star_icon = if is_fav { "★" } else { "☆" };
-                    let star_col = if is_fav { Color32::GOLD } else { Color32::from_rgba_unmultiplied(255, 255, 255, 180) };
-                    if is_fav || is_hovered {
-                        ui.painter().rect_filled(star_rect, 3.0, Color32::from_black_alpha(160));
-                        ui.painter().text(star_rect.center(), Align2::CENTER_CENTER, star_icon, FontId::proportional(13.0), star_col);
-                    }
-                    if star_resp.clicked() {
-                        events.push(LibraryEvent::ToggleFavorite(item.video_path.clone()));
-                    }
-
-                    // Play Overlay on Hover
-                    if is_hovered {
-                        ui.painter().rect_filled(rect, 4.0, Color32::from_black_alpha(70));
-                        let circle_center = rect.center();
-                        ui.painter().circle_filled(circle_center, 18.0, Color32::from_rgba_unmultiplied(2, 132, 199, 230));
-                        ui.painter().circle_stroke(circle_center, 18.0, Stroke::new(1.5_f32, COLOR_CYAN));
-                        ui.painter().text(circle_center, Align2::CENTER_CENTER, "▶", FontId::proportional(14.0), Color32::WHITE);
-                    }
-
-                    // Poster Click Handler
-                    if resp.clicked() && !star_resp.clicked() {
-                        events.push(LibraryEvent::PlayItem(item.clone()));
-                    }
-
-                    ui.add_space(3.0);
-
-                    // 2. Title (Compact, 1-line bold truncated)
-                    let title_label = ui.add(
-                        egui::Label::new(RichText::new(&item.title).size(11.5).strong().color(Color32::WHITE))
-                            .truncate(),
-                    );
-                    title_label.on_hover_text(&item.title);
-
-                    // 3. Metadata Line (Duration • File Size)
-                    let size_str = format_file_size(item.file_size_bytes);
-                    let meta_text = if let Some(dur) = item.duration_secs {
-                        format!("{} • {}", format_time(dur), size_str)
-                    } else {
-                        size_str
-                    };
-                    ui.label(RichText::new(meta_text).size(10.0).color(COLOR_TEXT_MUTED));
-
-                    ui.add_space(2.0);
-
-                    // 4. Compact Action Footer (AI generator + Add to Playlist)
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-
-                        let ai_btn = egui::Button::new(RichText::new("✨ AI").color(COLOR_CYAN).size(9.5).strong())
-                            .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 18))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
-                            .rounding(Rounding::same(5.0));
-                        if ui.add_sized([38.0, 18.0], ai_btn).on_hover_text("Generate beat-synced funscript with AI").clicked() {
-                            events.push(LibraryEvent::OpenAiDialog(item.video_path.clone()));
-                        }
-
-                        // Add to Playlist Dropdown
-                        let mut add_to_playlist = None;
-                        egui::ComboBox::from_id_salt(format!("grid_card_pl_{}_{}", chunk_len, card_idx))
-                            .selected_text("+ List")
-                            .width(55.0)
-                            .show_ui(ui, |ui| {
-                                for (pl_name, _) in &cfg.playlists {
-                                    if ui.selectable_label(false, pl_name).clicked() {
-                                        add_to_playlist = Some(pl_name.clone());
-                                    }
-                                }
-                            });
-
-                        if let Some(target_pl) = add_to_playlist {
-                            events.push(LibraryEvent::AddToPlaylist {
-                                video: item.video_path.clone(),
-                                playlist: target_pl,
-                            });
-                        }
-                    });
                 });
-        },
-    );
+
+                if let Some(target_pl) = add_to_playlist {
+                    clicked_inner = true;
+                    events.push(LibraryEvent::AddToPlaylist {
+                        video: item.video_path.clone(),
+                        playlist: target_pl,
+                    });
+                }
+            });
+        });
+    });
+
+    if card_resp.clicked() && !clicked_inner {
+        events.push(LibraryEvent::PlayItem(item.clone()));
+    }
+
+    is_this_hovered
 }
 
 // ---------------------------------------------------------------------------
