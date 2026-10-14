@@ -40,6 +40,43 @@ pub fn pill_button(ui: &mut Ui, text: &str, active: bool, accent: Color32) -> Re
     ui.add(btn)
 }
 
+pub const COLOR_SURFACE_HOVER: Color32 = Color32::from_rgb(28, 38, 58);
+pub const COLOR_CARD_HOVER_BORDER: Color32 = Color32::from_rgb(0, 200, 240);
+
+/// Helper for rendering sleek capability badges / pills.
+pub fn badge_pill(ui: &mut Ui, text: &str, bg_col: Color32, text_col: Color32) {
+    Frame::none()
+        .fill(bg_col)
+        .rounding(Rounding::same(4.0))
+        .inner_margin(Margin::symmetric(6.0, 2.5))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(text_col).strong().size(10.0));
+        });
+}
+
+/// Helper for rendering segmented control items.
+pub fn segmented_button(ui: &mut Ui, text: &str, selected: bool) -> Response {
+    let (bg, text_color, stroke) = if selected {
+        (
+            Color32::from_rgb(2, 132, 199),
+            Color32::WHITE,
+            Stroke::new(1.0_f32, COLOR_CYAN),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+            Color32::from_rgb(148, 163, 184),
+            Stroke::NONE,
+        )
+    };
+
+    let btn = egui::Button::new(RichText::new(text).color(text_color).strong().size(11.5))
+        .fill(bg)
+        .stroke(stroke)
+        .rounding(Rounding::same(6.0));
+    ui.add(btn)
+}
+
 /// Applies the cinematic obsidian/slate immediate-mode theme.
 pub fn setup_custom_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
