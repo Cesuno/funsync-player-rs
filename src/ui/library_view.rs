@@ -142,47 +142,54 @@ impl LibraryView {
         }
 
         // 3. Central Media Browser (takes all remaining space)
-        ui.vertical(|ui| {
-            let active_items = get_filtered_items(
-                &lib_state,
-                &cfg,
-                search_query,
-                *filter_only_scripts,
-                *filter_only_favorites,
-                selected_playlist,
-            );
+        Frame::none()
+            .inner_margin(Margin {
+                left: 14.0,
+                right: 14.0,
+                top: 10.0,
+                bottom: 8.0,
+            })
+            .show(ui, |ui| {
+                let active_items = get_filtered_items(
+                    &lib_state,
+                    &cfg,
+                    search_query,
+                    *filter_only_scripts,
+                    *filter_only_favorites,
+                    selected_playlist,
+                );
 
-            // Hero Title & Header Toolbar
-            render_header_toolbar(
-                ui,
-                &lib_state,
-                &active_items,
-                &cfg,
-                search_query,
-                filter_only_scripts,
-                filter_only_favorites,
-                selected_playlist,
-                &mut events,
-            );
+                // Hero Title & Header Toolbar
+                render_header_toolbar(
+                    ui,
+                    &lib_state,
+                    &active_items,
+                    &cfg,
+                    search_query,
+                    filter_only_scripts,
+                    filter_only_favorites,
+                    selected_playlist,
+                    &mut events,
+                );
 
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(8.0);
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
 
-            // Media Grid or List Content
-            if active_items.is_empty() {
-                render_empty_state(ui, &lib_state, search_query, filter_only_scripts, filter_only_favorites, &mut events);
-            } else {
-                match cfg.view_mode {
-                    ViewMode::Grid => {
-                        render_grid(ctx, ui, state, &active_items, &cfg, thumbnails, &mut events);
-                    }
-                    ViewMode::List => {
-                        render_list(ctx, ui, state, &active_items, &cfg, thumbnails, &mut events);
+                // Media Grid or List Content
+                if active_items.is_empty() {
+                    render_empty_state(ui, &lib_state, search_query, filter_only_scripts, filter_only_favorites, &mut events);
+                } else {
+                    match cfg.view_mode {
+                        ViewMode::Grid => {
+                            render_grid(ctx, ui, state, &active_items, &cfg, thumbnails, &mut events);
+                        }
+                        ViewMode::List => {
+                            render_list(ctx, ui, state, &active_items, &cfg, thumbnails, &mut events);
+                        }
                     }
                 }
-            }
-        });
+            });
 
         events
     }
@@ -620,82 +627,157 @@ fn render_header_toolbar(
 
     ui.add_space(6.0);
 
-    // Toolbar Row
-    ui.horizontal_wrapped(|ui| {
-        // Search bar with icon and clear button
-        ui.label(RichText::new("🔍").size(13.0));
-        ui.add(
-            egui::TextEdit::singleline(search_query)
-                .hint_text("Search library videos...")
-                .desired_width(200.0),
-        );
-        if !search_query.is_empty() {
-            if ui.small_button("✕").on_hover_text("Clear search").clicked() {
-                search_query.clear();
-            }
-        }
+    let avail_w = ui.available_width().min(ui.max_rect().width());
+    let is_wide = avail_w >= 660.0;
 
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(4.0);
-
-        // Filter Pills
-        if pill_button(ui, "⚡ Funscripts", *filter_only_scripts, COLOR_EMERALD).clicked() {
-            *filter_only_scripts = !*filter_only_scripts;
-            events.push(LibraryEvent::SetFilterOnlyScripts(*filter_only_scripts));
-        }
-
-        if pill_button(ui, "⭐ Favorites", *filter_only_favorites, COLOR_AMBER).clicked() {
-            *filter_only_favorites = !*filter_only_favorites;
-            events.push(LibraryEvent::SetFilterOnlyFavorites(*filter_only_favorites));
-        }
-
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(4.0);
-
-        // Sort Options
-        let cur_sort = cfg.sort_by;
-        egui::ComboBox::from_id_salt("lib_sort_by_combo")
-            .selected_text(format!("↕ {}", cur_sort.display_name()))
-            .show_ui(ui, |ui| {
-                for &opt in &SortOption::ALL {
-                    if ui.selectable_label(cur_sort == opt, opt.display_name()).clicked() {
-                        events.push(LibraryEvent::SetSort(opt));
-                    }
+    if is_wide {
+        ui.horizontal(|ui| {
+            // Left: Search & Filter Pills
+            ui.label(RichText::new("🔍").size(13.0));
+            ui.add(
+                egui::TextEdit::singleline(search_query)
+                    .hint_text("Search library videos...")
+                    .desired_width(170.0),
+            );
+            if !search_query.is_empty() {
+                if ui.small_button("✕").on_hover_text("Clear search").clicked() {
+                    search_query.clear();
                 }
+            }
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            if pill_button(ui, "⚡ Funscripts", *filter_only_scripts, COLOR_EMERALD).clicked() {
+                *filter_only_scripts = !*filter_only_scripts;
+                events.push(LibraryEvent::SetFilterOnlyScripts(*filter_only_scripts));
+            }
+
+            if pill_button(ui, "⭐ Favorites", *filter_only_favorites, COLOR_AMBER).clicked() {
+                *filter_only_favorites = !*filter_only_favorites;
+                events.push(LibraryEvent::SetFilterOnlyFavorites(*filter_only_favorites));
+            }
+
+            // Right-aligned controls
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let shuffle_btn = egui::Button::new(
+                    RichText::new("🔀 Shuffle Play")
+                        .color(COLOR_CYAN)
+                        .strong()
+                        .size(11.5),
+                )
+                .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 20))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
+                .rounding(Rounding::same(6.0));
+
+                if ui.add(shuffle_btn).clicked() {
+                    events.push(LibraryEvent::PlayRandom);
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                let cur_view = cfg.view_mode;
+                if segmented_button(ui, "☰ List", cur_view == ViewMode::List).clicked() {
+                    events.push(LibraryEvent::SetViewMode(ViewMode::List));
+                }
+                if segmented_button(ui, "⊞ Grid", cur_view == ViewMode::Grid).clicked() {
+                    events.push(LibraryEvent::SetViewMode(ViewMode::Grid));
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                let cur_sort = cfg.sort_by;
+                egui::ComboBox::from_id_salt("lib_sort_by_combo")
+                    .selected_text(format!("↕ {}", cur_sort.display_name()))
+                    .show_ui(ui, |ui| {
+                        for &opt in &SortOption::ALL {
+                            if ui.selectable_label(cur_sort == opt, opt.display_name()).clicked() {
+                                events.push(LibraryEvent::SetSort(opt));
+                            }
+                        }
+                    });
             });
+        });
+    } else {
+        // Two compact rows for narrow windows
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("🔍").size(13.0));
+            ui.add(
+                egui::TextEdit::singleline(search_query)
+                    .hint_text("Search videos...")
+                    .desired_width(140.0),
+            );
+            if !search_query.is_empty() {
+                if ui.small_button("✕").on_hover_text("Clear search").clicked() {
+                    search_query.clear();
+                }
+            }
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            if pill_button(ui, "⚡ Funscripts", *filter_only_scripts, COLOR_EMERALD).clicked() {
+                *filter_only_scripts = !*filter_only_scripts;
+                events.push(LibraryEvent::SetFilterOnlyScripts(*filter_only_scripts));
+            }
+
+            if pill_button(ui, "⭐ Favorites", *filter_only_favorites, COLOR_AMBER).clicked() {
+                *filter_only_favorites = !*filter_only_favorites;
+                events.push(LibraryEvent::SetFilterOnlyFavorites(*filter_only_favorites));
+            }
+        });
 
         ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(4.0);
 
-        // View Mode Segmented Control
-        let cur_view = cfg.view_mode;
-        if segmented_button(ui, "⊞ Grid", cur_view == ViewMode::Grid).clicked() {
-            events.push(LibraryEvent::SetViewMode(ViewMode::Grid));
-        }
-        if segmented_button(ui, "☰ List", cur_view == ViewMode::List).clicked() {
-            events.push(LibraryEvent::SetViewMode(ViewMode::List));
-        }
+        ui.horizontal(|ui| {
+            let cur_sort = cfg.sort_by;
+            egui::ComboBox::from_id_salt("lib_sort_by_combo")
+                .selected_text(format!("↕ {}", cur_sort.display_name()))
+                .show_ui(ui, |ui| {
+                    for &opt in &SortOption::ALL {
+                        if ui.selectable_label(cur_sort == opt, opt.display_name()).clicked() {
+                            events.push(LibraryEvent::SetSort(opt));
+                        }
+                    }
+                });
 
-        ui.add_space(6.0);
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
 
-        // Shuffle Play
-        let shuffle_btn = egui::Button::new(
-            RichText::new("🔀 Shuffle Play")
-                .color(COLOR_CYAN)
-                .strong()
-                .size(11.5),
-        )
-        .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 20))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
-        .rounding(Rounding::same(6.0));
+            let cur_view = cfg.view_mode;
+            if segmented_button(ui, "⊞ Grid", cur_view == ViewMode::Grid).clicked() {
+                events.push(LibraryEvent::SetViewMode(ViewMode::Grid));
+            }
+            if segmented_button(ui, "☰ List", cur_view == ViewMode::List).clicked() {
+                events.push(LibraryEvent::SetViewMode(ViewMode::List));
+            }
 
-        if ui.add(shuffle_btn).clicked() {
-            events.push(LibraryEvent::PlayRandom);
-        }
-    });
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            let shuffle_btn = egui::Button::new(
+                RichText::new("🔀 Shuffle")
+                    .color(COLOR_CYAN)
+                    .strong()
+                    .size(11.0),
+            )
+            .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 20))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
+            .rounding(Rounding::same(6.0));
+
+            if ui.add(shuffle_btn).clicked() {
+                events.push(LibraryEvent::PlayRandom);
+            }
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -711,28 +793,35 @@ fn render_grid(
     thumbnails: &Arc<ThumbnailManager>,
     events: &mut Vec<LibraryEvent>,
 ) {
-    let available_width = ui.available_width().max(200.0);
-    let min_card_width = 240.0;
-    let spacing = 14.0;
-    let cols = (((available_width + spacing) / (min_card_width + spacing)).floor() as usize).max(1);
-    let card_width = ((available_width - (cols as f32 - 1.0) * spacing) / cols as f32).max(min_card_width);
-    let img_height = (card_width * 0.5625).clamp(115.0, 200.0);
-    let card_height = img_height + 92.0;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let scrollbar_margin = 12.0_f32;
+            let available_width = (ui.available_width().min(ui.max_rect().width()) - scrollbar_margin).max(220.0);
 
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        for chunk in items.chunks(cols) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = spacing;
-                for (i, item) in chunk.iter().enumerate() {
-                    thumbnails.ensure_thumbnails(ctx, &item.video_path, item.duration_secs);
+            let min_outer_card_width = 250.0_f32;
+            let spacing = 14.0_f32;
+            let card_padding = 16.0_f32; // 8.0 left + 8.0 right Frame margin
 
-                    ui.vertical(|ui| {
+            let cols = (((available_width + spacing) / (min_outer_card_width + spacing)).floor() as usize).max(1);
+            let outer_card_width = ((available_width - (cols as f32 - 1.0) * spacing) / cols as f32).max(min_outer_card_width);
+            let inner_card_width = outer_card_width - card_padding;
+
+            let img_height = (inner_card_width * 0.5625).clamp(115.0, 200.0);
+            let card_height = img_height + 92.0;
+
+            for chunk in items.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    for (i, item) in chunk.iter().enumerate() {
+                        thumbnails.ensure_thumbnails(ctx, &item.video_path, item.duration_secs);
+
                         render_grid_card(
                             ctx,
                             ui,
                             state,
                             item,
-                            card_width,
+                            inner_card_width,
                             card_height,
                             img_height,
                             chunk.len(),
@@ -741,12 +830,11 @@ fn render_grid(
                             thumbnails,
                             events,
                         );
-                    });
-                }
-            });
-            ui.add_space(spacing);
-        }
-    });
+                    }
+                });
+                ui.add_space(spacing);
+            }
+        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -755,7 +843,7 @@ fn render_grid_card(
     ui: &mut Ui,
     state: &mut LibraryViewState,
     item: &MediaItem,
-    card_width: f32,
+    inner_card_width: f32,
     card_height: f32,
     img_height: f32,
     chunk_len: usize,
@@ -779,11 +867,11 @@ fn render_grid_card(
         .rounding(Rounding::same(10.0))
         .inner_margin(Margin::same(8.0))
         .show(ui, |ui| {
-            ui.set_width(card_width);
+            ui.set_width(inner_card_width);
             ui.set_height(card_height);
 
             // 16:9 Thumbnail Poster Rect
-            let img_size = Vec2::new(card_width - 4.0, img_height);
+            let img_size = Vec2::new(inner_card_width, img_height);
             let (rect, resp) = ui.allocate_exact_size(img_size, Sense::click());
 
             let is_hovered = resp.hovered();
@@ -922,6 +1010,9 @@ fn render_grid_card(
 
             // Quick Action Buttons
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+
                 let play_btn = egui::Button::new(RichText::new("▶ Play").strong().size(11.0))
                     .fill(Color32::from_rgb(2, 132, 199))
                     .stroke(Stroke::new(1.0_f32, COLOR_CYAN))
@@ -1101,6 +1192,9 @@ fn render_list(
 
                         // Right Actions Column
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+
                             let play_btn = egui::Button::new(RichText::new("▶ Play").strong().size(11.5))
                                 .fill(Color32::from_rgb(2, 132, 199))
                                 .stroke(Stroke::new(1.0_f32, COLOR_CYAN))
