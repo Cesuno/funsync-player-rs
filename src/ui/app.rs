@@ -422,7 +422,6 @@ impl FunsyncApp {
             }
             PlayerEvent::AdjustVolume(d) => {
                 self.adjust_volume(d);
-                self.osd.show_toast("🔊", &format!("Volume {:.0}%", self.volume), Color32::WHITE);
             }
             PlayerEvent::ToggleFullscreen => {
                 self.pending_canvas_click = None;

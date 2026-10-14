@@ -127,8 +127,24 @@ impl PlayerView {
             events.push(PlayerEvent::CanvasSingleClick);
         }
 
+        // Mouse wheel volume control on video canvas (playing or paused)
+        // Active whenever hovering the video, excluding floating top/bottom bars when visible and open popovers/drawers
+        let is_over_bars = osd_alpha > 0.05 && pointer_pos.map_or(false, |p| top_rect.contains(p) || bot_rect.contains(p));
+        let is_over_drawers = (calibration_drawer_open || picture_popover_open)
+            && pointer_pos.map_or(false, |p| p.x > screen_rect.max.x - 560.0 && p.y < screen_rect.min.y + 800.0);
+        let in_screen = pointer_pos.map_or(false, |p| screen_rect.contains(p));
+        if (response.hovered() || in_screen) && !is_over_bars && !is_over_drawers {
+            let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
+            if scroll_y.abs() > 0.2 {
+                events.push(PlayerEvent::AdjustVolume(scroll_y.signum() as f64 * 5.0));
+            }
+        }
+
         // Floating Volume HUD overlay
         if let Some((hud_time, hud_vol)) = last_volume_hud {
+            if hud_time.elapsed().as_secs_f32() < 1.5 {
+                ctx.request_repaint();
+            }
             render_volume_hud(&ui.painter(), video_rect, hud_time, hud_vol);
         }
 
@@ -409,7 +425,9 @@ impl PlayerView {
                         }
                     }).response;
 
-                    if vol_ui_response.hovered() {
+                    let is_vol_hovered = vol_ui_response.hovered()
+                        || pointer_pos.map_or(false, |p| vol_ui_response.rect.expand(4.0).contains(p));
+                    if is_vol_hovered {
                         let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
                         if scroll_y.abs() > 0.2 {
                             events.push(PlayerEvent::AdjustVolume(scroll_y.signum() as f64 * 5.0));
@@ -476,7 +494,7 @@ fn render_volume_hud(painter: &egui::Painter, video_rect: Rect, hud_time: Instan
         let hud_w = 170.0;
         let hud_h = 38.0;
         let hud_rect = Rect::from_center_size(
-            Pos2::new(video_rect.center().x, video_rect.min.y + 44.0),
+            Pos2::new(video_rect.center().x, video_rect.min.y + 86.0),
             Vec2::new(hud_w, hud_h),
         );
         let bg_col = Color32::from_black_alpha((220.0 * alpha) as u8);
