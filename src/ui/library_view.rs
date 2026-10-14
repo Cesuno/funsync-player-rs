@@ -5,7 +5,7 @@ use crate::sync_worker::LivePlaybackMetrics;
 use crate::thumbnails::ThumbnailManager;
 use crate::ui::theme::{COLOR_CARD, COLOR_CYAN, COLOR_PANEL};
 use crate::ui::timeline::format_time;
-use egui::{Color32, Context, Frame, Pos2, Rect, RichText, Rounding, Stroke, Ui, Vec2};
+use egui::{Color32, Context, Frame, Margin, Pos2, Rect, RichText, Rounding, Stroke, Ui, Vec2};
 use parking_lot::RwLock;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,338 +70,313 @@ impl LibraryView {
         let lib_state = library.get_state();
         let cfg = config.read().clone();
 
-        // Check if media is currently loaded/active to show mini player
         let has_active_media = metrics.current_video_path.is_some() || mpv_stat.is_active;
 
-        let available_space = ui.available_rect_before_wrap();
-        let mini_bar_h = if has_active_media { 64.0 } else { 0.0 };
-
-        let content_rect = Rect::from_min_max(
-            available_space.min,
-            Pos2::new(available_space.max.x, available_space.max.y - mini_bar_h),
-        );
-
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_rect), |ui| {
-            ui.horizontal(|ui| {
-                // 1. Collapsible Sidebar
-                if state.sidebar_expanded {
-                    egui::SidePanel::left("library_sidebar_panel")
-                        .resizable(true)
-                        .min_width(200.0)
-                        .max_width(360.0)
-                        .default_width(250.0)
-                        .frame(
-                            Frame::none()
-                                .fill(COLOR_PANEL)
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(26, 36, 54)))
-                                .inner_margin(12.0),
-                        )
-                        .show_inside(ui, |ui| {
-                            // Header with collapse toggle
-                            ui.horizontal(|ui| {
-                                ui.heading(RichText::new("📁 Library").size(16.0).strong().color(Color32::WHITE));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.button("◀").on_hover_text("Collapse sidebar").clicked() {
-                                        state.sidebar_expanded = false;
-                                    }
-                                });
-                            });
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-
-                            // Section: Playlists
-                            ui.label(RichText::new("PLAYLISTS").size(10.5).color(Color32::from_rgb(148, 163, 184)).strong());
-                            ui.add_space(4.0);
-
-                            // All Videos
-                            let is_all = selected_playlist.is_none() && !*filter_only_favorites;
-                            if ui.selectable_label(is_all, RichText::new("🎬 All Videos").strong()).clicked() {
-                                *selected_playlist = None;
-                                *filter_only_favorites = false;
-                                events.push(LibraryEvent::SelectPlaylist(None));
-                                events.push(LibraryEvent::SetFilterOnlyFavorites(false));
-                            }
-
-                            // Favorites
-                            let fav_count = cfg.favorites.len();
-                            let fav_label = format!("⭐ Favorites ({})", fav_count);
-                            if ui.selectable_label(*filter_only_favorites, RichText::new(fav_label).strong()).clicked() {
-                                *filter_only_favorites = true;
-                                *selected_playlist = None;
-                                events.push(LibraryEvent::SetFilterOnlyFavorites(true));
-                                events.push(LibraryEvent::SelectPlaylist(None));
-                            }
-
-                            ui.add_space(6.0);
-
-                            // Custom Playlists List
-                            let playlist_names: Vec<String> = cfg.playlists.keys().cloned().collect();
-                            egui::ScrollArea::vertical()
-                                .max_height(140.0)
-                                .show(ui, |ui| {
-                                    for name in &playlist_names {
-                                        let count = cfg.playlists.get(name).map(|v| v.len()).unwrap_or(0);
-                                        let is_sel = selected_playlist.as_deref() == Some(name) && !*filter_only_favorites;
-                                        ui.horizontal(|ui| {
-                                            if ui.selectable_label(is_sel, format!("🎵 {} ({})", name, count)).clicked() {
-                                                *selected_playlist = Some(name.clone());
-                                                *filter_only_favorites = false;
-                                                events.push(LibraryEvent::SelectPlaylist(Some(name.clone())));
-                                                events.push(LibraryEvent::SetFilterOnlyFavorites(false));
-                                            }
-                                            if ui.small_button("✖").on_hover_text("Delete playlist").clicked() {
-                                                events.push(LibraryEvent::DeletePlaylist(name.clone()));
-                                            }
-                                        });
-                                    }
-                                });
-
-                            // New Playlist Input
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut state.new_playlist_name)
-                                        .hint_text("New Playlist...")
-                                        .desired_width(120.0),
-                                );
-                                if ui.button("➕").on_hover_text("Create playlist").clicked() && !state.new_playlist_name.trim().is_empty() {
-                                    let name = state.new_playlist_name.trim().to_string();
-                                    events.push(LibraryEvent::CreatePlaylist(name));
-                                    state.new_playlist_name.clear();
-                                }
-                            });
-
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-
-                            // Section: Watched Folders
-                            ui.label(RichText::new("WATCHED FOLDERS").size(10.5).color(Color32::from_rgb(148, 163, 184)).strong());
-                            ui.add_space(4.0);
-
-                            if ui.button("➕ Add Folder...").clicked() {
-                                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                    events.push(LibraryEvent::AddFolder(folder));
-                                }
-                            }
-
-                            ui.add_space(4.0);
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                for folder in &lib_state.watched_folders {
-                                    ui.horizontal(|ui| {
-                                        let folder_name = folder.file_name().and_then(|n| n.to_str()).unwrap_or("Folder");
-                                        ui.label(RichText::new(format!("📁 {}", folder_name)).strong().size(12.0));
-                                        if ui.small_button("✖").on_hover_text("Remove folder").clicked() {
-                                            events.push(LibraryEvent::RemoveFolder(folder.clone()));
-                                        }
-                                    });
-                                    ui.label(RichText::new(folder.to_string_lossy()).size(10.0).color(Color32::from_rgb(120, 130, 150)));
-                                    ui.add_space(3.0);
-                                }
-                            });
-
-                            ui.add_space(8.0);
-                            if ui.button("🔄 Rescan Folders").clicked() {
-                                events.push(LibraryEvent::RescanLibrary);
-                            }
-                        });
-                } else {
-                    // Collapsed narrow sidebar with expand button
-                    ui.allocate_ui(Vec2::new(32.0, ui.available_height()), |ui| {
-                        Frame::none()
-                            .fill(COLOR_PANEL)
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(26, 36, 54)))
-                            .inner_margin(4.0)
-                            .show(ui, |ui| {
-                                ui.vertical_centered(|ui| {
-                                    if ui.button("▶").on_hover_text("Expand sidebar").clicked() {
-                                        state.sidebar_expanded = true;
-                                    }
-                                });
-                            });
-                    });
-                }
-
-                // 2. Main Media Browser Area
-                ui.vertical(|ui| {
-                    // Modern Toolbar
-                    ui.horizontal_wrapped(|ui| {
-                        // Search bar
-                        ui.label(RichText::new("🔍").size(14.0));
-                        ui.add(
-                            egui::TextEdit::singleline(search_query)
-                                .hint_text("Search library videos...")
-                                .desired_width(220.0),
-                        );
-                        if !search_query.is_empty() {
-                            if ui.small_button("✖").clicked() {
-                                search_query.clear();
-                            }
-                        }
-
-                        ui.separator();
-
-                        // Filter Pills
-                        if ui.selectable_label(*filter_only_scripts, "⚡ Scripts Only").clicked() {
-                            *filter_only_scripts = !*filter_only_scripts;
-                            events.push(LibraryEvent::SetFilterOnlyScripts(*filter_only_scripts));
-                        }
-
-                        if ui.selectable_label(*filter_only_favorites, "⭐ Favorites").clicked() {
-                            *filter_only_favorites = !*filter_only_favorites;
-                            events.push(LibraryEvent::SetFilterOnlyFavorites(*filter_only_favorites));
-                        }
-
-                        ui.separator();
-
-                        // Sort dropdown
-                        let cur_sort = cfg.sort_by;
-                        egui::ComboBox::from_id_salt("lib_sort_by_combo")
-                            .selected_text(format!("↕ {}", cur_sort.display_name()))
-                            .show_ui(ui, |ui| {
-                                for &opt in &SortOption::ALL {
-                                    if ui.selectable_label(cur_sort == opt, opt.display_name()).clicked() {
-                                        events.push(LibraryEvent::SetSort(opt));
-                                    }
-                                }
-                            });
-
-                        ui.separator();
-
-                        // View mode switcher (Grid / List)
-                        let cur_view = cfg.view_mode;
-                        if ui.selectable_label(cur_view == ViewMode::Grid, "⊞ Grid").clicked() {
-                            events.push(LibraryEvent::SetViewMode(ViewMode::Grid));
-                        }
-                        if ui.selectable_label(cur_view == ViewMode::List, "☰ List").clicked() {
-                            events.push(LibraryEvent::SetViewMode(ViewMode::List));
-                        }
-
-                        ui.separator();
-
-                        // Shuffle play button
-                        let shuffle_btn = egui::Button::new(
-                            RichText::new("🔀 Shuffle Play")
-                                .color(COLOR_CYAN)
-                                .strong()
-                                .size(12.0),
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 20))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
-                        .rounding(Rounding::same(8.0));
-
-                        if ui.add(shuffle_btn).clicked() {
-                            events.push(LibraryEvent::PlayRandom);
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    // Filter items
-                    let active_items = get_filtered_items(&lib_state, &cfg, search_query, *filter_only_scripts, *filter_only_favorites, selected_playlist);
-
-                    if active_items.is_empty() {
-                        ui.centered_and_justified(|ui| {
-                            if lib_state.watched_folders.is_empty() {
-                                ui.label(
-                                    RichText::new("No media folders added yet.\nClick '+ Add Folder' on the left sidebar to add your video library.")
-                                        .color(Color32::GRAY)
-                                        .size(14.0),
-                                );
-                            } else {
-                                ui.label(RichText::new("No videos matching your search filter.").color(Color32::GRAY).size(14.0));
-                            }
-                        });
-                    } else {
-                        match cfg.view_mode {
-                            ViewMode::Grid => {
-                                render_grid(ctx, ui, state, &active_items, &cfg, thumbnails, &mut events);
-                            }
-                            ViewMode::List => {
-                                render_list(ctx, ui, state, &active_items, &cfg, thumbnails, &mut events);
-                            }
-                        }
-                    }
-                });
-            });
-        });
-
-        // 3. Floating Mini-Player Bar when media is active
+        // 1. Bottom Mini-Player Bar (carves bottom of ui if media is active)
         if has_active_media {
-            let mini_w = (available_space.width() - 40.0).clamp(400.0, 1100.0);
-            let mini_rect = Rect::from_center_size(
-                Pos2::new(available_space.center().x, available_space.max.y - 36.0),
-                Vec2::new(mini_w, 56.0),
-            );
+            egui::TopBottomPanel::bottom("library_mini_player_panel")
+                .frame(
+                    Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(12, 16, 26, 245))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(26, 36, 54)))
+                        .inner_margin(Margin::symmetric(14.0, 8.0)),
+                )
+                .show_inside(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        // Play / Pause button
+                        let play_icon = if mpv_stat.paused { "▶" } else { "⏸" };
+                        let play_btn = egui::Button::new(RichText::new(play_icon).color(Color32::WHITE).size(14.0).strong())
+                            .fill(Color32::from_rgb(2, 132, 199))
+                            .rounding(Rounding::same(8.0));
 
-            let painter = ui.painter();
-            painter.rect_filled(mini_rect, 14.0, Color32::from_rgba_unmultiplied(12, 16, 26, 240));
-            painter.rect_stroke(mini_rect, 14.0, Stroke::new(1.0_f32, Color32::from_white_alpha(45)));
+                        if ui.add(play_btn).clicked() {
+                            events.push(LibraryEvent::TogglePause);
+                        }
 
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(mini_rect.shrink(8.0)), |mini_ui| {
-                mini_ui.horizontal_centered(|ui| {
-                    // Play / Pause button
-                    let play_icon = if mpv_stat.paused { "▶" } else { "⏸" };
-                    let play_btn = egui::Button::new(RichText::new(play_icon).color(Color32::WHITE).size(15.0).strong())
-                        .fill(Color32::from_rgb(2, 132, 199))
-                        .rounding(Rounding::same(8.0));
+                        ui.add_space(6.0);
 
-                    if ui.add(play_btn).clicked() {
-                        events.push(LibraryEvent::TogglePause);
+                        // Title & Timecode
+                        let cur_secs = mpv_stat.position_secs.max(0.0);
+                        let dur_secs = if mpv_stat.duration_secs > 0.0 { mpv_stat.duration_secs } else { (metrics.duration_ms as f64 / 1000.0).max(1.0) };
+                        let time_str = format!("{} / {}", format_time(cur_secs), format_time(dur_secs));
+
+                        let title_w = (ui.available_width() - 440.0).max(80.0);
+                        ui.allocate_ui_with_layout(Vec2::new(title_w, ui.available_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&metrics.current_title).strong().size(13.0).color(Color32::WHITE)).truncate());
+                        });
+
+                        ui.label(RichText::new(time_str).size(11.0).color(Color32::from_rgb(148, 163, 184)));
+
+                        // Mini Scrub Bar
+                        let progress = (cur_secs / dur_secs).clamp(0.0, 1.0) as f32;
+                        let (bar_rect, bar_resp) = ui.allocate_exact_size(Vec2::new(100.0, 8.0), egui::Sense::click_and_drag());
+                        ui.painter().rect_filled(bar_rect, 4.0, Color32::from_rgb(30, 41, 59));
+                        let fill_w = bar_rect.width() * progress;
+                        ui.painter().rect_filled(Rect::from_min_max(bar_rect.min, Pos2::new(bar_rect.min.x + fill_w, bar_rect.max.y)), 4.0, COLOR_CYAN);
+                        if bar_resp.clicked() || bar_resp.dragged() {
+                            if let Some(pos) = bar_resp.interact_pointer_pos() {
+                                let pct = ((pos.x - bar_rect.min.x) / bar_rect.width()).clamp(0.0, 1.0);
+                                events.push(LibraryEvent::SeekAbsolute(pct as f64 * dur_secs));
+                            }
+                        }
+
+                        // Right Actions: Return to Player & mini motor badges
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let open_btn = egui::Button::new(
+                                RichText::new("🎬 Cinema Player ↗").color(Color32::WHITE).strong().size(12.0)
+                            )
+                            .fill(Color32::from_rgb(3, 105, 161))
+                            .stroke(Stroke::new(1.0_f32, COLOR_CYAN))
+                            .rounding(Rounding::same(10.0));
+
+                            if ui.add(open_btn).on_hover_text("Open Cinema Player View").clicked() {
+                                events.push(LibraryEvent::ReturnToPlayer);
+                            }
+
+                            let e1_pct = (metrics.edge_m1_power * 100.0).round() as u8;
+                            let e2_pct = (metrics.edge_m2_power * 100.0).round() as u8;
+                            let g1_pct = (metrics.gush_m1_power * 100.0).round() as u8;
+                            ui.label(RichText::new(format!("E1:{}% E2:{}% G:{}%", e1_pct, e2_pct, g1_pct)).size(10.5).color(Color32::from_rgb(0, 240, 255)));
+                        });
+                    });
+                });
+        }
+
+        // 2. Left Sidebar (carves left of ui)
+        if state.sidebar_expanded {
+            egui::SidePanel::left("library_sidebar_panel")
+                .resizable(true)
+                .min_width(180.0)
+                .max_width(340.0)
+                .default_width(240.0)
+                .frame(
+                    Frame::none()
+                        .fill(COLOR_PANEL)
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(26, 36, 54)))
+                        .inner_margin(12.0),
+                )
+                .show_inside(ui, |ui| {
+                    // Header with collapse toggle
+                    ui.horizontal(|ui| {
+                        ui.heading(RichText::new("📁 Library").size(16.0).strong().color(Color32::WHITE));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("◀").on_hover_text("Collapse sidebar").clicked() {
+                                state.sidebar_expanded = false;
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // Section: Playlists
+                    ui.label(RichText::new("PLAYLISTS").size(10.5).color(Color32::from_rgb(148, 163, 184)).strong());
+                    ui.add_space(4.0);
+
+                    let is_all = selected_playlist.is_none() && !*filter_only_favorites;
+                    if ui.selectable_label(is_all, RichText::new("🎬 All Videos").strong()).clicked() {
+                        *selected_playlist = None;
+                        *filter_only_favorites = false;
+                        events.push(LibraryEvent::SelectPlaylist(None));
+                        events.push(LibraryEvent::SetFilterOnlyFavorites(false));
+                    }
+
+                    let fav_count = cfg.favorites.len();
+                    let fav_label = format!("⭐ Favorites ({})", fav_count);
+                    if ui.selectable_label(*filter_only_favorites, RichText::new(fav_label).strong()).clicked() {
+                        *filter_only_favorites = true;
+                        *selected_playlist = None;
+                        events.push(LibraryEvent::SetFilterOnlyFavorites(true));
+                        events.push(LibraryEvent::SelectPlaylist(None));
+                    }
+
+                    ui.add_space(6.0);
+
+                    let playlist_names: Vec<String> = cfg.playlists.keys().cloned().collect();
+                    egui::ScrollArea::vertical()
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            for name in &playlist_names {
+                                let count = cfg.playlists.get(name).map(|v| v.len()).unwrap_or(0);
+                                let is_sel = selected_playlist.as_deref() == Some(name) && !*filter_only_favorites;
+                                ui.horizontal(|ui| {
+                                    if ui.selectable_label(is_sel, format!("🎵 {} ({})", name, count)).clicked() {
+                                        *selected_playlist = Some(name.clone());
+                                        *filter_only_favorites = false;
+                                        events.push(LibraryEvent::SelectPlaylist(Some(name.clone())));
+                                        events.push(LibraryEvent::SetFilterOnlyFavorites(false));
+                                    }
+                                    if ui.small_button("✖").on_hover_text("Delete playlist").clicked() {
+                                        events.push(LibraryEvent::DeletePlaylist(name.clone()));
+                                    }
+                                });
+                            }
+                        });
+
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.new_playlist_name)
+                                .hint_text("New Playlist...")
+                                .desired_width(120.0),
+                        );
+                        if ui.button("➕").on_hover_text("Create playlist").clicked() && !state.new_playlist_name.trim().is_empty() {
+                            let name = state.new_playlist_name.trim().to_string();
+                            events.push(LibraryEvent::CreatePlaylist(name));
+                            state.new_playlist_name.clear();
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // Watched Folders
+                    ui.label(RichText::new("WATCHED FOLDERS").size(10.5).color(Color32::from_rgb(148, 163, 184)).strong());
+                    ui.add_space(4.0);
+
+                    if ui.button("➕ Add Folder...").clicked() {
+                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                            events.push(LibraryEvent::AddFolder(folder));
+                        }
                     }
 
                     ui.add_space(4.0);
-
-                    // Title & Timecode
-                    let cur_secs = mpv_stat.position_secs.max(0.0);
-                    let dur_secs = if mpv_stat.duration_secs > 0.0 { mpv_stat.duration_secs } else { (metrics.duration_ms as f64 / 1000.0).max(1.0) };
-                    let time_str = format!("{} / {}", format_time(cur_secs), format_time(dur_secs));
-
-                    let title_w = (ui.available_width() - 440.0).max(80.0);
-                    ui.allocate_ui_with_layout(Vec2::new(title_w, ui.available_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&metrics.current_title).strong().size(13.0).color(Color32::WHITE)).truncate());
+                    egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                        for folder in &lib_state.watched_folders {
+                            ui.horizontal(|ui| {
+                                let folder_name = folder.file_name().and_then(|n| n.to_str()).unwrap_or("Folder");
+                                ui.label(RichText::new(format!("📁 {}", folder_name)).strong().size(12.0));
+                                if ui.small_button("✖").on_hover_text("Remove folder").clicked() {
+                                    events.push(LibraryEvent::RemoveFolder(folder.clone()));
+                                }
+                            });
+                            ui.label(RichText::new(folder.to_string_lossy()).size(10.0).color(Color32::from_rgb(120, 130, 150)));
+                            ui.add_space(3.0);
+                        }
                     });
 
-                    ui.label(RichText::new(time_str).size(11.0).color(Color32::from_rgb(148, 163, 184)));
-
-                    // Mini Scrub Bar
-                    let progress = (cur_secs / dur_secs).clamp(0.0, 1.0) as f32;
-                    let (bar_rect, bar_resp) = ui.allocate_exact_size(Vec2::new(100.0, 8.0), egui::Sense::click_and_drag());
-                    ui.painter().rect_filled(bar_rect, 4.0, Color32::from_rgb(30, 41, 59));
-                    let fill_w = bar_rect.width() * progress;
-                    ui.painter().rect_filled(Rect::from_min_max(bar_rect.min, Pos2::new(bar_rect.min.x + fill_w, bar_rect.max.y)), 4.0, COLOR_CYAN);
-                    if bar_resp.clicked() || bar_resp.dragged() {
-                        if let Some(pos) = bar_resp.interact_pointer_pos() {
-                            let pct = ((pos.x - bar_rect.min.x) / bar_rect.width()).clamp(0.0, 1.0);
-                            events.push(LibraryEvent::SeekAbsolute(pct as f64 * dur_secs));
-                        }
+                    ui.add_space(8.0);
+                    if ui.button("🔄 Rescan Folders").clicked() {
+                        events.push(LibraryEvent::RescanLibrary);
                     }
-
-                    // Right Actions
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let open_btn = egui::Button::new(
-                            RichText::new("🎬 Cinema Player ↗").color(Color32::WHITE).strong().size(12.0)
-                        )
-                        .fill(Color32::from_rgb(3, 105, 161))
-                        .stroke(Stroke::new(1.0_f32, COLOR_CYAN))
-                        .rounding(Rounding::same(10.0));
-
-                        if ui.add(open_btn).on_hover_text("Open Cinema Player View").clicked() {
-                            events.push(LibraryEvent::ReturnToPlayer);
+                });
+        } else {
+            egui::SidePanel::left("library_sidebar_collapsed")
+                .resizable(false)
+                .exact_width(32.0)
+                .frame(
+                    Frame::none()
+                        .fill(COLOR_PANEL)
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(26, 36, 54)))
+                        .inner_margin(4.0),
+                )
+                .show_inside(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if ui.button("▶").on_hover_text("Expand sidebar").clicked() {
+                            state.sidebar_expanded = true;
                         }
-
-                        // Mini motor gauges
-                        let e1_pct = (metrics.edge_m1_power * 100.0).round() as u8;
-                        let e2_pct = (metrics.edge_m2_power * 100.0).round() as u8;
-                        let g1_pct = (metrics.gush_m1_power * 100.0).round() as u8;
-                        ui.label(RichText::new(format!("E1:{}% E2:{}% G:{}%", e1_pct, e2_pct, g1_pct)).size(10.5).color(Color32::from_rgb(0, 240, 255)));
                     });
                 });
-            });
         }
+
+        // 3. Central Media Browser (takes all remaining space)
+        ui.vertical(|ui| {
+            // Toolbar
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("🔍").size(14.0));
+                ui.add(
+                    egui::TextEdit::singleline(search_query)
+                        .hint_text("Search library videos...")
+                        .desired_width(220.0),
+                );
+                if !search_query.is_empty() {
+                    if ui.small_button("✖").clicked() {
+                        search_query.clear();
+                    }
+                }
+
+                ui.separator();
+
+                if ui.selectable_label(*filter_only_scripts, "⚡ Scripts Only").clicked() {
+                    *filter_only_scripts = !*filter_only_scripts;
+                    events.push(LibraryEvent::SetFilterOnlyScripts(*filter_only_scripts));
+                }
+
+                if ui.selectable_label(*filter_only_favorites, "⭐ Favorites").clicked() {
+                    *filter_only_favorites = !*filter_only_favorites;
+                    events.push(LibraryEvent::SetFilterOnlyFavorites(*filter_only_favorites));
+                }
+
+                ui.separator();
+
+                let cur_sort = cfg.sort_by;
+                egui::ComboBox::from_id_salt("lib_sort_by_combo")
+                    .selected_text(format!("↕ {}", cur_sort.display_name()))
+                    .show_ui(ui, |ui| {
+                        for &opt in &SortOption::ALL {
+                            if ui.selectable_label(cur_sort == opt, opt.display_name()).clicked() {
+                                events.push(LibraryEvent::SetSort(opt));
+                            }
+                        }
+                    });
+
+                ui.separator();
+
+                let cur_view = cfg.view_mode;
+                if ui.selectable_label(cur_view == ViewMode::Grid, "⊞ Grid").clicked() {
+                    events.push(LibraryEvent::SetViewMode(ViewMode::Grid));
+                }
+                if ui.selectable_label(cur_view == ViewMode::List, "☰ List").clicked() {
+                    events.push(LibraryEvent::SetViewMode(ViewMode::List));
+                }
+
+                ui.separator();
+
+                let shuffle_btn = egui::Button::new(
+                    RichText::new("🔀 Shuffle Play")
+                        .color(COLOR_CYAN)
+                        .strong()
+                        .size(12.0),
+                )
+                .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 20))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
+                .rounding(Rounding::same(8.0));
+
+                if ui.add(shuffle_btn).clicked() {
+                    events.push(LibraryEvent::PlayRandom);
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            let active_items = get_filtered_items(&lib_state, &cfg, search_query, *filter_only_scripts, *filter_only_favorites, selected_playlist);
+
+            if active_items.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    if lib_state.watched_folders.is_empty() {
+                        ui.label(
+                            RichText::new("No media folders added yet.\nClick '+ Add Folder' on the left sidebar to add your video library.")
+                                .color(Color32::GRAY)
+                                .size(14.0),
+                        );
+                    } else {
+                        ui.label(RichText::new("No videos matching your search filter.").color(Color32::GRAY).size(14.0));
+                    }
+                });
+            } else {
+                match cfg.view_mode {
+                    ViewMode::Grid => {
+                        render_grid(ctx, ui, state, &active_items, &cfg, thumbnails, &mut events);
+                    }
+                    ViewMode::List => {
+                        render_list(ctx, ui, state, &active_items, &cfg, thumbnails, &mut events);
+                    }
+                }
+            }
+        });
 
         events
     }
@@ -462,7 +437,7 @@ fn render_grid(
     let img_height = (card_width * 0.5625).clamp(110.0, 190.0);
     let card_height = img_height + 96.0;
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for chunk in items.chunks(cols) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = spacing;
@@ -632,7 +607,7 @@ fn render_list(
     thumbnails: &Arc<ThumbnailManager>,
     events: &mut Vec<LibraryEvent>,
 ) {
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for (i, item) in items.iter().enumerate() {
             thumbnails.ensure_thumbnails(ctx, &item.video_path, item.duration_secs);
 
