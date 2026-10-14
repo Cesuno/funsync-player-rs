@@ -6,9 +6,6 @@ pub struct TimelineAction {
     pub seek_to_sec: Option<f64>,
     pub drag_started: bool,
     pub drag_stopped: bool,
-    pub set_loop_a: Option<f64>,
-    pub set_loop_b: Option<f64>,
-    pub clear_loop: bool,
 }
 
 pub struct TimelineWidget<'a> {
@@ -161,45 +158,7 @@ impl<'a> TimelineWidget<'a> {
             }
         }
 
-        // 5. Layer 4: A/B Loop Markers & Shaded Range
-        if let Some((loop_a, loop_b)) = self.metrics.a_b_loop {
-            let xa = rect.min.x + (loop_a / dur).clamp(0.0, 1.0) as f32 * rect.width();
-            let xb = rect.min.x + (loop_b / dur).clamp(0.0, 1.0) as f32 * rect.width();
 
-            let x_left = xa.min(xb);
-            let x_right = xa.max(xb);
-            let loop_rect = Rect::from_min_max(
-                Pos2::new(x_left, rect.min.y),
-                Pos2::new(x_right, rect.max.y),
-            );
-            painter.rect_filled(loop_rect, 0.0, Color32::from_rgba_unmultiplied(245, 158, 11, 40));
-
-            // Flag Marker A
-            painter.line_segment(
-                [Pos2::new(xa, rect.min.y), Pos2::new(xa, rect.max.y)],
-                Stroke::new(2.0_f32, Color32::from_rgb(245, 158, 11)),
-            );
-            painter.text(
-                Pos2::new(xa + 3.0, rect.min.y + 3.0),
-                egui::Align2::LEFT_TOP,
-                "[A]",
-                egui::FontId::monospace(10.0),
-                Color32::from_rgb(245, 158, 11),
-            );
-
-            // Flag Marker B
-            painter.line_segment(
-                [Pos2::new(xb, rect.min.y), Pos2::new(xb, rect.max.y)],
-                Stroke::new(2.0_f32, Color32::from_rgb(245, 158, 11)),
-            );
-            painter.text(
-                Pos2::new(xb - 3.0, rect.min.y + 3.0),
-                egui::Align2::RIGHT_TOP,
-                "[B]",
-                egui::FontId::monospace(10.0),
-                Color32::from_rgb(245, 158, 11),
-            );
-        }
 
         // 6. Layer 5: Auxiliary Real-Time Hardware Position Needle
         let phys_x = rect.min.x + progress * rect.width();
@@ -268,6 +227,15 @@ impl<'a> TimelineWidget<'a> {
 
         if response.drag_stopped() {
             action.drag_stopped = true;
+        }
+
+        // Mouse wheel scroll seeking when hovering timeline
+        if response.hovered() {
+            let scroll_delta = ui.input(|i| i.raw_scroll_delta.y);
+            if scroll_delta.abs() > 0.2 {
+                let seek_delta = (scroll_delta.signum() as f64) * 3.0;
+                action.seek_to_sec = Some((self.cur_secs + seek_delta).clamp(0.0, dur));
+            }
         }
 
         action

@@ -266,6 +266,7 @@ impl EmbeddedPlayer {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn pause(&mut self) -> Result<()> {
         self.mpv.set_property("pause", true)?;
         self.last_known_paused.set(true);

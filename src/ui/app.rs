@@ -34,7 +34,8 @@ pub struct FunsyncApp {
     thumbnails: Arc<ThumbnailManager>,
     gl: Option<Arc<glow::Context>>,
     embedded_player: Option<EmbeddedPlayer>,
-    use_embedded_player: bool,
+    playback_history: Vec<PathBuf>,
+    pending_canvas_click: Option<Instant>,
     current_playlist: Vec<PathBuf>,
     current_playlist_index: usize,
     volume: f64,
@@ -84,7 +85,7 @@ impl FunsyncApp {
                     Some(player)
                 }
                 Err(e) => {
-                    eprintln!("⚠️ Failed to initialize embedded libmpv player: {e}. Falling back to external MPV.");
+                    eprintln!("⚠️ Failed to initialize embedded libmpv player: {e}");
                     None
                 }
             }
@@ -92,7 +93,6 @@ impl FunsyncApp {
             None
         };
 
-        let use_embedded_player = embedded_player.is_some();
         crate::ui::theme::setup_custom_theme(&cc.egui_ctx);
 
         Self {
@@ -104,7 +104,8 @@ impl FunsyncApp {
             thumbnails,
             gl,
             embedded_player,
-            use_embedded_player,
+            playback_history: Vec::new(),
+            pending_canvas_click: None,
             current_playlist: Vec::new(),
             current_playlist_index: 0,
             volume: 100.0,
@@ -203,11 +204,23 @@ impl FunsyncApp {
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
+            self.is_fullscreen = fs;
+        }
         self.is_fullscreen = !self.is_fullscreen;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
     }
 
     fn play_media_item(&mut self, item: &MediaItem) {
+        // Record currently playing video in playback history if changing video
+        if let Some(player) = &self.embedded_player {
+            if let Some(cur_path) = player.get_path() {
+                if cur_path != item.video_path && self.playback_history.last() != Some(&cur_path) {
+                    self.playback_history.push(cur_path);
+                }
+            }
+        }
+
         let active_items = self.get_active_items();
         self.current_playlist = active_items.iter().map(|it| it.video_path.clone()).collect();
         self.current_playlist_index = self.current_playlist.iter().position(|p| p == &item.video_path).unwrap_or(0);
@@ -221,43 +234,23 @@ impl FunsyncApp {
             let _ = cfg.save();
         }
 
-        if self.use_embedded_player {
-            if let Some(player) = &mut self.embedded_player {
-                self.mpv.stop_external();
-                if let Err(e) = player.load_file(&item.video_path) {
-                    self.set_status(format!("Error loading video in embedded player: {e}"));
-                    return;
-                }
-                {
-                    let cfg = self.config.read();
-                    player.set_brightness(cfg.video_brightness);
-                    player.set_contrast(cfg.video_contrast);
-                    player.set_gamma(cfg.video_gamma);
-                    player.set_saturation(cfg.video_saturation);
-                    player.set_deband(cfg.video_deband);
-                }
-                let _ = player.set_volume(self.volume);
-                self.app_mode = AppMode::Player;
-                self.set_status(format!("Playing '{}'", item.title));
-            } else {
-                let _ = self.worker.play_playlist(&self.current_playlist, self.current_playlist_index);
-                self.app_mode = AppMode::Player;
-                self.set_status(format!("Playing '{}' in MPV window", item.title));
+        if let Some(player) = &mut self.embedded_player {
+            self.mpv.stop_external();
+            if let Err(e) = player.load_file(&item.video_path) {
+                self.set_status(format!("Error loading video in embedded player: {e}"));
+                return;
             }
-        } else {
-            if let Some(player) = &mut self.embedded_player {
-                let _ = player.pause();
+            {
+                let cfg = self.config.read();
+                player.set_brightness(cfg.video_brightness);
+                player.set_contrast(cfg.video_contrast);
+                player.set_gamma(cfg.video_gamma);
+                player.set_saturation(cfg.video_saturation);
+                player.set_deband(cfg.video_deband);
             }
-            let res = self.worker.play_playlist(&self.current_playlist, self.current_playlist_index);
-            match res {
-                Ok(_) => {
-                    self.app_mode = AppMode::Player;
-                    self.set_status(format!("Playing '{}' in external MPV window", item.title));
-                }
-                Err(e) => {
-                    self.set_status(format!("Error loading video: {e}"));
-                }
-            }
+            let _ = player.set_volume(self.volume);
+            self.app_mode = AppMode::Player;
+            self.set_status(format!("Playing '{}'", item.title));
         }
     }
 
@@ -271,6 +264,15 @@ impl FunsyncApp {
             return;
         }
 
+        // Record current video into playback history
+        if let Some(player) = &self.embedded_player {
+            if let Some(cur_path) = player.get_path() {
+                if self.playback_history.last() != Some(&cur_path) {
+                    self.playback_history.push(cur_path);
+                }
+            }
+        }
+
         if self.config.read().shuffle_mode {
             let mut rng = rand::thread_rng();
             self.current_playlist_index = rng.gen_range(0..self.current_playlist.len());
@@ -281,14 +283,10 @@ impl FunsyncApp {
         let target = self.current_playlist[self.current_playlist_index].clone();
         self.worker.update_active_scripts_for_path(&target);
 
-        if self.use_embedded_player {
-            if let Some(player) = &mut self.embedded_player {
-                let _ = player.load_file(&target);
-                let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
-                self.set_status(format!("Next: {stem}"));
-            }
-        } else {
-            self.mpv.playlist_next();
+        if let Some(player) = &mut self.embedded_player {
+            let _ = player.load_file(&target);
+            let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+            self.set_status(format!("Next: {stem}"));
         }
     }
 
@@ -302,23 +300,27 @@ impl FunsyncApp {
             return;
         }
 
-        self.current_playlist_index = if self.current_playlist_index == 0 {
-            self.current_playlist.len() - 1
+        // 1. Check history stack first: guarantees previous video is returned even in shuffle mode
+        let target = if let Some(prev) = self.playback_history.pop() {
+            if let Some(idx) = self.current_playlist.iter().position(|p| p == &prev) {
+                self.current_playlist_index = idx;
+            }
+            prev
         } else {
-            self.current_playlist_index - 1
+            self.current_playlist_index = if self.current_playlist_index == 0 {
+                self.current_playlist.len() - 1
+            } else {
+                self.current_playlist_index - 1
+            };
+            self.current_playlist[self.current_playlist_index].clone()
         };
 
-        let target = self.current_playlist[self.current_playlist_index].clone();
         self.worker.update_active_scripts_for_path(&target);
 
-        if self.use_embedded_player {
-            if let Some(player) = &mut self.embedded_player {
-                let _ = player.load_file(&target);
-                let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
-                self.set_status(format!("Previous: {stem}"));
-            }
-        } else {
-            self.mpv.playlist_prev();
+        if let Some(player) = &mut self.embedded_player {
+            let _ = player.load_file(&target);
+            let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+            self.set_status(format!("Previous: {stem}"));
         }
     }
 
@@ -336,80 +338,52 @@ impl FunsyncApp {
     }
 
     fn seek_relative(&mut self, offset_secs: f64) {
-        if self.use_embedded_player {
-            if let Some(player) = &mut self.embedded_player {
-                let cur = player.get_time_pos().unwrap_or(0.0);
-                let _ = player.seek((cur + offset_secs).max(0.0));
-                if player.is_paused() {
-                    self.worker.pause_sync();
-                }
-            }
-        } else {
-            self.mpv.seek(offset_secs);
-            if self.mpv.get_status().paused {
+        if let Some(player) = &mut self.embedded_player {
+            let cur = player.get_time_pos().unwrap_or(0.0);
+            let _ = player.seek((cur + offset_secs).max(0.0));
+            if player.is_paused() {
                 self.worker.pause_sync();
             }
         }
     }
 
     fn seek_absolute(&mut self, target_secs: f64) {
-        if self.use_embedded_player {
-            if let Some(player) = &mut self.embedded_player {
-                let _ = player.seek(target_secs.max(0.0));
-                if player.is_paused() {
-                    self.worker.pause_sync();
-                }
-            }
-        } else {
-            self.mpv.seek_absolute(target_secs);
-            if self.mpv.get_status().paused {
+        if let Some(player) = &mut self.embedded_player {
+            let _ = player.seek(target_secs.max(0.0));
+            if player.is_paused() {
                 self.worker.pause_sync();
             }
         }
     }
 
     fn toggle_pause(&mut self) {
-        if self.use_embedded_player {
-            if let Some(player) = &mut self.embedded_player {
-                let _ = player.toggle_pause();
-                let paused = player.is_paused();
-                self.mpv.update_from_embedded(
-                    player.get_path(),
-                    player.get_time_pos().unwrap_or(0.0),
-                    player.get_duration().unwrap_or(0.0),
-                    paused,
-                    player.get_speed(),
-                );
-                if paused {
-                    self.worker.pause_sync();
-                }
-            }
-        } else {
-            let was_paused = self.mpv.get_status().paused;
-            self.mpv.toggle_pause();
-            if !was_paused {
+        if let Some(player) = &mut self.embedded_player {
+            let _ = player.toggle_pause();
+            let paused = player.is_paused();
+            self.mpv.update_from_embedded(
+                player.get_path(),
+                player.get_time_pos().unwrap_or(0.0),
+                player.get_duration().unwrap_or(0.0),
+                paused,
+                player.get_speed(),
+            );
+            if paused {
                 self.worker.pause_sync();
             }
         }
     }
 
     fn set_speed(&mut self, speed: f64) {
-        if self.use_embedded_player {
-            if let Some(player) = &mut self.embedded_player {
-                let _ = player.set_speed(speed);
-            }
-        } else {
-            self.mpv.set_speed(speed);
+        if let Some(player) = &mut self.embedded_player {
+            let _ = player.set_speed(speed);
         }
     }
 
     fn set_volume(&mut self, volume: f64) {
         self.volume = volume.clamp(0.0, 100.0);
         self.mpv.set_volume(self.volume as i64);
-        if self.use_embedded_player {
-            if let Some(player) = &mut self.embedded_player {
-                let _ = player.set_volume(self.volume);
-            }
+        if let Some(player) = &mut self.embedded_player {
+            let _ = player.set_volume(self.volume);
         }
         self.last_volume_hud = Some((Instant::now(), self.volume));
     }
@@ -432,14 +406,13 @@ impl FunsyncApp {
                 self.app_mode = AppMode::Library;
             }
             PlayerEvent::TogglePause => {
+                self.pending_canvas_click = None;
                 self.toggle_pause();
                 let p = self.worker.get_metrics().is_playing;
                 self.osd.show_toast(if p { "▶" } else { "⏸" }, if p { "Playing" } else { "Paused" }, COLOR_CYAN);
             }
-            PlayerEvent::SeekRelative(s) => {
-                self.seek_relative(s);
-                let icon = if s > 0.0 { "⏩" } else { "⏪" };
-                self.osd.show_toast(icon, &format!("{:+.0}s Seek", s), Color32::from_rgb(56, 189, 248));
+            PlayerEvent::CanvasSingleClick => {
+                self.pending_canvas_click = Some(Instant::now());
             }
             PlayerEvent::SeekAbsolute(s) => {
                 self.seek_absolute(s);
@@ -452,6 +425,7 @@ impl FunsyncApp {
                 self.osd.show_toast("🔊", &format!("Volume {:.0}%", self.volume), Color32::WHITE);
             }
             PlayerEvent::ToggleFullscreen => {
+                self.pending_canvas_click = None;
                 self.toggle_fullscreen(ctx);
                 self.osd.show_toast("⛶", if self.is_fullscreen { "Fullscreen" } else { "Windowed" }, Color32::WHITE);
             }
@@ -467,18 +441,6 @@ impl FunsyncApp {
             PlayerEvent::SetSpeed(spd) => {
                 self.set_speed(spd);
                 self.osd.show_toast("⚡", &format!("Speed: {:.2}x", spd), Color32::WHITE);
-            }
-            PlayerEvent::SetLoopA(pos) => {
-                self.worker.set_loop_a(pos);
-                self.osd.show_toast("🔁", &format!("Loop Point A: {}", crate::ui::timeline::format_time(pos)), Color32::from_rgb(245, 158, 11));
-            }
-            PlayerEvent::SetLoopB(pos) => {
-                self.worker.set_loop_b(pos);
-                self.osd.show_toast("🔁", &format!("Loop Point B: {}", crate::ui::timeline::format_time(pos)), Color32::from_rgb(245, 158, 11));
-            }
-            PlayerEvent::ClearLoop => {
-                self.worker.clear_loop();
-                self.osd.show_toast("↺", "Cleared A/B Loop", Color32::from_rgb(245, 158, 11));
             }
             PlayerEvent::ToggleToysDrawer => {
                 self.calibration_drawer_open = !self.calibration_drawer_open;
@@ -507,24 +469,6 @@ impl FunsyncApp {
                     }
                     let s_name = script_path.file_name().unwrap_or_default().to_string_lossy();
                     self.set_status(format!("Switched funscript to {s_name}"));
-                }
-            }
-            PlayerEvent::ToggleEmbeddedMode => {
-                self.use_embedded_player = !self.use_embedded_player;
-                if self.use_embedded_player {
-                    self.mpv.stop_external();
-                    if let Some(target) = self.current_playlist.get(self.current_playlist_index) {
-                        if let Some(p) = &mut self.embedded_player {
-                            let _ = p.load_file(target);
-                        }
-                    }
-                    self.set_status("Switched to Embedded In-App Player");
-                } else {
-                    if let Some(p) = &mut self.embedded_player {
-                        let _ = p.pause();
-                    }
-                    let _ = self.worker.play_playlist(&self.current_playlist, self.current_playlist_index);
-                    self.set_status("Switched to External MPV Window");
                 }
             }
             PlayerEvent::SetScrubbing(scrub) => {
@@ -883,35 +827,36 @@ impl eframe::App for FunsyncApp {
             }
         }
 
+        // Sync fullscreen state with viewport
+        if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
+            self.is_fullscreen = fs;
+        }
+
+        // Deferred single-click pause check (220ms timer prevents double-click toggle stutter)
+        if let Some(click_time) = self.pending_canvas_click {
+            if click_time.elapsed().as_millis() >= 220 {
+                self.pending_canvas_click = None;
+                self.toggle_pause();
+                let p = self.worker.get_metrics().is_playing;
+                self.osd.show_toast(if p { "▶" } else { "⏸" }, if p { "Playing" } else { "Paused" }, COLOR_CYAN);
+            }
+        }
+
         // Apply UI High-DPI Scaling
         let current_scale = self.config.read().ui_scale;
         ctx.set_pixels_per_point(current_scale);
 
-        // Sync player state
-        if self.use_embedded_player {
-            if let Some(player) = &mut self.embedded_player {
-                let cur_pos = player.get_time_pos().unwrap_or(0.0);
-                let dur = player.get_duration().unwrap_or(0.0);
-                let paused = player.is_paused();
-                let spd = player.get_speed();
-                let path = player.get_path();
-                self.mpv.update_from_embedded(path, cur_pos, dur, paused, spd);
+        // Sync embedded player state to mpv controller and worker
+        if let Some(player) = &mut self.embedded_player {
+            let cur_pos = player.get_time_pos().unwrap_or(0.0);
+            let dur = player.get_duration().unwrap_or(0.0);
+            let paused = player.is_paused();
+            let spd = player.get_speed();
+            let path = player.get_path();
+            self.mpv.update_from_embedded(path, cur_pos, dur, paused, spd);
 
-                if player.eof_reached() && self.config.read().auto_next_on_eof {
-                    self.play_next();
-                }
-            }
-        } else {
-            if let Some(new_path) = self.mpv.take_file_changed() {
-                self.worker.update_active_scripts_for_path(&new_path);
-                let stem = new_path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
-                self.set_status(format!("Track changed in MPV: {stem}"));
-            }
-
-            if self.mpv.take_eof() {
-                if self.config.read().auto_next_on_eof {
-                    self.play_next();
-                }
+            if player.eof_reached() && self.config.read().auto_next_on_eof {
+                self.play_next();
             }
         }
 
@@ -1008,7 +953,6 @@ impl eframe::App for FunsyncApp {
                             self.volume,
                             self.last_volume_hud,
                             self.is_fullscreen,
-                            self.use_embedded_player,
                             &mut self.embedded_player,
                             self.gl.as_deref(),
                             &metrics,
@@ -1120,19 +1064,6 @@ impl eframe::App for FunsyncApp {
             self.osd.show_toast("⚡", &format!("Sync Nudge: +10ms ({}ms total)", off), COLOR_CYAN);
         }
 
-        // A/B Loop Hotkeys: I sets A, O sets B, \ clears loop
-        if ctx.input(|i| i.key_pressed(egui::Key::I)) {
-            self.worker.set_loop_a(cur_secs);
-            self.osd.show_toast("🔁", &format!("Set Loop Point A at {}", crate::ui::timeline::format_time(cur_secs)), Color32::from_rgb(245, 158, 11));
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::O)) {
-            self.worker.set_loop_b(cur_secs);
-            self.osd.show_toast("🔁", &format!("Set Loop Point B at {}", crate::ui::timeline::format_time(cur_secs)), Color32::from_rgb(245, 158, 11));
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Backslash)) {
-            self.worker.clear_loop();
-            self.osd.show_toast("↺", "Cleared A/B Loop", Color32::from_rgb(245, 158, 11));
-        }
 
         // Continuous AI generator UI updates if running
         if self.ai_generator.is_running() {

@@ -335,14 +335,17 @@ impl MpvController {
         self.play_playlist(&[path.to_path_buf()], 0)
     }
 
+    #[allow(dead_code)]
     pub fn playlist_next(&self) {
         self.send_command(&["playlist-next"]);
     }
 
+    #[allow(dead_code)]
     pub fn playlist_prev(&self) {
         self.send_command(&["playlist-prev"]);
     }
 
+    #[allow(dead_code)]
     pub fn toggle_pause(&self) {
         self.send_command(&["cycle", "pause"]);
     }
@@ -356,10 +359,12 @@ impl MpvController {
         self.send_command(&["seek", &relative_secs.to_string(), "relative"]);
     }
 
+    #[allow(dead_code)]
     pub fn seek_absolute(&self, abs_secs: f64) {
         self.send_command(&["seek", &abs_secs.to_string(), "absolute"]);
     }
 
+    #[allow(dead_code)]
     pub fn set_speed(&self, speed: f64) {
         self.send_command(&["set", "speed", &speed.to_string()]);
     }
@@ -372,10 +377,12 @@ impl MpvController {
         self.status.read().clone()
     }
 
+    #[allow(dead_code)]
     pub fn take_eof(&self) -> bool {
         self.eof_reached.swap(false, Ordering::Relaxed)
     }
 
+    #[allow(dead_code)]
     pub fn take_file_changed(&self) -> Option<PathBuf> {
         self.file_changed.write().take()
     }

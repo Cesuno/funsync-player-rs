@@ -562,6 +562,7 @@ impl SyncWorker {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn play_playlist(
         &self,
         playlist: &[PathBuf],
@@ -663,6 +664,7 @@ impl SyncWorker {
         }
     }
 
+    #[allow(dead_code)]
     pub fn set_loop_a(&self, pos_sec: f64) {
         let mut loop_lock = self.a_b_loop.write();
         let new_loop = match *loop_lock {
@@ -673,6 +675,7 @@ impl SyncWorker {
         self.metrics.write().a_b_loop = new_loop;
     }
 
+    #[allow(dead_code)]
     pub fn set_loop_b(&self, pos_sec: f64) {
         let mut loop_lock = self.a_b_loop.write();
         let new_loop = match *loop_lock {
@@ -683,6 +686,7 @@ impl SyncWorker {
         self.metrics.write().a_b_loop = new_loop;
     }
 
+    #[allow(dead_code)]
     pub fn clear_loop(&self) {
         *self.a_b_loop.write() = None;
         self.metrics.write().a_b_loop = None;
