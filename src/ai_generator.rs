@@ -110,20 +110,31 @@ impl Default for AiJobParams {
     }
 }
 
+pub fn canonical_video_hash(video_path: &Path) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let canonical = std::fs::canonicalize(video_path).unwrap_or_else(|_| video_path.to_path_buf());
+    let path_str = canonical.to_string_lossy();
+    let mut hasher = DefaultHasher::new();
+    path_str.hash(&mut hasher);
+    let h = hasher.finish();
+    format!("{:08x}", (h ^ (h >> 32)) as u32)
+}
+
 impl AiJobParams {
-    pub fn new_for_video(video_path: &Path, output_variant: &str) -> Self {
-        let parent = video_path.parent().unwrap_or(Path::new(""));
+    pub fn new_for_video(video_path: &Path, output_dir: &Path, output_variant: &str) -> Self {
         let stem = video_path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
-        
+        let hash = canonical_video_hash(video_path);
+
         let output_filename = if output_variant.is_empty() || output_variant == "ai" {
-            format!("{}.ai.funscript", stem)
+            format!("{}_{}.ai.funscript", stem, hash)
         } else if output_variant == "primary" || output_variant == "default" {
-            format!("{}.funscript", stem)
+            format!("{}_{}.funscript", stem, hash)
         } else {
-            format!("{}.{}.funscript", stem, output_variant)
+            format!("{}_{}.{}.funscript", stem, hash, output_variant)
         };
 
-        let output_path = parent.join(output_filename);
+        let output_path = output_dir.join(output_filename);
 
         Self {
             video_path: video_path.to_path_buf(),
@@ -210,6 +221,10 @@ impl AiGenerator {
         let state_clone = self.state.clone();
         let video_path = params.video_path.clone();
         let output_path = params.output_path.clone();
+
+        if let Some(parent) = output_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
 
         *self.state.write() = AiJobState::Running {
             video_path: video_path.clone(),
@@ -344,13 +359,24 @@ mod tests {
     #[test]
     fn test_output_path_generation() {
         let video = Path::new("/videos/dance_party.mp4");
-        let params_ai = AiJobParams::new_for_video(video, "ai");
-        assert_eq!(params_ai.output_path, PathBuf::from("/videos/dance_party.ai.funscript"));
+        let central_dir = Path::new("/home/user/.local/share/funsync/scripts");
+        let hash = canonical_video_hash(video);
 
-        let params_primary = AiJobParams::new_for_video(video, "primary");
-        assert_eq!(params_primary.output_path, PathBuf::from("/videos/dance_party.funscript"));
+        let params_ai = AiJobParams::new_for_video(video, central_dir, "ai");
+        let expected_ai = central_dir.join(format!("dance_party_{}.ai.funscript", hash));
+        assert_eq!(params_ai.output_path, expected_ai);
 
-        let params_custom = AiJobParams::new_for_video(video, "soft");
-        assert_eq!(params_custom.output_path, PathBuf::from("/videos/dance_party.soft.funscript"));
+        let params_primary = AiJobParams::new_for_video(video, central_dir, "primary");
+        let expected_primary = central_dir.join(format!("dance_party_{}.funscript", hash));
+        assert_eq!(params_primary.output_path, expected_primary);
+
+        let params_custom = AiJobParams::new_for_video(video, central_dir, "soft");
+        let expected_custom = central_dir.join(format!("dance_party_{}.soft.funscript", hash));
+        assert_eq!(params_custom.output_path, expected_custom);
+
+        // Test that different paths with same filename produce distinct hashes
+        let video_alt = Path::new("/other/dance_party.mp4");
+        let hash_alt = canonical_video_hash(video_alt);
+        assert_ne!(hash, hash_alt);
     }
 }

@@ -131,7 +131,8 @@ impl FunsyncApp {
     }
 
     pub fn open_ai_generator_dialog(&mut self, video_path: PathBuf) {
-        let mut params = AiJobParams::new_for_video(&video_path, "ai");
+        let scripts_dir = self.config.read().ai_scripts_dir.clone();
+        let mut params = AiJobParams::new_for_video(&video_path, &scripts_dir, "ai");
         AiStylePreset::Balanced.apply_to_params(&mut params);
         self.ai_dialog_video = Some(video_path);
         self.ai_dialog_variant = "ai".to_string();
@@ -142,11 +143,21 @@ impl FunsyncApp {
     }
 
     fn play_video_path(&mut self, video_path: &Path) {
+        let central_dir = self.config.read().ai_scripts_dir.clone();
         let state = self.library.get_state();
         if let Some(item) = state.items.iter().find(|it| it.video_path == video_path) {
             self.play_media_item(&item.clone());
+        } else if let Some(item) =
+            MediaItem::from_video_path_with_central(video_path, Some(&central_dir))
+        {
+            self.play_media_item(&item);
         } else {
             let stem = video_path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+            let is_hidden = video_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.starts_with('.'))
+                .unwrap_or(false);
             let item = MediaItem {
                 id: video_path.to_string_lossy().to_string(),
                 title: stem.to_string(),
@@ -159,6 +170,7 @@ impl FunsyncApp {
                 modified_time_ms: 0,
                 duration_secs: None,
                 available_funscripts: Vec::new(),
+                is_hidden,
             };
             self.play_media_item(&item);
         }
@@ -175,8 +187,25 @@ impl FunsyncApp {
         let cfg = self.config.read();
         let q = self.search_query.to_lowercase();
 
-        let mut filtered: Vec<MediaItem> = lib_state
-            .items
+        let base_items: Vec<MediaItem> = if self.filter_only_favorites {
+            cfg.favorites
+                .iter()
+                .filter_map(|p| MediaItem::from_video_path_with_central(p, Some(&cfg.ai_scripts_dir)))
+                .collect()
+        } else if let Some(ref pl) = self.selected_playlist {
+            cfg.playlists
+                .get(pl)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|p| MediaItem::from_video_path_with_central(p, Some(&cfg.ai_scripts_dir)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            lib_state.items.clone()
+        };
+
+        let mut filtered: Vec<MediaItem> = base_items
             .into_iter()
             .filter(|item| {
                 let matches_q = q.is_empty() || item.title.to_lowercase().contains(&q);
@@ -184,18 +213,7 @@ impl FunsyncApp {
                     || item.primary_funscript.is_some()
                     || item.edge_funscript.is_some()
                     || item.gush_funscript.is_some();
-                let matches_fav = !self.filter_only_favorites || cfg.favorites.contains(&item.video_path);
-
-                let matches_playlist = match &self.selected_playlist {
-                    Some(name) => cfg
-                        .playlists
-                        .get(name)
-                        .map(|list| list.contains(&item.video_path))
-                        .unwrap_or(false),
-                    None => true,
-                };
-
-                matches_q && matches_script && matches_fav && matches_playlist
+                matches_q && matches_script
             })
             .collect();
 
@@ -525,35 +543,15 @@ impl FunsyncApp {
                     self.selected_playlist = None;
                 }
             }
-            LibraryEvent::AddFolder(folder) => {
-                self.library.add_folder(folder.clone());
-                {
-                    let mut cfg = self.config.write();
-                    if !cfg.watched_folders.contains(&folder) {
-                        cfg.watched_folders.push(folder);
-                        let _ = cfg.save();
-                    }
-                }
-                self.set_status("Added folder to watched library");
-            }
-            LibraryEvent::RemoveFolder(folder) => {
-                self.library.remove_folder(&folder);
-                {
-                    let mut cfg = self.config.write();
-                    cfg.watched_folders.retain(|f| f != &folder);
-                    let _ = cfg.save();
-                }
-                self.set_status("Removed folder from library");
-            }
-            LibraryEvent::RescanLibrary => {
-                self.library.rescan();
-                self.set_status("Rescanning media folders...");
-            }
             LibraryEvent::SelectPlaylist(name) => {
                 self.selected_playlist = name;
+                self.filter_only_favorites = false;
             }
             LibraryEvent::SetFilterOnlyFavorites(fav) => {
                 self.filter_only_favorites = fav;
+                if fav {
+                    self.selected_playlist = None;
+                }
             }
             LibraryEvent::SetFilterOnlyScripts(scripts) => {
                 self.filter_only_scripts = scripts;
@@ -576,6 +574,87 @@ impl FunsyncApp {
             }
             LibraryEvent::ReturnToPlayer => {
                 self.app_mode = AppMode::Player;
+            }
+            LibraryEvent::NavigateTo(dir) => {
+                self.library.navigate_to(dir.clone());
+                {
+                    let mut cfg = self.config.write();
+                    cfg.current_dir = Some(dir.clone());
+                    let _ = cfg.save();
+                }
+                self.selected_playlist = None;
+                self.filter_only_favorites = false;
+                self.set_status(format!("Opened folder '{}'", dir.display()));
+            }
+            LibraryEvent::NavigateUp => {
+                self.library.navigate_up();
+                let cur = self.library.get_state().current_dir;
+                {
+                    let mut cfg = self.config.write();
+                    cfg.current_dir = Some(cur);
+                    let _ = cfg.save();
+                }
+                self.selected_playlist = None;
+                self.filter_only_favorites = false;
+            }
+            LibraryEvent::NavigateBack => {
+                self.library.navigate_back();
+                let cur = self.library.get_state().current_dir;
+                {
+                    let mut cfg = self.config.write();
+                    cfg.current_dir = Some(cur);
+                    let _ = cfg.save();
+                }
+                self.selected_playlist = None;
+                self.filter_only_favorites = false;
+            }
+            LibraryEvent::NavigateForward => {
+                self.library.navigate_forward();
+                let cur = self.library.get_state().current_dir;
+                {
+                    let mut cfg = self.config.write();
+                    cfg.current_dir = Some(cur);
+                    let _ = cfg.save();
+                }
+                self.selected_playlist = None;
+                self.filter_only_favorites = false;
+            }
+            LibraryEvent::RefreshCurrentDir => {
+                self.library.refresh();
+                self.set_status("Refreshed folder");
+            }
+            LibraryEvent::PinFolder(folder) => {
+                let mut cfg = self.config.read().clone();
+                if !cfg.pinned_folders.contains(&folder) {
+                    cfg.pinned_folders.push(folder.clone());
+                    let _ = cfg.save();
+                    *self.config.write() = cfg;
+                    self.set_status(format!("Pinned folder '{}'", folder.display()));
+                }
+            }
+            LibraryEvent::UnpinFolder(folder) => {
+                let mut cfg = self.config.read().clone();
+                cfg.pinned_folders.retain(|f| f != &folder);
+                let _ = cfg.save();
+                *self.config.write() = cfg;
+                self.set_status(format!("Unpinned folder '{}'", folder.display()));
+            }
+            LibraryEvent::SetShowHidden(show) => {
+                {
+                    let mut cfg = self.config.write();
+                    cfg.show_hidden_files = show;
+                    let _ = cfg.save();
+                }
+                self.library.set_show_hidden(show);
+                self.osd.show_toast(
+                    "👁",
+                    if show {
+                        "Hidden Files: Shown"
+                    } else {
+                        "Hidden Files: Hidden"
+                    },
+                    COLOR_CYAN,
+                );
             }
         }
     }
@@ -621,7 +700,7 @@ impl FunsyncApp {
 
                             // Output funscript file selection
                             egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.label(RichText::new("Output Funscript File:").strong());
+                                ui.label(RichText::new("Output Funscript Configuration:").strong());
                                 
                                 let prev_variant = self.ai_dialog_variant.clone();
                                 ui.horizontal(|ui| {
@@ -629,15 +708,52 @@ impl FunsyncApp {
                                     ui.radio_value(&mut self.ai_dialog_variant, "primary".to_string(), "Primary Script (.funscript)");
                                 });
 
-                                if self.ai_dialog_variant != prev_variant {
-                                    self.ai_dialog_params = AiJobParams::new_for_video(&video_path, &self.ai_dialog_variant);
+                                let cur_scripts_dir = self.config.read().ai_scripts_dir.clone();
+                                let mut dir_changed = false;
+
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Save Folder:").size(11.0).color(Color32::GRAY));
+                                    ui.label(
+                                        RichText::new(cur_scripts_dir.to_string_lossy())
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(0, 229, 255)),
+                                    );
+                                    if ui
+                                        .small_button("📂 Change...")
+                                        .on_hover_text("Choose another central folder for AI scripts")
+                                        .clicked()
+                                    {
+                                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                            {
+                                                let mut cfg = self.config.write();
+                                                cfg.ai_scripts_dir = folder.clone();
+                                                let _ = cfg.save();
+                                            }
+                                            self.library.set_central_scripts_dir(folder);
+                                            dir_changed = true;
+                                        }
+                                    }
+                                });
+
+                                if self.ai_dialog_variant != prev_variant || dir_changed {
+                                    let scripts_dir = self.config.read().ai_scripts_dir.clone();
+                                    self.ai_dialog_params = AiJobParams::new_for_video(
+                                        &video_path,
+                                        &scripts_dir,
+                                        &self.ai_dialog_variant,
+                                    );
                                     self.ai_dialog_preset.apply_to_params(&mut self.ai_dialog_params);
                                 }
 
-                                let out_name = self.ai_dialog_params.output_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                                let out_name = self
+                                    .ai_dialog_params
+                                    .output_path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("");
                                 let file_exists = self.ai_dialog_params.output_path.exists();
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Destination:").size(11.0).color(Color32::GRAY));
+                                    ui.label(RichText::new("Filename:").size(11.0).color(Color32::GRAY));
                                     ui.label(RichText::new(out_name).size(11.0).strong().color(Color32::WHITE));
                                     if file_exists {
                                         ui.label(RichText::new("⚠️ Overwrites existing file").size(10.0).color(Color32::from_rgb(255, 180, 50)));
@@ -884,7 +1000,9 @@ impl eframe::App for FunsyncApp {
                     s_name.starts_with(vid_stem)
                 }).cloned();
 
-                let available = LibraryManager::discover_funscripts_for_video(vid);
+                let central_dir = self.config.read().ai_scripts_dir.clone();
+                let available =
+                    LibraryManager::discover_funscripts_for_video(vid, Some(&central_dir));
                 let mut all_scripts = available;
                 for s in &funscripts {
                     if !all_scripts.contains(s) {
@@ -901,6 +1019,12 @@ impl eframe::App for FunsyncApp {
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
 
+                let is_hidden = vid
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.starts_with('.'))
+                    .unwrap_or(false);
+
                 let item = MediaItem {
                     id: vid.to_string_lossy().to_string(),
                     title: vid_stem.to_string(),
@@ -913,6 +1037,7 @@ impl eframe::App for FunsyncApp {
                     modified_time_ms,
                     duration_secs: None,
                     available_funscripts: all_scripts,
+                    is_hidden,
                 };
 
                 self.play_media_item(&item);
@@ -988,6 +1113,27 @@ impl eframe::App for FunsyncApp {
                     }
                 }
             });
+
+        // File Explorer Keyboard Shortcuts in Library Mode
+        if self.app_mode == AppMode::Library && !ctx.wants_keyboard_input() {
+            let alt_down = ctx.input(|i| i.modifiers.alt);
+            let ctrl_down = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
+
+            if ctrl_down && ctx.input(|i| i.key_pressed(egui::Key::H)) {
+                let new_val = !self.config.read().show_hidden_files;
+                self.handle_library_event(LibraryEvent::SetShowHidden(new_val));
+            } else if alt_down && ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                self.handle_library_event(LibraryEvent::NavigateBack);
+            } else if alt_down && ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                self.handle_library_event(LibraryEvent::NavigateForward);
+            } else if (alt_down && ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)))
+                || ctx.input(|i| i.key_pressed(egui::Key::Backspace))
+            {
+                self.handle_library_event(LibraryEvent::NavigateUp);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+                self.handle_library_event(LibraryEvent::RefreshCurrentDir);
+            }
+        }
 
         // Global Keyboard Shortcuts
         if ctx.input(|i| i.key_pressed(egui::Key::Space)) {

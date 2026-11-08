@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::intiface::{ConnectionStatus, IntifaceClient};
 use crate::sync_worker::{LivePlaybackMetrics, SyncWorker};
+use crate::ui::theme::COLOR_TEXT_MUTED;
 use crate::vibration_mapper::{MotorConfig, VibrationMode};
 use egui::{Color32, Context, Frame, Id, RichText, Rounding, Stroke, Ui, Vec2};
 use parking_lot::RwLock;
@@ -321,11 +322,12 @@ impl CalibrationDrawer {
                         ui.add_space(6.0);
 
                         // 6. External Engine Settings
-                        ui.collapsing("⚙️ AI Funscript Engine Settings", |ui| {
+                        ui.collapsing("⚙️ AI Funscript Engine & Storage Settings", |ui| {
                             let cur_dir = config.read().ai_generator_dir.clone();
                             let infer_exists = cur_dir.join("infer.py").exists();
 
-                            ui.label(RichText::new(format!("Path: {}", cur_dir.to_string_lossy())).size(10.5).color(Color32::GRAY));
+                            ui.label(RichText::new("Engine Location:").strong().size(11.0));
+                            ui.label(RichText::new(format!("{}", cur_dir.to_string_lossy())).size(10.5).color(Color32::GRAY));
                             ui.horizontal(|ui| {
                                 if infer_exists {
                                     ui.label(RichText::new("✅ infer.py found").size(11.0).color(Color32::from_rgb(52, 211, 153)));
@@ -343,6 +345,30 @@ impl CalibrationDrawer {
                                 if ui.button("↺ Reset").clicked() {
                                     let mut c = config.write();
                                     c.ai_generator_dir = AppConfig::default().ai_generator_dir;
+                                    let _ = c.save();
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            let cur_scripts_dir = config.read().ai_scripts_dir.clone();
+                            ui.label(RichText::new("Central AI Scripts Storage:").strong().size(11.0));
+                            ui.label(RichText::new("Keeps video folders clean by storing AI funscripts centrally.").size(10.0).color(COLOR_TEXT_MUTED));
+                            ui.label(RichText::new(format!("{}", cur_scripts_dir.to_string_lossy())).size(10.5).color(Color32::from_rgb(0, 229, 255)));
+
+                            ui.horizontal(|ui| {
+                                if ui.button("📁 Choose Folder...").clicked() {
+                                    if let Some(folder) = rfd::FileDialog::new().set_directory(&cur_scripts_dir).pick_folder() {
+                                        let mut c = config.write();
+                                        c.ai_scripts_dir = folder;
+                                        let _ = c.save();
+                                    }
+                                }
+                                if ui.button("↺ Reset Default").clicked() {
+                                    let mut c = config.write();
+                                    c.ai_scripts_dir = crate::config::default_ai_scripts_dir();
                                     let _ = c.save();
                                 }
                             });

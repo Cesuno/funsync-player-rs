@@ -61,6 +61,11 @@ impl SortOption {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub intiface_url: String,
+    #[serde(default)]
+    pub current_dir: Option<PathBuf>,
+    #[serde(default = "default_pinned_folders")]
+    pub pinned_folders: Vec<PathBuf>,
+    #[serde(default)]
     pub watched_folders: Vec<PathBuf>,
     pub edge_m1: MotorConfig, // Edge 2 Tip / Head
     pub edge_m2: MotorConfig, // Edge 2 Base / Arm
@@ -82,6 +87,8 @@ pub struct AppConfig {
     pub auto_next_on_eof: bool,
     #[serde(default = "default_ai_generator_dir")]
     pub ai_generator_dir: PathBuf,
+    #[serde(default = "default_ai_scripts_dir")]
+    pub ai_scripts_dir: PathBuf,
     #[serde(default)]
     pub selected_scripts: HashMap<PathBuf, PathBuf>,
     #[serde(default)]
@@ -106,6 +113,8 @@ pub struct AppConfig {
     pub keybindings: HashMap<String, String>,
     #[serde(default)]
     pub a_b_loop: Option<(f64, f64)>,
+    #[serde(default)]
+    pub show_hidden_files: bool,
 }
 
 fn default_ui_scale() -> f32 {
@@ -124,6 +133,16 @@ fn default_ai_generator_dir() -> PathBuf {
     PathBuf::from("/home/user/.gemini/antigravity/scratch/audio-funscript-ai")
 }
 
+pub fn default_ai_scripts_dir() -> PathBuf {
+    if let Some(proj_dirs) = ProjectDirs::from("com", "funsync", "funsync-player-rs") {
+        return proj_dirs.data_dir().join("scripts");
+    }
+    if let Some(user_dirs) = directories::UserDirs::new() {
+        return user_dirs.home_dir().join(".local/share/funsync-player/scripts");
+    }
+    PathBuf::from("scripts")
+}
+
 pub fn default_keybindings() -> HashMap<String, String> {
     let mut map = HashMap::new();
     map.insert("PlayPause".to_string(), "Space".to_string());
@@ -139,10 +158,33 @@ pub fn default_keybindings() -> HashMap<String, String> {
     map
 }
 
+pub fn default_pinned_folders() -> Vec<PathBuf> {
+    let mut pinned = Vec::new();
+    if let Some(user_dirs) = directories::UserDirs::new() {
+        if let Some(videos) = user_dirs.video_dir() {
+            if videos.exists() {
+                pinned.push(videos.to_path_buf());
+            }
+        }
+        if let Some(downloads) = user_dirs.download_dir() {
+            if downloads.exists() {
+                pinned.push(downloads.to_path_buf());
+            }
+        }
+        let home = user_dirs.home_dir().to_path_buf();
+        if !pinned.contains(&home) {
+            pinned.push(home);
+        }
+    }
+    pinned
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             intiface_url: "ws://127.0.0.1:12345".to_string(),
+            current_dir: None,
+            pinned_folders: default_pinned_folders(),
             watched_folders: Vec::new(),
             edge_m1: MotorConfig::new("Edge 2 — Head (Tip)", VibrationMode::Speed),
             edge_m2: MotorConfig::new("Edge 2 — Base (Body)", VibrationMode::Hybrid),
@@ -156,6 +198,7 @@ impl Default for AppConfig {
             shuffle_mode: false,
             auto_next_on_eof: true,
             ai_generator_dir: default_ai_generator_dir(),
+            ai_scripts_dir: default_ai_scripts_dir(),
             selected_scripts: HashMap::new(),
             video_brightness: 0.0,
             video_contrast: 0.0,
@@ -168,6 +211,7 @@ impl Default for AppConfig {
             volume: 100.0,
             keybindings: default_keybindings(),
             a_b_loop: None,
+            show_hidden_files: false,
         }
     }
 }
@@ -210,6 +254,42 @@ impl AppConfig {
         self.recent_files.insert(0, file);
         if self.recent_files.len() > 20 {
             self.recent_files.truncate(20);
+        }
+    }
+
+    pub fn get_default_dir() -> PathBuf {
+        if let Some(user_dirs) = directories::UserDirs::new() {
+            if let Some(videos) = user_dirs.video_dir() {
+                if videos.exists() {
+                    return videos.to_path_buf();
+                }
+            }
+            return user_dirs.home_dir().to_path_buf();
+        }
+        PathBuf::from("/")
+    }
+
+    pub fn get_initial_dir(&self) -> PathBuf {
+        if let Some(ref dir) = self.current_dir {
+            if dir.exists() && dir.is_dir() {
+                return dir.clone();
+            }
+        }
+        Self::get_default_dir()
+    }
+
+    pub fn is_folder_pinned(&self, path: &std::path::Path) -> bool {
+        self.pinned_folders.iter().any(|p| p == path)
+    }
+
+    #[allow(dead_code)]
+    pub fn toggle_pin_folder(&mut self, path: PathBuf) -> bool {
+        if self.is_folder_pinned(&path) {
+            self.pinned_folders.retain(|p| p != &path);
+            false
+        } else {
+            self.pinned_folders.push(path);
+            true
         }
     }
 }

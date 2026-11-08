@@ -39,9 +39,11 @@ fn main() -> eframe::Result {
         IntifaceClient::new(url)
     };
 
-    // 4. Initialize Library Manager with watched directories
-    let initial_folders = config.read().watched_folders.clone();
-    let library = LibraryManager::new(initial_folders);
+    // 4. Initialize Library Manager with initial directory and hidden file setting
+    let initial_dir = config.read().get_initial_dir();
+    let show_hidden = config.read().show_hidden_files;
+    let central_scripts = config.read().ai_scripts_dir.clone();
+    let library = LibraryManager::new(initial_dir, show_hidden, Some(central_scripts));
 
     // 5. Initialize MPV Controller
     let mpv = MpvController::new();

@@ -149,7 +149,11 @@ fn load_scripts_for_video(
     let stem = video_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let parent = video_path.parent().unwrap_or(Path::new(""));
 
-    let available = crate::library::LibraryManager::discover_funscripts_for_video(video_path);
+    let central_scripts_dir = config.read().ai_scripts_dir.clone();
+    let available = crate::library::LibraryManager::discover_funscripts_for_video(
+        video_path,
+        Some(&central_scripts_dir),
+    );
 
     // Determine target primary funscript:
     // 1. Check if user has an explicit preference in config.selected_scripts
@@ -184,14 +188,30 @@ fn load_scripts_for_video(
     let edge_path = parent.join(format!("{}.edge.funscript", stem));
     let gush_path = parent.join(format!("{}.gush.funscript", stem));
 
-    let e_script = if edge_path.exists() {
-        Funscript::load_from_file(&edge_path).ok()
+    let resolved_edge_path = if edge_path.exists() {
+        Some(edge_path)
+    } else {
+        available.iter().find(|p| {
+            p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.ends_with(".edge.funscript"))
+        }).cloned()
+    };
+
+    let resolved_gush_path = if gush_path.exists() {
+        Some(gush_path)
+    } else {
+        available.iter().find(|p| {
+            p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.ends_with(".gush.funscript"))
+        }).cloned()
+    };
+
+    let e_script = if let Some(ref path) = resolved_edge_path {
+        Funscript::load_from_file(path).ok()
     } else {
         None
     };
 
-    let g_script = if gush_path.exists() {
-        Funscript::load_from_file(&gush_path).ok()
+    let g_script = if let Some(ref path) = resolved_gush_path {
+        Funscript::load_from_file(path).ok()
     } else {
         None
     };
