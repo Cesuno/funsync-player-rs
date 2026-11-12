@@ -1,7 +1,8 @@
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -145,6 +146,15 @@ impl AiJobParams {
 }
 
 #[derive(Debug, Clone)]
+pub struct AiJobResult {
+    pub video_path: PathBuf,
+    pub output_path: PathBuf,
+    pub bpm: f32,
+    pub keyframes: usize,
+    pub elapsed_secs: f32,
+}
+
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum AiJobState {
     Idle,
@@ -175,12 +185,16 @@ impl Default for AiJobState {
 
 pub struct AiGenerator {
     state: Arc<RwLock<AiJobState>>,
+    job_counter: Arc<AtomicU64>,
+    active_pgid: Arc<Mutex<Option<i32>>>,
 }
 
 impl AiGenerator {
     pub fn new() -> Self {
         Self {
             state: Arc::new(RwLock::new(AiJobState::Idle)),
+            job_counter: Arc::new(AtomicU64::new(0)),
+            active_pgid: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -192,7 +206,33 @@ impl AiGenerator {
         matches!(*self.state.read(), AiJobState::Running { .. })
     }
 
+    pub fn get_running_video(&self) -> Option<PathBuf> {
+        match &*self.state.read() {
+            AiJobState::Running { video_path, .. } => Some(video_path.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn is_running_for(&self, video_path: &Path) -> bool {
+        self.get_running_video()
+            .as_deref()
+            .map_or(false, |p| p == video_path)
+    }
+
     pub fn reset_state(&self) {
+        *self.state.write() = AiJobState::Idle;
+    }
+
+    /// Cancels any active AI generation job and terminates its subprocess group.
+    pub fn cancel_current(&self) {
+        self.job_counter.fetch_add(1, Ordering::SeqCst);
+        if let Some(pgid) = self.active_pgid.lock().take() {
+            #[cfg(unix)]
+            unsafe {
+                // Negative pgid kills the entire nix-shell/python3/ffmpeg process group
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
         *self.state.write() = AiJobState::Idle;
     }
 
@@ -200,13 +240,18 @@ impl AiGenerator {
         &self,
         params: AiJobParams,
         ai_dir: PathBuf,
-        on_success: F,
+        replace_running: bool,
+        on_complete: F,
     ) -> Result<(), String>
     where
-        F: Fn(PathBuf, PathBuf) + Send + Sync + 'static,
+        F: Fn(Result<AiJobResult, (PathBuf, String)>) + Send + Sync + 'static,
     {
         if self.is_running() {
-            return Err("An AI funscript generation job is already in progress.".to_string());
+            if replace_running {
+                self.cancel_current();
+            } else {
+                return Err("An AI funscript generation job is already in progress.".to_string());
+            }
         }
 
         let infer_py = ai_dir.join("infer.py");
@@ -219,8 +264,12 @@ impl AiGenerator {
 
         let shell_nix = ai_dir.join("shell.nix");
         let state_clone = self.state.clone();
+        let job_counter_clone = self.job_counter.clone();
+        let active_pgid_clone = self.active_pgid.clone();
+        let my_job_id = self.job_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let video_path = params.video_path.clone();
         let output_path = params.output_path.clone();
+        let tmp_output_path = PathBuf::from(format!("{}.tmp", output_path.to_string_lossy()));
 
         if let Some(parent) = output_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -236,34 +285,113 @@ impl AiGenerator {
         std::thread::spawn(move || {
             let start = Instant::now();
 
-            let mut cmd = Command::new("nix-shell");
-            if shell_nix.exists() {
-                cmd.arg(&shell_nix);
-            }
-            cmd.arg("--run");
+            // Detect if direct python3 or python already has required libraries (avoids nix-shell overhead if available)
+            let direct_python = ["python3", "python"]
+                .iter()
+                .find(|cmd_name| {
+                    Command::new(cmd_name)
+                        .arg("-c")
+                        .arg("import numpy, librosa")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                })
+                .copied();
 
-            let mut run_str = format!(
-                "python3 \"{}\" --input \"{}\" --output \"{}\" --silence_thresh {} --min_stroke {} --curve_power {} --max_speed {} --min_interval {}",
-                infer_py.to_string_lossy(),
-                video_path.to_string_lossy(),
-                output_path.to_string_lossy(),
-                params.silence_thresh,
-                params.min_stroke,
-                params.curve_power,
-                params.max_speed,
-                params.min_interval_ms,
-            );
+            let mut cmd = if let Some(py_bin) = direct_python {
+                let mut c = Command::new(py_bin);
+                c.arg(&infer_py);
+                c.arg("--input");
+                c.arg(&video_path);
+                c.arg("--output");
+                c.arg(&tmp_output_path);
+                c.arg("--silence_thresh");
+                c.arg(params.silence_thresh.to_string());
+                c.arg("--min_stroke");
+                c.arg(params.min_stroke.to_string());
+                c.arg("--curve_power");
+                c.arg(params.curve_power.to_string());
+                c.arg("--max_speed");
+                c.arg(params.max_speed.to_string());
+                c.arg("--min_interval");
+                c.arg(params.min_interval_ms.to_string());
+                if !params.allow_bounce {
+                    c.arg("--no_bounce");
+                }
+                c
+            } else {
+                let mut c = Command::new("nix-shell");
+                if shell_nix.exists() {
+                    c.arg(&shell_nix);
+                }
+                c.arg("--run");
 
-            if !params.allow_bounce {
-                run_str.push_str(" --no_bounce");
-            }
+                // Pass file paths via environment variables to avoid shell quoting/escaping issues
+                c.env("FS_INFER", &infer_py);
+                c.env("FS_INPUT", &video_path);
+                c.env("FS_OUTPUT", &tmp_output_path);
 
-            cmd.arg(&run_str);
+                let mut run_str = format!(
+                    "python3 \"$FS_INFER\" --input \"$FS_INPUT\" --output \"$FS_OUTPUT\" --silence_thresh {} --min_stroke {} --curve_power {} --max_speed {} --min_interval {}",
+                    params.silence_thresh,
+                    params.min_stroke,
+                    params.curve_power,
+                    params.max_speed,
+                    params.min_interval_ms,
+                );
+
+                if !params.allow_bounce {
+                    run_str.push_str(" --no_bounce");
+                }
+
+                c.arg(&run_str);
+                c
+            };
+
             cmd.current_dir(&ai_dir);
+            cmd.stdin(Stdio::null());
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
 
             println!("🚀 [AiGenerator] Executing: {:?}", cmd);
 
-            let output_res = cmd.output();
+            let spawn_res = cmd.spawn();
+            let output_res = match spawn_res {
+                Ok(child) => {
+                    let pid = child.id() as i32;
+                    // If already cancelled before storing pid, kill immediately
+                    if job_counter_clone.load(Ordering::SeqCst) != my_job_id {
+                        #[cfg(unix)]
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
+                        let _ = std::fs::remove_file(&tmp_output_path);
+                        return;
+                    }
+                    *active_pgid_clone.lock() = Some(pid);
+                    let res = child.wait_with_output();
+                    if job_counter_clone.load(Ordering::SeqCst) == my_job_id {
+                        *active_pgid_clone.lock() = None;
+                    }
+                    res
+                }
+                Err(e) => Err(e),
+            };
+
+            // Abort silently if this job was cancelled/superseded
+            if job_counter_clone.load(Ordering::SeqCst) != my_job_id {
+                let _ = std::fs::remove_file(&tmp_output_path);
+                return;
+            }
 
             match output_res {
                 Ok(output) => {
@@ -271,16 +399,27 @@ impl AiGenerator {
                     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
                     if !output.status.success() {
+                        let _ = std::fs::remove_file(&tmp_output_path);
                         let err_text = if !stderr.is_empty() {
                             stderr.lines().take(5).collect::<Vec<_>>().join("\n")
                         } else {
                             stdout.lines().take(5).collect::<Vec<_>>().join("\n")
                         };
                         eprintln!("❌ [AiGenerator] Failed: {}", err_text);
+                        let err_msg = format!("Process returned error code {}: {}", output.status, err_text);
                         *state_clone.write() = AiJobState::Error {
-                            video_path,
-                            message: format!("Process returned error code {}: {}", output.status, err_text),
+                            video_path: video_path.clone(),
+                            message: err_msg.clone(),
                         };
+                        on_complete(Err((video_path, err_msg)));
+                    } else if let Err(rename_err) = std::fs::rename(&tmp_output_path, &output_path) {
+                        let _ = std::fs::remove_file(&tmp_output_path);
+                        let err_msg = format!("Failed to finalize output funscript: {}", rename_err);
+                        *state_clone.write() = AiJobState::Error {
+                            video_path: video_path.clone(),
+                            message: err_msg.clone(),
+                        };
+                        on_complete(Err((video_path, err_msg)));
                     } else {
                         // Parse output metrics
                         let mut bpm = 0.0f32;
@@ -312,7 +451,7 @@ impl AiGenerator {
                             bpm
                         );
 
-                        *state_clone.write() = AiJobState::Success {
+                        let res = AiJobResult {
                             video_path: video_path.clone(),
                             output_path: output_path.clone(),
                             bpm,
@@ -320,15 +459,26 @@ impl AiGenerator {
                             elapsed_secs: elapsed,
                         };
 
-                        on_success(video_path, output_path);
+                        *state_clone.write() = AiJobState::Success {
+                            video_path,
+                            output_path,
+                            bpm,
+                            keyframes,
+                            elapsed_secs: elapsed,
+                        };
+
+                        on_complete(Ok(res));
                     }
                 }
                 Err(err) => {
+                    let _ = std::fs::remove_file(&tmp_output_path);
                     eprintln!("❌ [AiGenerator] Failed to spawn nix-shell: {}", err);
+                    let err_msg = format!("Failed to spawn nix-shell process: {}", err);
                     *state_clone.write() = AiJobState::Error {
-                        video_path,
-                        message: format!("Failed to spawn nix-shell process: {}", err),
+                        video_path: video_path.clone(),
+                        message: err_msg.clone(),
                     };
+                    on_complete(Err((video_path, err_msg)));
                 }
             }
         });
@@ -378,5 +528,73 @@ mod tests {
         let video_alt = Path::new("/other/dance_party.mp4");
         let hash_alt = canonical_video_hash(video_alt);
         assert_ne!(hash, hash_alt);
+    }
+
+    #[test]
+    fn test_ai_generator_running_state_and_cancel() {
+        let gen = AiGenerator::new();
+        let vid_a = PathBuf::from("/videos/a.mp4");
+        let vid_b = PathBuf::from("/videos/b.mp4");
+
+        assert!(!gen.is_running());
+        assert!(!gen.is_running_for(&vid_a));
+        assert_eq!(gen.get_running_video(), None);
+
+        *gen.state.write() = AiJobState::Running {
+            video_path: vid_a.clone(),
+            output_path: PathBuf::from("/scripts/a.ai.funscript"),
+            started_at: Instant::now(),
+            status_msg: "Running".to_string(),
+        };
+
+        assert!(gen.is_running());
+        assert!(gen.is_running_for(&vid_a));
+        assert!(!gen.is_running_for(&vid_b));
+        assert_eq!(gen.get_running_video(), Some(vid_a));
+
+        gen.cancel_current();
+        assert!(!gen.is_running());
+        assert_eq!(gen.get_running_video(), None);
+        assert!(matches!(gen.get_state(), AiJobState::Idle));
+    }
+
+    #[test]
+    fn test_ai_generation_execution_finishes_successfully() {
+        let sample_vid = PathBuf::from("/home/user/tmp/badboy.mp4");
+        if !sample_vid.exists() {
+            return;
+        }
+
+        let ai_dir = PathBuf::from("/tmp/audio-funscript-ai");
+        if !ai_dir.join("infer.py").exists() {
+            return;
+        }
+
+        let temp_dir = std::env::temp_dir().join("funsync_test_ai_run");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let params = AiJobParams::new_for_video(&sample_vid, &temp_dir, "ai");
+        let gen = AiGenerator::new();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let res = gen.start_generation(params.clone(), ai_dir, true, move |result| {
+            let _ = tx.send(result);
+        });
+        assert!(res.is_ok(), "start_generation failed: {:?}", res);
+
+        let completion = rx.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(completion.is_ok(), "Generation timed out without finishing!");
+
+        let job_result = completion.unwrap().expect("Job returned error");
+        assert_eq!(job_result.video_path, sample_vid);
+        assert!(job_result.output_path.exists(), "Output funscript was not created!");
+        assert!(job_result.keyframes > 0, "No keyframes generated!");
+        assert!(job_result.bpm > 0.0, "Invalid BPM!");
+
+        let content = std::fs::read_to_string(&job_result.output_path).unwrap();
+        assert!(content.contains("\"actions\""), "Output does not contain funscript actions!");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -1,4 +1,4 @@
-use crate::ai_generator::{AiGenerator, AiJobParams, AiJobState, AiStylePreset};
+use crate::ai_generator::{AiGenerator, AiJobParams, AiJobResult, AiJobState, AiStylePreset};
 use crate::config::AppConfig;
 use crate::embedded_player::EmbeddedPlayer;
 use crate::intiface::IntifaceClient;
@@ -11,13 +11,31 @@ use crate::ui::debug_console::{log, DebugConsoleState, LogLevel, LogSubsystem};
 use crate::ui::library_view::{LibraryEvent, LibraryView, LibraryViewState};
 use crate::ui::osd::OsdController;
 use crate::ui::player_view::{PlayerEvent, PlayerView};
-use crate::ui::theme::{COLOR_CANVAS, COLOR_CYAN};
+use crate::ui::theme::{COLOR_CANVAS, COLOR_CYAN, COLOR_EMERALD};
 use eframe::egui::{self, Color32, Frame, RichText};
 use parking_lot::RwLock;
 use rand::Rng;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub enum AiEvent {
+    Started {
+        video_path: PathBuf,
+    },
+    Success {
+        video_path: PathBuf,
+        output_path: PathBuf,
+        bpm: f32,
+        keyframes: usize,
+        elapsed_secs: f32,
+    },
+    Error {
+        video_path: PathBuf,
+        message: String,
+    },
+}
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum AppMode {
@@ -56,6 +74,9 @@ pub struct FunsyncApp {
     ai_dialog_variant: String,
     ai_dialog_preset: AiStylePreset,
     ai_dialog_params: AiJobParams,
+    ai_event_tx: std::sync::mpsc::Sender<AiEvent>,
+    ai_event_rx: std::sync::mpsc::Receiver<AiEvent>,
+    egui_ctx: egui::Context,
     pub osd: OsdController,
     pub right_drawer_tab: RightDrawerTab,
     pub show_debug_console: bool,
@@ -98,6 +119,9 @@ impl FunsyncApp {
 
         crate::ui::theme::apply_theme(&cc.egui_ctx, config.read().theme_preset);
 
+        let (ai_event_tx, ai_event_rx) = std::sync::mpsc::channel();
+        let egui_ctx = cc.egui_ctx.clone();
+
         log(LogSubsystem::General, LogLevel::Info, "FunSync Player initialized.");
 
         Self {
@@ -131,6 +155,9 @@ impl FunsyncApp {
             ai_dialog_variant: "ai".to_string(),
             ai_dialog_preset: AiStylePreset::Balanced,
             ai_dialog_params: AiJobParams::default(),
+            ai_event_tx,
+            ai_event_rx,
+            egui_ctx,
             osd: OsdController::new(),
             right_drawer_tab: RightDrawerTab::Toys,
             show_debug_console: false,
@@ -147,7 +174,111 @@ impl FunsyncApp {
         self.ai_dialog_preset = AiStylePreset::Balanced;
         self.ai_dialog_params = params;
         self.ai_dialog_open = true;
-        self.ai_generator.reset_state();
+        if !self.ai_generator.is_running() {
+            self.ai_generator.reset_state();
+        }
+    }
+
+    pub fn start_ai_generation_job(
+        &self,
+        params: AiJobParams,
+        ai_dir: PathBuf,
+        replace_running: bool,
+    ) -> Result<(), String> {
+        let library = self.library.clone();
+        let worker = self.worker.clone();
+        let event_tx = self.ai_event_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+
+        let started_video = params.video_path.clone();
+
+        self.ai_generator.start_generation(
+            params,
+            ai_dir,
+            replace_running,
+            move |res: Result<AiJobResult, (PathBuf, String)>| {
+                match res {
+                    Ok(job_res) => {
+                        library.rescan();
+                        let _ = worker.set_active_primary_script_if_current(
+                            &job_res.video_path,
+                            &job_res.output_path,
+                        );
+                        let _ = event_tx.send(AiEvent::Success {
+                            video_path: job_res.video_path,
+                            output_path: job_res.output_path,
+                            bpm: job_res.bpm,
+                            keyframes: job_res.keyframes,
+                            elapsed_secs: job_res.elapsed_secs,
+                        });
+                    }
+                    Err((video_path, message)) => {
+                        let _ = event_tx.send(AiEvent::Error {
+                            video_path,
+                            message,
+                        });
+                    }
+                }
+                egui_ctx.request_repaint();
+            },
+        )?;
+
+        let _ = self.ai_event_tx.send(AiEvent::Started {
+            video_path: started_video,
+        });
+        Ok(())
+    }
+
+    fn trigger_auto_ai_generation(&mut self, video_path: &Path) {
+        if self.ai_generator.is_running_for(video_path) {
+            return;
+        }
+
+        let (ai_dir, scripts_dir) = {
+            let cfg = self.config.read();
+            (cfg.ai_generator_dir.clone(), cfg.ai_scripts_dir.clone())
+        };
+
+        if !ai_dir.join("infer.py").exists() {
+            self.osd.show_toast(
+                "⚠️",
+                "AI infer.py not found. Configure in Settings drawer.",
+                Color32::from_rgb(248, 113, 113),
+            );
+            return;
+        }
+
+        let mut params = AiJobParams::new_for_video(video_path, &scripts_dir, "ai");
+        self.ai_dialog_preset.apply_to_params(&mut params);
+
+        let video_name = video_path.file_name().and_then(|s| s.to_str()).unwrap_or("video");
+        log(
+            LogSubsystem::General,
+            LogLevel::Info,
+            format!("Auto AI generating funscript in background for '{video_name}'..."),
+        );
+
+        if let Err(e) = self.start_ai_generation_job(params, ai_dir, true) {
+            log(
+                LogSubsystem::General,
+                LogLevel::Error,
+                format!("Auto AI start failed: {e}"),
+            );
+        }
+    }
+
+    fn maybe_trigger_auto_ai_for_active_video(&mut self, video_path: &Path) {
+        if !self.config.read().auto_ai_funscript {
+            return;
+        }
+        let metrics = self.worker.get_metrics();
+        let has_any_script = metrics.has_primary_script
+            || metrics.has_edge_script
+            || metrics.has_gush_script
+            || !metrics.available_scripts.is_empty();
+        if !has_any_script {
+            self.trigger_auto_ai_generation(video_path);
+        }
     }
 
     fn play_video_path(&mut self, video_path: &Path) {
@@ -279,6 +410,8 @@ impl FunsyncApp {
             self.app_mode = AppMode::Player;
             self.set_status(format!("Playing '{}'", item.title));
         }
+
+        self.maybe_trigger_auto_ai_for_active_video(&item.video_path);
     }
 
     fn play_next(&mut self) {
@@ -314,6 +447,7 @@ impl FunsyncApp {
             let _ = player.load_file(&target);
             let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
             self.set_status(format!("Next: {stem}"));
+            self.maybe_trigger_auto_ai_for_active_video(&target);
         }
     }
 
@@ -348,6 +482,7 @@ impl FunsyncApp {
             let _ = player.load_file(&target);
             let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
             self.set_status(format!("Previous: {stem}"));
+            self.maybe_trigger_auto_ai_for_active_video(&target);
         }
     }
 
@@ -847,18 +982,8 @@ impl FunsyncApp {
                                 );
 
                                 if btn_resp.clicked() {
-                                    let library = self.library.clone();
-                                    let worker = self.worker.clone();
-                                    let config = self.config.clone();
-                                    let on_success = move |vid: PathBuf, out: PathBuf| {
-                                        library.rescan();
-                                        let _ = worker.set_active_primary_script(&vid, &out);
-                                        let mut cfg = config.write();
-                                        cfg.selected_scripts.insert(vid, out);
-                                        let _ = cfg.save();
-                                    };
-
-                                    if let Err(e) = self.ai_generator.start_generation(self.ai_dialog_params.clone(), ai_dir, on_success) {
+                                    let ai_dir = self.config.read().ai_generator_dir.clone();
+                                    if let Err(e) = self.start_ai_generation_job(self.ai_dialog_params.clone(), ai_dir, false) {
                                         self.set_status(format!("Failed to start AI generation: {}", e));
                                     }
                                 }
@@ -869,18 +994,29 @@ impl FunsyncApp {
                             });
                         });
                     }
-                    AiJobState::Running { started_at, ref status_msg, .. } => {
+                    AiJobState::Running { video_path: ref running_vid, started_at, ref status_msg, .. } => {
+                        let running_name = running_vid.file_name().and_then(|s| s.to_str()).unwrap_or("video");
                         ui.vertical_centered(|ui| {
                             ui.add_space(12.0);
                             ui.add(egui::Spinner::new().size(36.0));
                             ui.add_space(12.0);
                             ui.heading(RichText::new("Analyzing Audio & Generating Beat Funscript...").color(Color32::WHITE));
+                            ui.label(RichText::new(running_name).size(12.0).strong().color(Color32::LIGHT_GRAY));
                             ui.label(RichText::new(status_msg).color(Color32::from_rgb(0, 229, 255)));
                             let elapsed = started_at.elapsed().as_secs_f32();
                             ui.label(RichText::new(format!("Elapsed: {:.1}s", elapsed)).color(Color32::LIGHT_GRAY));
                             ui.add_space(8.0);
                             ui.label(RichText::new("Extracting 50Hz audio envelope & onset cadence in background...").size(11.0).color(Color32::GRAY));
                             ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Run in Background").clicked() {
+                                    close_dialog = true;
+                                }
+                                if ui.button(RichText::new("⏹ Cancel Job").color(Color32::from_rgb(248, 113, 113))).clicked() {
+                                    self.ai_generator.cancel_current();
+                                    close_dialog = true;
+                                }
+                            });
                         });
                     }
                     AiJobState::Success { ref video_path, ref output_path, bpm, keyframes, elapsed_secs } => {
@@ -993,6 +1129,65 @@ impl eframe::App for FunsyncApp {
 
             if player.eof_reached() && self.config.read().auto_next_on_eof {
                 self.play_next();
+            }
+        }
+
+        // Drain background AI generator events
+        while let Ok(event) = self.ai_event_rx.try_recv() {
+            match event {
+                AiEvent::Started { video_path } => {
+                    let stem = video_path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+                    let msg = format!("Generating AI funscript for '{}' in background...", stem);
+                    self.osd.show_toast("✨", &msg, COLOR_CYAN);
+                    self.status_message = Some((msg, Instant::now()));
+                }
+                AiEvent::Success { video_path, output_path, bpm, keyframes, elapsed_secs } => {
+                    let out_name = output_path.file_name().and_then(|s| s.to_str()).unwrap_or("script.funscript");
+                    let stem = video_path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+                    log(
+                        LogSubsystem::SyncWorker,
+                        LogLevel::Info,
+                        format!(
+                            "AI funscript generated in {:.1}s ({} keyframes, {:.1} BPM): {}",
+                            elapsed_secs,
+                            keyframes,
+                            bpm,
+                            output_path.display()
+                        ),
+                    );
+                    let is_active = self.worker.get_metrics().current_video_path.as_deref().map_or(false, |p| {
+                        p == video_path || std::fs::canonicalize(p).ok() == std::fs::canonicalize(&video_path).ok()
+                    });
+
+                    if is_active {
+                        let _ = self.worker.set_active_primary_script_if_current(&video_path, &output_path);
+                        let toast_msg = if bpm > 0.0 {
+                            format!("AI Funscript Loaded & Playing ({:.0} BPM)", bpm)
+                        } else {
+                            format!("AI Funscript Loaded & Playing: {}", out_name)
+                        };
+                        self.osd.show_toast("⚡", &toast_msg, COLOR_EMERALD);
+                        self.status_message = Some((format!("⚡ {toast_msg}"), Instant::now()));
+                    } else {
+                        let msg = format!("AI funscript saved for '{}'", stem);
+                        self.osd.show_toast("✨", &msg, COLOR_CYAN);
+                        self.status_message = Some((msg, Instant::now()));
+                    }
+                }
+                AiEvent::Error { video_path, message } => {
+                    let stem = video_path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+                    log(
+                        LogSubsystem::General,
+                        LogLevel::Error,
+                        format!("AI generation failed for {stem}: {message}"),
+                    );
+                    self.osd.show_toast(
+                        "⚠️",
+                        &format!("AI script failed for '{}'", stem),
+                        Color32::from_rgb(248, 113, 113),
+                    );
+                    self.status_message = Some((format!("AI script generation failed for '{stem}': {message}"), Instant::now()));
+                }
             }
         }
 

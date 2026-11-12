@@ -141,6 +141,16 @@ pub struct SyncWorker {
     a_b_loop: Arc<RwLock<Option<(f64, f64)>>>,
 }
 
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 fn load_scripts_for_video(
     video_path: &Path,
     primary_script: &Arc<RwLock<Option<Funscript>>>,
@@ -610,10 +620,55 @@ impl SyncWorker {
 
     /// Dynamically switches the active primary funscript during playback or standby.
     pub fn set_active_primary_script(&self, video_path: &Path, script_path: &Path) -> anyhow::Result<()> {
+        self.apply_primary_script_internal(video_path, script_path, false)?;
+        Ok(())
+    }
+
+    /// Persists the script preference for `video_path` and hot-loads it into active playback
+    /// only if `video_path` is still the currently active video. Returns `true` if hot-loaded.
+    pub fn set_active_primary_script_if_current(&self, video_path: &Path, script_path: &Path) -> anyhow::Result<bool> {
+        self.apply_primary_script_internal(video_path, script_path, true)
+    }
+
+    fn apply_primary_script_internal(
+        &self,
+        video_path: &Path,
+        script_path: &Path,
+        only_if_current: bool,
+    ) -> anyhow::Result<bool> {
         let loaded = Funscript::load_from_file(script_path)?;
+
+        // Always persist preference in config
+        let central_scripts_dir = {
+            let mut cfg = self.config.write();
+            cfg.selected_scripts.insert(video_path.to_path_buf(), script_path.to_path_buf());
+            let _ = cfg.save();
+            cfg.ai_scripts_dir.clone()
+        };
+
+        if only_if_current {
+            let is_current = self
+                .metrics
+                .read()
+                .current_video_path
+                .as_deref()
+                .map_or(false, |cur| paths_match(cur, video_path));
+            if !is_current {
+                return Ok(false);
+            }
+        }
+
         let heatmap = loaded.generate_heatmap(400);
         let curve_points = loaded.generate_curve_points(400);
         let duration_ms = loaded.duration_ms();
+
+        let mut available = crate::library::LibraryManager::discover_funscripts_for_video(
+            video_path,
+            Some(&central_scripts_dir),
+        );
+        if !available.contains(&script_path.to_path_buf()) {
+            available.push(script_path.to_path_buf());
+        }
 
         *self.primary_script.write() = Some(loaded);
 
@@ -623,21 +678,14 @@ impl SyncWorker {
             m.current_primary_script_path = Some(script_path.to_path_buf());
             m.heatmap = heatmap;
             m.curve_points = curve_points;
-            if duration_ms > 0 {
+            m.available_scripts = available;
+            if duration_ms > 0 && m.duration_ms == 0 {
                 m.duration_ms = duration_ms;
             }
         }
 
-        // Persist preference in config
-        {
-            let mut cfg = self.config.read().clone();
-            cfg.selected_scripts.insert(video_path.to_path_buf(), script_path.to_path_buf());
-            *self.config.write() = cfg.clone();
-            let _ = cfg.save();
-        }
-
         println!("🎯 [SyncWorker] Switched active primary script to: {}", script_path.display());
-        Ok(())
+        Ok(true)
     }
 
     #[allow(dead_code)]
@@ -841,4 +889,57 @@ mod tests {
         assert_eq!(m.current_video_path.as_deref(), Some(mp3_path));
     }
 
+    #[tokio::test]
+    async fn test_hot_load_primary_script_if_current() {
+        let temp_dir = std::env::temp_dir().join("funsync_test_hot_load");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let vid_a = temp_dir.join("video_a.mp4");
+        let vid_b = temp_dir.join("video_b.mp4");
+        std::fs::write(&vid_a, b"dummy").unwrap();
+        std::fs::write(&vid_b, b"dummy").unwrap();
+
+        let script_a = temp_dir.join("video_a.ai.funscript");
+        let script_b = temp_dir.join("video_b.ai.funscript");
+        let funscript_json = r#"{"actions":[{"at":0,"pos":0},{"at":500,"pos":100},{"at":1000,"pos":0}]}"#;
+        std::fs::write(&script_a, funscript_json).unwrap();
+        std::fs::write(&script_b, funscript_json).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.ai_scripts_dir = temp_dir.clone();
+        let config = Arc::new(RwLock::new(cfg));
+        let mpv = MpvController::new();
+        let (intiface, _jh) = IntifaceClient::new("ws://127.0.0.1:12345".to_string());
+        let worker = SyncWorker::new(config.clone(), mpv, intiface);
+
+        // Start playing video_a before any funscript exists for it in metrics
+        let vid_unscripted = temp_dir.join("unscripted.mp4");
+        std::fs::write(&vid_unscripted, b"dummy").unwrap();
+        worker.update_active_scripts_for_path(&vid_unscripted);
+        assert!(!worker.get_metrics().has_primary_script);
+
+        // A script finishing for a DIFFERENT video must NOT overwrite the active video
+        let applied_other = worker
+            .set_active_primary_script_if_current(&vid_b, &script_b)
+            .unwrap();
+        assert!(!applied_other);
+        assert!(!worker.get_metrics().has_primary_script);
+
+        // Now simulate script finishing for the currently playing video
+        let unscripted_ai = temp_dir.join("unscripted.ai.funscript");
+        std::fs::write(&unscripted_ai, funscript_json).unwrap();
+        let applied_current = worker
+            .set_active_primary_script_if_current(&vid_unscripted, &unscripted_ai)
+            .unwrap();
+        assert!(applied_current);
+
+        let metrics = worker.get_metrics();
+        assert!(metrics.has_primary_script);
+        assert_eq!(metrics.current_primary_script_path.as_deref(), Some(unscripted_ai.as_path()));
+        assert!(metrics.available_scripts.contains(&unscripted_ai));
+        assert!(metrics.heatmap.iter().any(|&v| v > 0.0));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }
