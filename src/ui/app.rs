@@ -2326,7 +2326,7 @@ impl eframe::App for FunsyncApp {
                             output_path.display()
                         ),
                     );
-                    let is_active = self.worker.get_metrics().current_video_path.as_deref().map_or(false, |p| {
+                    let is_active = self.worker.get_metrics().current_video_path.as_deref().is_some_and(|p| {
                         p == video_path || std::fs::canonicalize(p).ok() == std::fs::canonicalize(&video_path).ok()
                     });
 
@@ -2913,8 +2913,8 @@ impl eframe::App for FunsyncApp {
 
         // Adaptive repaint cadence: 60Hz during active playback/animations/scanning, 4Hz idle
         let is_playing_video = self.app_mode == AppMode::Player && !mpv_stat.paused;
-        let animating_vol = self.last_volume_hud.map_or(false, |(t, _)| t.elapsed().as_secs_f32() < 1.6);
-        let animating_wm = self.watermark_hud.map_or(false, |(t, _)| t.elapsed().as_secs_f32() < 0.55);
+        let animating_vol = self.last_volume_hud.is_some_and(|(t, _)| t.elapsed().as_secs_f32() < 1.6);
+        let animating_wm = self.watermark_hud.is_some_and(|(t, _)| t.elapsed().as_secs_f32() < 0.55);
         let needs_fast_repaint = is_playing_video
             || self.ai_generator.is_running()
             || self.ai_generator.queue_len() > 0

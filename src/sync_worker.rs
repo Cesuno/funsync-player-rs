@@ -127,7 +127,6 @@ pub struct LivePlaybackMetrics {
 pub struct SyncWorker {
     metrics: Arc<RwLock<LivePlaybackMetrics>>,
     config: Arc<RwLock<AppConfig>>,
-    mpv: Arc<MpvController>,
     intiface: Arc<IntifaceClient>,
     primary_script: Arc<RwLock<Option<Funscript>>>,
     edge_script: Arc<RwLock<Option<Funscript>>>,
@@ -210,7 +209,7 @@ fn load_scripts_for_video(
         Some(edge_path)
     } else {
         available.iter().find(|p| {
-            p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.ends_with(".edge.funscript"))
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".edge.funscript"))
         }).cloned()
     };
 
@@ -218,7 +217,7 @@ fn load_scripts_for_video(
         Some(gush_path)
     } else {
         available.iter().find(|p| {
-            p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.ends_with(".gush.funscript"))
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".gush.funscript"))
         }).cloned()
     };
 
@@ -295,8 +294,10 @@ impl SyncWorker {
         intiface: Arc<IntifaceClient>,
     ) -> Arc<Self> {
         let saved_loop = config.read().a_b_loop;
-        let mut init_metrics = LivePlaybackMetrics::default();
-        init_metrics.a_b_loop = saved_loop;
+        let init_metrics = LivePlaybackMetrics {
+            a_b_loop: saved_loop,
+            ..Default::default()
+        };
         let metrics = Arc::new(RwLock::new(init_metrics));
         let primary_script = Arc::new(RwLock::new(None));
         let edge_script = Arc::new(RwLock::new(None));
@@ -309,7 +310,6 @@ impl SyncWorker {
         let worker = Arc::new(Self {
             metrics: metrics.clone(),
             config: config.clone(),
-            mpv: mpv.clone(),
             intiface: intiface.clone(),
             primary_script: primary_script.clone(),
             edge_script: edge_script.clone(),
@@ -759,7 +759,7 @@ impl SyncWorker {
                 .read()
                 .current_video_path
                 .as_deref()
-                .map_or(false, |cur| paths_match(cur, video_path));
+                .is_some_and(|cur| paths_match(cur, video_path));
             if !is_current {
                 return Ok(false);
             }
@@ -982,8 +982,10 @@ mod tests {
         std::fs::write(&script_a, funscript_json).unwrap();
         std::fs::write(&script_b, funscript_json).unwrap();
 
-        let mut cfg = AppConfig::default();
-        cfg.ai_scripts_dir = temp_dir.clone();
+        let cfg = AppConfig {
+            ai_scripts_dir: temp_dir.clone(),
+            ..Default::default()
+        };
         let config = Arc::new(RwLock::new(cfg));
         let mpv = MpvController::new();
         let (intiface, _jh) = IntifaceClient::new("ws://127.0.0.1:12345".to_string());
@@ -1021,8 +1023,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_b_loop_persists_to_config_and_restores() {
-        let mut cfg = AppConfig::default();
-        cfg.a_b_loop = Some((12.0, 24.0));
+        let cfg = AppConfig {
+            a_b_loop: Some((12.0, 24.0)),
+            ..Default::default()
+        };
         let config = Arc::new(RwLock::new(cfg));
         let mpv = MpvController::new();
         let (intiface, _jh) = IntifaceClient::new("ws://127.0.0.1:12345".to_string());
@@ -1053,8 +1057,10 @@ mod tests {
         let funscript_json = r#"{"actions":[{"at":0,"pos":0},{"at":250,"pos":100},{"at":500,"pos":0}]}"#;
         std::fs::write(&edge_script, funscript_json).unwrap();
 
-        let mut cfg = AppConfig::default();
-        cfg.ai_scripts_dir = temp_dir.join("central");
+        let cfg = AppConfig {
+            ai_scripts_dir: temp_dir.join("central"),
+            ..Default::default()
+        };
         let config = Arc::new(RwLock::new(cfg));
         let mpv = MpvController::new();
         let (intiface, _jh) = IntifaceClient::new("ws://127.0.0.1:12345".to_string());

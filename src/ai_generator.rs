@@ -8,18 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AiStylePreset {
+    #[default]
     Balanced,
     Energetic,
     Smooth,
     Custom,
-}
-
-impl Default for AiStylePreset {
-    fn default() -> Self {
-        Self::Balanced
-    }
 }
 
 impl AiStylePreset {
@@ -170,8 +165,9 @@ pub struct AiJobResult {
     pub elapsed_secs: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default, Clone)]
 pub enum AiJobState {
+    #[default]
     Idle,
     Queued {
         video_path: PathBuf,
@@ -194,12 +190,6 @@ pub enum AiJobState {
         video_path: PathBuf,
         message: String,
     },
-}
-
-impl Default for AiJobState {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 type AiCompletionCallback = Arc<dyn Fn(Result<AiJobResult, (PathBuf, String)>) + Send + Sync>;
@@ -329,6 +319,7 @@ impl AiGenerator {
         }
     }
 
+    #[cfg(test)]
     pub fn get_state(&self) -> AiJobState {
         self.state.read().clone()
     }
@@ -367,9 +358,7 @@ impl AiGenerator {
     }
 
     pub fn is_running_for(&self, video_path: &Path) -> bool {
-        self.get_running_video()
-            .as_deref()
-            .map_or(false, |p| p == video_path)
+        self.get_running_video().as_deref() == Some(video_path)
     }
 
     pub fn is_busy_or_queued_for(&self, video_path: &Path) -> bool {
@@ -380,10 +369,6 @@ impl AiGenerator {
             .lock()
             .iter()
             .any(|j| j.params.video_path == video_path)
-    }
-
-    pub fn reset_state(&self) {
-        *self.state.write() = AiJobState::Idle;
     }
 
     pub fn reset_state_for(&self, video_path: &Path) {
@@ -544,48 +529,6 @@ impl AiGenerator {
             );
         }
         Ok(added)
-    }
-
-    pub fn start_generation<F>(
-        &self,
-        params: AiJobParams,
-        ai_dir: PathBuf,
-        replace_running: bool,
-        on_complete: F,
-    ) -> Result<(), String>
-    where
-        F: Fn(Result<AiJobResult, (PathBuf, String)>) + Send + Sync + 'static,
-    {
-        if self.is_running() {
-            if replace_running {
-                self.cancel_current();
-            } else {
-                return Err("An AI funscript generation job is already in progress.".to_string());
-            }
-        }
-
-        let infer_py = ai_dir.join("infer.py");
-        if !infer_py.exists() {
-            return Err(format!(
-                "AI generator script infer.py not found at {}",
-                infer_py.display()
-            ));
-        }
-
-        let job = QueuedAiJob {
-            params,
-            ai_dir,
-            on_complete: Arc::new(on_complete),
-        };
-        Self::spawn_job(
-            job,
-            self.state.clone(),
-            self.per_video_states.clone(),
-            self.queue.clone(),
-            self.job_counter.clone(),
-            self.active_pgid.clone(),
-        );
-        Ok(())
     }
 
     fn try_start_next(
@@ -824,15 +767,17 @@ mod tests {
 
     #[test]
     fn test_build_infer_args_includes_advanced_flags() {
-        let mut params = AiJobParams::default();
-        params.infer_style = AiInferStyle::CockHero;
-        params.kick_sensitivity = 1.75;
-        params.kick_boost = 1.9;
-        params.dsp_only = true;
-        params.bpm_hint = Some(128.0);
-        params.allow_bounce = false;
-        params.window_sec = 20.0;
-        params.latency_ms = 35.0;
+        let params = AiJobParams {
+            infer_style: AiInferStyle::CockHero,
+            kick_sensitivity: 1.75,
+            kick_boost: 1.9,
+            dsp_only: true,
+            bpm_hint: Some(128.0),
+            allow_bounce: false,
+            window_sec: 20.0,
+            latency_ms: 35.0,
+            ..Default::default()
+        };
 
         let args = build_infer_args(&params);
         assert!(args.windows(2).any(|w| w == ["--style", "cock_hero"]));
@@ -927,10 +872,10 @@ mod tests {
         let gen = AiGenerator::new();
 
         let (tx, rx) = std::sync::mpsc::channel();
-        let res = gen.start_generation(params.clone(), ai_dir, true, move |result| {
+        let res = gen.enqueue_generation(params.clone(), ai_dir, true, move |result| {
             let _ = tx.send(result);
         });
-        assert!(res.is_ok(), "start_generation failed: {:?}", res);
+        assert!(res.is_ok(), "enqueue_generation failed: {:?}", res);
 
         let completion = rx.recv_timeout(std::time::Duration::from_secs(20));
         assert!(completion.is_ok(), "Generation timed out without finishing!");

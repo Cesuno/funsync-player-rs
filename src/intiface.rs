@@ -633,7 +633,7 @@ impl IntifaceClient {
                     let is_battery = item
                         .get("SensorType")
                         .and_then(|t| t.as_str())
-                        .map_or(false, |t| t.eq_ignore_ascii_case("battery"));
+                        .is_some_and(|t| t.eq_ignore_ascii_case("battery"));
                     if is_battery {
                         Some(
                             item.get("SensorIndex")
@@ -802,20 +802,6 @@ impl IntifaceClient {
             .find(|d| d.index == device_idx)
             .map(|d| d.latency_offset_ms)
             .unwrap_or(0)
-    }
-
-    pub fn poll_battery(&self, device_idx: u32) {
-        let sensor_idx = {
-            let s = self.state.read();
-            s.devices
-                .iter()
-                .find(|d| d.index == device_idx)
-                .and_then(|d| d.battery_sensor_index)
-                .unwrap_or(0)
-        };
-        let msg_id = self.msg_id.fetch_add(1, Ordering::Relaxed);
-        let cmd = Self::build_sensor_read_cmd(msg_id, device_idx, sensor_idx);
-        let _ = self.cmd_tx.try_send(cmd);
     }
 
     /// Coalesces a batch of queued commands to eliminate stale intermediate movements,
@@ -1153,40 +1139,42 @@ mod tests {
 
     #[test]
     fn test_lovense_device_resolution() {
-        let mut state = IntifaceState::default();
-        state.devices = vec![
-            DiscoveredDevice {
-                index: 0,
-                name: "LVS-Edge2".to_string(),
-                display_name: "Edge 2".to_string(),
-                actuators_count: 2,
-                supports_scalar: true,
-                supports_vibrate: true,
-                supports_linear: false,
-                supports_rotate: false,
-                supports_battery: true,
-                battery_sensor_index: Some(0),
-                battery_level: Some(0.85),
-                enabled: true,
-                latency_offset_ms: 0,
-                ..Default::default()
-            },
-            DiscoveredDevice {
-                index: 1,
-                name: "LVS-Gush2".to_string(),
-                display_name: "Gush 2".to_string(),
-                actuators_count: 1,
-                supports_scalar: true,
-                supports_vibrate: true,
-                supports_linear: false,
-                supports_rotate: false,
-                supports_battery: false,
-                battery_level: None,
-                enabled: true,
-                latency_offset_ms: 0,
-                ..Default::default()
-            },
-        ];
+        let state = IntifaceState {
+            devices: vec![
+                DiscoveredDevice {
+                    index: 0,
+                    name: "LVS-Edge2".to_string(),
+                    display_name: "Edge 2".to_string(),
+                    actuators_count: 2,
+                    supports_scalar: true,
+                    supports_vibrate: true,
+                    supports_linear: false,
+                    supports_rotate: false,
+                    supports_battery: true,
+                    battery_sensor_index: Some(0),
+                    battery_level: Some(0.85),
+                    enabled: true,
+                    latency_offset_ms: 0,
+                    ..Default::default()
+                },
+                DiscoveredDevice {
+                    index: 1,
+                    name: "LVS-Gush2".to_string(),
+                    display_name: "Gush 2".to_string(),
+                    actuators_count: 1,
+                    supports_scalar: true,
+                    supports_vibrate: true,
+                    supports_linear: false,
+                    supports_rotate: false,
+                    supports_battery: false,
+                    battery_level: None,
+                    enabled: true,
+                    latency_offset_ms: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
 
         let state_rw = Arc::new(RwLock::new(state));
         {

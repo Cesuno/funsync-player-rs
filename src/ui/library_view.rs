@@ -1973,7 +1973,7 @@ fn render_grid_card(
     );
 
     let is_this_hovered = card_resp.hovered()
-        || pointer_pos.map_or(false, |p| card_rect.contains(p));
+        || pointer_pos.is_some_and(|p| card_rect.contains(p));
 
     if is_this_hovered {
         thumbnails.ensure_hover_previews(ctx, &item.video_path, item.duration_secs);
@@ -3256,7 +3256,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.create_monitored_collection("Inbox".to_string());
         cfg.add_folder_to_collection("Inbox", temp_dir.clone());
-        library.load_monitored_collection(Some("Inbox"), &[temp_dir.clone()], true);
+        library.load_monitored_collection(Some("Inbox"), std::slice::from_ref(&temp_dir), true);
 
         let config = Arc::new(RwLock::new(cfg));
         let thumbnails = ThumbnailManager::new();

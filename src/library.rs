@@ -185,6 +185,8 @@ pub struct MediaItem {
     pub is_hidden: bool,
 }
 
+type SystemPlacesCache = OnceLock<parking_lot::Mutex<Option<(Instant, Vec<SystemPlace>)>>>;
+
 impl MediaItem {
     #[allow(dead_code)]
     pub fn from_video_path(path: &Path) -> Option<Self> {
@@ -198,23 +200,15 @@ impl MediaItem {
     pub fn from_video_path_nonblocking(
         path: &Path,
         central_dir: Option<&Path>,
-        duration_cache: Option<&mut HashMap<(PathBuf, u64, u64), Option<f64>>>,
+        duration_cache: Option<&mut DurationCacheMap>,
     ) -> Option<Self> {
         Self::from_video_path_internal(path, central_dir, duration_cache, false)
-    }
-
-    pub fn from_video_path_with_cache(
-        path: &Path,
-        central_dir: Option<&Path>,
-        duration_cache: Option<&mut HashMap<(PathBuf, u64, u64), Option<f64>>>,
-    ) -> Option<Self> {
-        Self::from_video_path_internal(path, central_dir, duration_cache, true)
     }
 
     fn from_video_path_internal(
         path: &Path,
         central_dir: Option<&Path>,
-        duration_cache: Option<&mut HashMap<(PathBuf, u64, u64), Option<f64>>>,
+        duration_cache: Option<&mut DurationCacheMap>,
         allow_sync_probe: bool,
     ) -> Option<Self> {
         if !path.exists() {
@@ -296,7 +290,7 @@ impl MediaItem {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        let probe_with_cache = |cache: Option<&mut HashMap<(PathBuf, u64, u64), Option<f64>>>| {
+        let probe_with_cache = |cache: Option<&mut DurationCacheMap>| {
             let key = (path.to_path_buf(), file_size, modified_time_ms);
             if let Some(ref c) = cache {
                 if let Some(&cached) = c.get(&key) {
@@ -358,8 +352,7 @@ pub struct SystemPlace {
 }
 
 pub fn get_system_places() -> Vec<SystemPlace> {
-    static PLACES_CACHE: OnceLock<parking_lot::Mutex<Option<(Instant, Vec<SystemPlace>)>>> =
-        OnceLock::new();
+    static PLACES_CACHE: SystemPlacesCache = OnceLock::new();
     let cache = PLACES_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
     let mut guard = cache.lock();
     if let Some((ts, ref cached)) = *guard {
@@ -415,8 +408,7 @@ pub fn get_system_places() -> Vec<SystemPlace> {
 }
 
 pub fn get_mounted_drives() -> Vec<SystemPlace> {
-    static DRIVES_CACHE: OnceLock<parking_lot::Mutex<Option<(Instant, Vec<SystemPlace>)>>> =
-        OnceLock::new();
+    static DRIVES_CACHE: SystemPlacesCache = OnceLock::new();
     let cache = DRIVES_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
     let mut guard = cache.lock();
     if let Some((ts, ref cached)) = *guard {
@@ -499,7 +491,7 @@ impl Default for LibraryState {
 pub struct LibraryManager {
     state: Arc<RwLock<LibraryState>>,
     watcher: Arc<parking_lot::Mutex<Option<RecommendedWatcher>>>,
-    duration_cache: Arc<parking_lot::Mutex<HashMap<(PathBuf, u64, u64), Option<f64>>>>,
+    duration_cache: Arc<parking_lot::Mutex<DurationCacheMap>>,
     egui_ctx: Arc<RwLock<Option<egui::Context>>>,
     scan_generation: Arc<AtomicU64>,
     probe_tx: mpsc::Sender<(PathBuf, u64, u64)>,
@@ -700,6 +692,7 @@ impl LibraryManager {
         self.state.read().current_dir.parent().is_some()
     }
 
+    #[cfg(test)]
     pub fn navigate_to(&self, target: PathBuf) {
         if !target.exists() || !target.is_dir() {
             return;
@@ -730,16 +723,6 @@ impl LibraryManager {
         }
     }
 
-    pub fn navigate_up(&self) {
-        let current = self.state.read().current_dir.clone();
-        if let Some(parent) = current.parent() {
-            let parent_buf = parent.to_path_buf();
-            if parent_buf != current {
-                self.navigate_to(parent_buf);
-            }
-        }
-    }
-
     pub fn navigate_up_async(&self) {
         let current = self.state.read().current_dir.clone();
         if let Some(parent) = current.parent() {
@@ -750,6 +733,7 @@ impl LibraryManager {
         }
     }
 
+    #[cfg(test)]
     pub fn navigate_back(&self) {
         let prev = {
             let mut s = self.state.write();
@@ -782,6 +766,7 @@ impl LibraryManager {
         }
     }
 
+    #[cfg(test)]
     pub fn navigate_forward(&self) {
         let next = {
             let mut s = self.state.write();
@@ -833,6 +818,7 @@ impl LibraryManager {
         self.refresh_async();
     }
 
+    #[cfg(test)]
     pub fn load_monitored_collection(
         &self,
         name: Option<&str>,
@@ -951,7 +937,7 @@ impl LibraryManager {
         include_subfolders: bool,
         show_hidden: bool,
         central_scripts_dir: Option<&Path>,
-        mut duration_cache: Option<&mut HashMap<(PathBuf, u64, u64), Option<f64>>>,
+        mut duration_cache: Option<&mut DurationCacheMap>,
     ) -> Vec<MediaItem> {
         let mut items = Vec::new();
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
@@ -983,7 +969,7 @@ impl LibraryManager {
         include_subfolders: bool,
         show_hidden: bool,
         central_scripts_dir: Option<&Path>,
-        duration_cache: &mut Option<&mut HashMap<(PathBuf, u64, u64), Option<f64>>>,
+        duration_cache: &mut Option<&mut DurationCacheMap>,
         seen_files: &mut HashSet<PathBuf>,
         visited_dirs: &mut HashSet<PathBuf>,
         items: &mut Vec<MediaItem>,

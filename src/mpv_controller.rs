@@ -70,8 +70,4 @@ impl MpvController {
         s.speed = if speed > 0.0 { speed } else { 1.0 };
         s.paused_for_cache = paused_for_cache;
     }
-
-    pub fn stop_external(&self) {
-        *self.pending_seek.write() = None;
-    }
 }

@@ -34,6 +34,8 @@ pub fn storyboard_tile_uv(tile_idx: usize, total_tiles: usize) -> Rect {
     Rect::from_min_max(Pos2::new(x0, 0.0), Pos2::new(x1, 1.0))
 }
 
+type CachedStats = Arc<RwLock<Option<(Instant, (usize, u64))>>>;
+
 pub struct ThumbnailManager {
     cache_dir: PathBuf,
     job_tx: Sender<ThumbnailJob>,
@@ -46,7 +48,7 @@ pub struct ThumbnailManager {
     // Cooldown backoff for paths whose ffmpeg extraction failed
     failed_until: Arc<RwLock<HashMap<String, Instant>>>,
     // Cached disk stats `(count, bytes)` with short TTL to avoid per-frame read_dir
-    cached_stats: Arc<RwLock<Option<(Instant, (usize, u64))>>>,
+    cached_stats: CachedStats,
     // Saved egui context to request repaint upon thumbnail generation
     egui_ctx: Arc<RwLock<Option<egui::Context>>>,
 }
@@ -71,8 +73,7 @@ impl ThumbnailManager {
         let pending = Arc::new(RwLock::new(HashSet::new()));
         let failed_until: Arc<RwLock<HashMap<String, Instant>>> =
             Arc::new(RwLock::new(HashMap::new()));
-        let cached_stats: Arc<RwLock<Option<(Instant, (usize, u64))>>> =
-            Arc::new(RwLock::new(None));
+        let cached_stats: CachedStats = Arc::new(RwLock::new(None));
 
         // Launch 4 concurrent worker threads for parallel poster & storyboard extraction
         let num_workers = 4;
@@ -184,12 +185,10 @@ impl ThumbnailManager {
     pub fn clear_cache(&self) -> anyhow::Result<usize> {
         let mut removed = 0usize;
         if self.cache_dir.exists() {
-            for entry in fs::read_dir(&self.cache_dir)? {
-                if let Ok(entry) = entry {
-                    let path = entry.path();
-                    if path.is_file() && fs::remove_file(&path).is_ok() {
-                        removed += 1;
-                    }
+            for entry in fs::read_dir(&self.cache_dir)?.flatten() {
+                let path = entry.path();
+                if path.is_file() && fs::remove_file(&path).is_ok() {
+                    removed += 1;
                 }
             }
         }
@@ -234,7 +233,7 @@ impl ThumbnailManager {
             .arg(out_path)
             .output();
         status
-            .map(|o| o.status.success() && fs::metadata(out_path).map_or(false, |m| m.len() > 0))
+            .map(|o| o.status.success() && fs::metadata(out_path).is_ok_and(|m| m.len() > 0))
             .unwrap_or(false)
     }
 
@@ -282,7 +281,7 @@ impl ThumbnailManager {
             .arg("-y")
             .arg(out_path)
             .output()
-            .map(|o| o.status.success() && fs::metadata(out_path).map_or(false, |m| m.len() > 0))
+            .map(|o| o.status.success() && fs::metadata(out_path).is_ok_and(|m| m.len() > 0))
             .unwrap_or(false);
 
         if ok {
@@ -436,9 +435,8 @@ impl ThumbnailManager {
         } else {
             let sprite_path = self.cache_dir.join(format!("{}.jpg", key));
             if sprite_path.exists() {
-                Self::load_image_file(ctx, &key, &sprite_path).map(|t| {
+                Self::load_image_file(ctx, &key, &sprite_path).inspect(|t| {
                     self.insert_texture(key, t.clone());
-                    t
                 })
             } else {
                 None
@@ -487,16 +485,6 @@ impl ThumbnailManager {
         };
         let tile_idx = ((pct * STORYBOARD_TILES as f64).floor() as usize).min(STORYBOARD_TILES - 1);
         self.get_storyboard_tile_uv(ctx, video_path, tile_idx)
-    }
-
-    /// Backward-compatible wrapper returning hover texture handle (prefer `get_hover_texture_uv`).
-    pub fn get_hover_texture(
-        &self,
-        ctx: &egui::Context,
-        video_path: &Path,
-        hover_elapsed: Duration,
-    ) -> Option<TextureHandle> {
-        self.get_hover_texture_uv(ctx, video_path, hover_elapsed).map(|(t, _)| t)
     }
 
     fn load_image_file(ctx: &egui::Context, name: &str, path: &Path) -> Option<TextureHandle> {
