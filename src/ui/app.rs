@@ -96,7 +96,7 @@ impl FunsyncApp {
             None
         };
 
-        crate::ui::theme::setup_custom_theme(&cc.egui_ctx);
+        crate::ui::theme::apply_theme(&cc.egui_ctx, config.read().theme_preset);
 
         log(LogSubsystem::General, LogLevel::Info, "FunSync Player initialized.");
 

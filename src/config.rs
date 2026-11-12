@@ -115,6 +115,26 @@ pub struct AppConfig {
     pub a_b_loop: Option<(f64, f64)>,
     #[serde(default)]
     pub show_hidden_files: bool,
+    #[serde(default)]
+    pub theme_preset: ThemePreset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemePreset {
+    #[default]
+    MidnightDark,
+    OledBlack,
+    HighContrast,
+}
+
+impl ThemePreset {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::MidnightDark => "Midnight Dark (Default)",
+            Self::OledBlack => "OLED Pure Black (#000000)",
+            Self::HighContrast => "High Contrast (WCAG AAA)",
+        }
+    }
 }
 
 fn default_ui_scale() -> f32 {
@@ -212,6 +232,7 @@ impl Default for AppConfig {
             keybindings: default_keybindings(),
             a_b_loop: None,
             show_hidden_files: false,
+            theme_preset: ThemePreset::default(),
         }
     }
 }
