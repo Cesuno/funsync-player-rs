@@ -58,6 +58,63 @@ impl SortOption {
     ];
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AspectRatioMode {
+    #[default]
+    Auto,
+    Ratio16x9,
+    Ratio4x3,
+    Ratio21x9,
+    FillCrop,
+}
+
+impl AspectRatioMode {
+    #[allow(dead_code)]
+    pub const ALL: [AspectRatioMode; 5] = [
+        Self::Auto,
+        Self::Ratio16x9,
+        Self::Ratio4x3,
+        Self::Ratio21x9,
+        Self::FillCrop,
+    ];
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Auto => "Auto Aspect",
+            Self::Ratio16x9 => "16:9 Wide",
+            Self::Ratio4x3 => "4:3 Standard",
+            Self::Ratio21x9 => "21:9 Ultrawide",
+            Self::FillCrop => "Fill / Crop",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            Self::Auto => Self::Ratio16x9,
+            Self::Ratio16x9 => Self::Ratio4x3,
+            Self::Ratio4x3 => Self::Ratio21x9,
+            Self::Ratio21x9 => Self::FillCrop,
+            Self::FillCrop => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlaybackResumeEntry {
+    pub path: PathBuf,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub last_played_timestamp: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum KeymapPreset {
+    #[default]
+    Default,
+    Mpv,
+    Vlc,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub intiface_url: String,
@@ -115,12 +172,20 @@ pub struct AppConfig {
     pub a_b_loop: Option<(f64, f64)>,
     #[serde(default)]
     pub show_hidden_files: bool,
+    #[serde(default)]
+    pub aspect_ratio: AspectRatioMode,
+    #[serde(default)]
+    pub resume_history: HashMap<PathBuf, PlaybackResumeEntry>,
+    #[serde(default)]
+    pub keymap_preset: KeymapPreset,
     #[serde(default = "default_linear_min")]
     pub linear_min: f64,
     #[serde(default = "default_linear_max")]
     pub linear_max: f64,
     #[serde(default)]
     pub theme_preset: ThemePreset,
+    #[serde(default)]
+    pub auto_ai_funscript: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -175,11 +240,47 @@ pub fn default_ai_scripts_dir() -> PathBuf {
     PathBuf::from("scripts")
 }
 
+impl KeymapPreset {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Default => "Default (Arrows, Space, F)",
+            Self::Mpv => "MPV Standard (0/9, [, ])",
+            Self::Vlc => "VLC Media Player",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn get_keybindings(&self) -> HashMap<String, String> {
+        let mut map = default_keybindings();
+        match self {
+            Self::Default => map,
+            Self::Mpv => {
+                map.insert("VolumeUp".to_string(), "0".to_string());
+                map.insert("VolumeDown".to_string(), "9".to_string());
+                map.insert("CycleAspectRatio".to_string(), "A".to_string());
+                map.insert("ToggleQueue".to_string(), "Q".to_string());
+                map
+            }
+            Self::Vlc => {
+                map.insert("VolumeUp".to_string(), "Ctrl+Up".to_string());
+                map.insert("VolumeDown".to_string(), "Ctrl+Down".to_string());
+                map.insert("CycleAspectRatio".to_string(), "A".to_string());
+                map.insert("ToggleQueue".to_string(), "Q".to_string());
+                map
+            }
+        }
+    }
+}
+
 pub fn default_keybindings() -> HashMap<String, String> {
     let mut map = HashMap::new();
     map.insert("PlayPause".to_string(), "Space".to_string());
     map.insert("Fullscreen".to_string(), "F".to_string());
-    map.insert("PanicStop".to_string(), "Escape".to_string());
+    map.insert("PanicStop".to_string(), "Shift+Escape / X".to_string());
+    map.insert("Mute".to_string(), "M".to_string());
+    map.insert("OpenFile".to_string(), "Ctrl+O".to_string());
+    map.insert("CycleAspectRatio".to_string(), "A".to_string());
+    map.insert("ToggleQueue".to_string(), "Q".to_string());
     map.insert("SeekForward".to_string(), "Right".to_string());
     map.insert("SeekBackward".to_string(), "Left".to_string());
     map.insert("VolumeUp".to_string(), "Up".to_string());
@@ -244,15 +345,24 @@ impl Default for AppConfig {
             keybindings: default_keybindings(),
             a_b_loop: None,
             show_hidden_files: false,
+            aspect_ratio: AspectRatioMode::default(),
+            resume_history: HashMap::new(),
+            keymap_preset: KeymapPreset::default(),
             linear_min: 0.0,
             linear_max: 1.0,
             theme_preset: ThemePreset::default(),
+            auto_ai_funscript: false,
         }
     }
 }
 
 impl AppConfig {
     pub fn config_path() -> PathBuf {
+        #[cfg(test)]
+        {
+            return std::env::temp_dir().join("funsync_test_config.json");
+        }
+        #[allow(unreachable_code)]
         if let Some(proj_dirs) = ProjectDirs::from("com", "funsync", "funsync-player-rs") {
             let dir = proj_dirs.config_dir();
             let _ = fs::create_dir_all(dir);
@@ -326,5 +436,72 @@ impl AppConfig {
             self.pinned_folders.push(path);
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_aspect_ratio_modes_and_cycling() {
+        let mut ar = AspectRatioMode::Auto;
+        assert_eq!(ar.display_name(), "Auto Aspect");
+
+        ar = ar.next();
+        assert_eq!(ar, AspectRatioMode::Ratio16x9);
+        assert_eq!(ar.display_name(), "16:9 Wide");
+
+        ar = ar.next();
+        assert_eq!(ar, AspectRatioMode::Ratio4x3);
+        assert_eq!(ar.display_name(), "4:3 Standard");
+
+        ar = ar.next();
+        assert_eq!(ar, AspectRatioMode::Ratio21x9);
+        assert_eq!(ar.display_name(), "21:9 Ultrawide");
+
+        ar = ar.next();
+        assert_eq!(ar, AspectRatioMode::FillCrop);
+        assert_eq!(ar.display_name(), "Fill / Crop");
+
+        ar = ar.next();
+        assert_eq!(ar, AspectRatioMode::Auto);
+    }
+
+    #[test]
+    fn test_keymap_preset_bindings() {
+        let default_keys = KeymapPreset::Default.get_keybindings();
+        assert_eq!(default_keys.get("PlayPause"), Some(&"Space".to_string()));
+
+        let mpv_keys = KeymapPreset::Mpv.get_keybindings();
+        assert_eq!(mpv_keys.get("VolumeUp"), Some(&"0".to_string()));
+        assert_eq!(mpv_keys.get("CycleAspectRatio"), Some(&"A".to_string()));
+
+        let vlc_keys = KeymapPreset::Vlc.get_keybindings();
+        assert_eq!(vlc_keys.get("CycleAspectRatio"), Some(&"A".to_string()));
+    }
+
+    #[test]
+    fn test_playback_resume_entry_serialization() {
+        let entry = PlaybackResumeEntry {
+            path: PathBuf::from("/videos/clip.mp4"),
+            position_secs: 124.5,
+            duration_secs: 600.0,
+            last_played_timestamp: 1700000000,
+        };
+        let json = serde_json::to_string(&entry).expect("serialize");
+        let deserialized: PlaybackResumeEntry = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(entry, deserialized);
+    }
+
+    #[test]
+    fn test_auto_ai_funscript_config_default_and_roundtrip() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.auto_ai_funscript);
+
+        cfg.auto_ai_funscript = true;
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let deserialized: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert!(deserialized.auto_ai_funscript);
     }
 }
