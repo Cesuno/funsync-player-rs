@@ -80,6 +80,7 @@ fn main() -> eframe::Result {
         "FunSync Player",
         native_options,
         Box::new(|cc| {
+            thumbnails.set_egui_ctx(cc.egui_ctx.clone());
             Ok(Box::new(FunsyncApp::new(
                 cc,
                 config,

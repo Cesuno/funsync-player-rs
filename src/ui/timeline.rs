@@ -290,10 +290,11 @@ impl<'a> TimelineWidget<'a> {
                 };
 
                 let maybe_thumb = self.thumbnail_manager.and_then(|mgr| {
-                    self.video_path.and_then(|vp| mgr.get_timeline_preview(ui.ctx(), vp, hover_sec, dur))
+                    self.video_path
+                        .and_then(|vp| mgr.get_timeline_preview_uv(ui.ctx(), vp, hover_sec, dur))
                 });
 
-                if let Some(tex) = maybe_thumb {
+                if let Some((tex, uv_rect)) = maybe_thumb {
                     // Elevated 160x90 Glassmorphic Video Preview Card (F-07)
                     let card_w = 160.0_f32;
                     let thumb_h = 90.0_f32;
@@ -308,7 +309,7 @@ impl<'a> TimelineWidget<'a> {
                     painter.rect_filled(card_rect, 8.0, Color32::from_rgba_unmultiplied(10, 15, 26, 248));
                     painter.rect_stroke(card_rect, 8.0, Stroke::new(1.2_f32, Color32::from_rgb(0, 240, 255)));
 
-                    // Thumbnail image inside card
+                    // Thumbnail image inside card (UV-cropped storyboard tile or full poster)
                     let thumb_rect = Rect::from_min_size(
                         Pos2::new(card_rect.min.x + 4.0, card_rect.min.y + 4.0),
                         Vec2::new(card_w - 8.0, thumb_h),
@@ -316,7 +317,7 @@ impl<'a> TimelineWidget<'a> {
                     painter.image(
                         tex.id(),
                         thumb_rect,
-                        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                        uv_rect,
                         Color32::WHITE,
                     );
                     painter.rect_stroke(thumb_rect, 4.0, Stroke::new(1.0_f32, Color32::from_white_alpha(40)));
