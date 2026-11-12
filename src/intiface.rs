@@ -66,6 +66,8 @@ pub struct DiscoveredDevice {
 pub struct IntifaceClient {
     state: Arc<RwLock<IntifaceState>>,
     cmd_tx: mpsc::Sender<Value>,
+    server_url: Arc<RwLock<String>>,
+    reconnect_notify: Arc<tokio::sync::Notify>,
     #[allow(dead_code)]
     is_running: Arc<AtomicBool>,
     msg_id: AtomicU32,
@@ -75,11 +77,15 @@ impl IntifaceClient {
     pub fn new(server_url: String) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
         let state = Arc::new(RwLock::new(IntifaceState::default()));
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<Value>(256);
+        let server_url = Arc::new(RwLock::new(server_url));
+        let reconnect_notify = Arc::new(tokio::sync::Notify::new());
         let is_running = Arc::new(AtomicBool::new(true));
 
         let client = Arc::new(Self {
             state: state.clone(),
             cmd_tx: cmd_tx.clone(),
+            server_url: server_url.clone(),
+            reconnect_notify: reconnect_notify.clone(),
             is_running: is_running.clone(),
             msg_id: AtomicU32::new(10),
         });
@@ -87,6 +93,7 @@ impl IntifaceClient {
         let handle = tokio::spawn(async move {
             let mut reconnect_attempt = 0;
             while is_running.load(Ordering::Relaxed) {
+                let current_url = server_url.read().clone();
                 {
                     let mut s = state.write();
                     s.status = if reconnect_attempt > 0 {
@@ -97,7 +104,7 @@ impl IntifaceClient {
                 }
 
                 // Attempt connection
-                match connect_async(&server_url).await {
+                match connect_async(&current_url).await {
                     Ok((ws_stream, _)) => {
                         reconnect_attempt = 0;
                         {
@@ -353,6 +360,10 @@ impl IntifaceClient {
                                     }]);
                                     let _ = write.send(Message::Text(ping_cmd.to_string().into())).await;
                                 }
+                                _ = reconnect_notify.notified() => {
+                                    reconnect_attempt = 0;
+                                    break;
+                                }
                             }
                         }
 
@@ -374,15 +385,25 @@ impl IntifaceClient {
                             let mut s = state.write();
                             s.connected = false;
                             s.status = ConnectionStatus::Disconnected;
-                            s.last_error = Some(format!("Could not connect to {}: {}", server_url, e));
+                            s.last_error = Some(format!("Could not connect to {}: {}", current_url, e));
                         }
-                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                            _ = reconnect_notify.notified() => {
+                                reconnect_attempt = 0;
+                            }
+                        }
                     }
                 }
             }
         });
 
         (client, handle)
+    }
+
+    pub fn set_server_url(&self, new_url: String) {
+        *self.server_url.write() = new_url;
+        self.reconnect_notify.notify_waiters();
     }
 
     fn handle_incoming_message(val: &Value, state: &Arc<RwLock<IntifaceState>>) {

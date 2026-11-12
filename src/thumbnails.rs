@@ -111,6 +111,47 @@ impl ThumbnailManager {
         })
     }
 
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// Returns `(cached_file_count, total_bytes)` for thumbnails on disk.
+    pub fn cache_stats(&self) -> (usize, u64) {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        if let Ok(entries) = fs::read_dir(&self.cache_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    if let Ok(meta) = entry.metadata() {
+                        count += 1;
+                        bytes += meta.len();
+                    }
+                }
+            }
+        }
+        (count, bytes)
+    }
+
+    /// Clears cached thumbnails from disk and memory, returning removed file count.
+    pub fn clear_cache(&self) -> anyhow::Result<usize> {
+        let mut removed = 0usize;
+        if self.cache_dir.exists() {
+            for entry in fs::read_dir(&self.cache_dir)? {
+                if let Ok(entry) = entry {
+                    let path = entry.path();
+                    if path.is_file() && fs::remove_file(&path).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        self.textures.write().clear();
+        self.access_order.write().clear();
+        self.pending.write().clear();
+        Ok(removed)
+    }
+
     fn hash_path(path: &Path) -> String {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};

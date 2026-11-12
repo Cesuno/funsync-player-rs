@@ -14,6 +14,7 @@ pub struct OsdController {
     pub last_mouse_pos: Option<Pos2>,
     pub is_interacting: bool,
     pub toasts: Vec<Toast>,
+    pub auto_hide_secs: f32,
 }
 
 impl Default for OsdController {
@@ -23,6 +24,7 @@ impl Default for OsdController {
             last_mouse_pos: None,
             is_interacting: false,
             toasts: Vec::new(),
+            auto_hide_secs: 2.0,
         }
     }
 }
@@ -73,8 +75,9 @@ impl OsdController {
         // OSD should remain visible if:
         // - video is paused
         // - user is actively interacting with a widget
-        // - user has moved the mouse within the last 2.0 seconds
-        let should_be_visible = !is_playing || self.is_interacting || idle_secs < 2.0;
+        // - user has moved the mouse within the configured auto-hide delay
+        let hide_delay = self.auto_hide_secs.clamp(0.5, 15.0);
+        let should_be_visible = !is_playing || self.is_interacting || idle_secs < hide_delay;
 
         let target_alpha = if should_be_visible { 1.0_f32 } else { 0.0_f32 };
         let alpha = ctx.animate_value_with_time(Id::new("osd_container_alpha"), target_alpha, 0.22);

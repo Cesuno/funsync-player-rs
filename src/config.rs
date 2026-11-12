@@ -1,9 +1,17 @@
+use crate::ai_generator::AiStylePreset;
 use crate::vibration_mapper::{MotorConfig, VibrationMode};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+
+pub const MIN_UI_SCALE: f32 = 0.80;
+pub const MAX_UI_SCALE: f32 = 3.00;
+
+pub fn clamp_ui_scale(scale: f32) -> f32 {
+    scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
@@ -115,6 +123,22 @@ pub enum KeymapPreset {
     Vlc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StartupDirMode {
+    #[default]
+    LastVisited,
+    CustomFolder,
+}
+
+impl StartupDirMode {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::LastVisited => "Remember last visited folder",
+            Self::CustomFolder => "Always open custom startup folder",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MonitoredCollection {
     pub name: String,
@@ -207,6 +231,18 @@ pub struct AppConfig {
     pub theme_preset: ThemePreset,
     #[serde(default)]
     pub auto_ai_funscript: bool,
+    #[serde(default = "default_osd_auto_hide_secs")]
+    pub osd_auto_hide_secs: f32,
+    #[serde(default = "default_seek_step_secs")]
+    pub seek_step_secs: f64,
+    #[serde(default = "default_true")]
+    pub remember_playback_position: bool,
+    #[serde(default)]
+    pub default_ai_preset: AiStylePreset,
+    #[serde(default)]
+    pub startup_dir_mode: StartupDirMode,
+    #[serde(default)]
+    pub startup_custom_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -245,6 +281,14 @@ fn default_true() -> bool {
 
 fn default_volume() -> f64 {
     100.0
+}
+
+fn default_osd_auto_hide_secs() -> f32 {
+    2.0
+}
+
+fn default_seek_step_secs() -> f64 {
+    5.0
 }
 
 fn default_ai_generator_dir() -> PathBuf {
@@ -374,6 +418,12 @@ impl Default for AppConfig {
             linear_max: 1.0,
             theme_preset: ThemePreset::default(),
             auto_ai_funscript: false,
+            osd_auto_hide_secs: default_osd_auto_hide_secs(),
+            seek_step_secs: default_seek_step_secs(),
+            remember_playback_position: true,
+            default_ai_preset: AiStylePreset::Balanced,
+            startup_dir_mode: StartupDirMode::LastVisited,
+            startup_custom_dir: None,
         }
     }
 }
@@ -437,6 +487,13 @@ impl AppConfig {
     }
 
     pub fn get_initial_dir(&self) -> PathBuf {
+        if self.startup_dir_mode == StartupDirMode::CustomFolder {
+            if let Some(ref custom) = self.startup_custom_dir {
+                if custom.exists() && custom.is_dir() {
+                    return custom.clone();
+                }
+            }
+        }
         if let Some(ref dir) = self.current_dir {
             if dir.exists() && dir.is_dir() {
                 return dir.clone();
@@ -586,6 +643,38 @@ mod tests {
         let deserialized: AppConfig = serde_json::from_str(&json).expect("deserialize");
         assert!(deserialized.auto_ai_funscript);
     }
+
+    #[test]
+    fn test_new_settings_defaults_and_roundtrip() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.osd_auto_hide_secs, 2.0);
+        assert_eq!(cfg.seek_step_secs, 5.0);
+        assert!(cfg.remember_playback_position);
+        assert_eq!(cfg.default_ai_preset, AiStylePreset::Balanced);
+        assert_eq!(cfg.startup_dir_mode, StartupDirMode::LastVisited);
+        assert!(cfg.startup_custom_dir.is_none());
+        assert_eq!(clamp_ui_scale(4.5), MAX_UI_SCALE);
+        assert_eq!(clamp_ui_scale(0.2), MIN_UI_SCALE);
+
+        cfg.ui_scale = 1.75;
+        cfg.osd_auto_hide_secs = 4.5;
+        cfg.seek_step_secs = 15.0;
+        cfg.remember_playback_position = false;
+        cfg.default_ai_preset = AiStylePreset::Energetic;
+        cfg.startup_dir_mode = StartupDirMode::CustomFolder;
+        cfg.startup_custom_dir = Some(std::env::temp_dir());
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let deserialized: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(deserialized.ui_scale, 1.75);
+        assert_eq!(deserialized.osd_auto_hide_secs, 4.5);
+        assert_eq!(deserialized.seek_step_secs, 15.0);
+        assert!(!deserialized.remember_playback_position);
+        assert_eq!(deserialized.default_ai_preset, AiStylePreset::Energetic);
+        assert_eq!(deserialized.startup_dir_mode, StartupDirMode::CustomFolder);
+        assert_eq!(deserialized.get_initial_dir(), std::env::temp_dir());
+    }
+
     #[test]
     fn test_monitored_collections_crud_and_roundtrip() {
         let mut cfg = AppConfig::default();
