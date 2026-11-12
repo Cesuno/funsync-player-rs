@@ -684,6 +684,37 @@ impl FunsyncApp {
                     self.set_status(format!("Added to playlist '{playlist}'"));
                 }
             }
+            LibraryEvent::RemoveFromPlaylist { video, playlist } => {
+                let mut removed = false;
+                {
+                    let mut cfg = self.config.write();
+                    if let Some(list) = cfg.playlists.get_mut(&playlist) {
+                        let initial = list.len();
+                        list.retain(|p| p != &video);
+                        if list.len() < initial {
+                            removed = true;
+                            let _ = cfg.save();
+                        }
+                    }
+                }
+                if removed {
+                    self.set_status(format!("Removed from playlist '{playlist}'"));
+                    self.osd.show_toast("×", &format!("Removed from '{playlist}'"), Color32::from_rgb(248, 113, 113));
+                }
+            }
+            LibraryEvent::RevealInFileManager(path) => {
+                let target = if path.is_file() {
+                    path.parent().unwrap_or(&path).to_path_buf()
+                } else {
+                    path
+                };
+                #[cfg(target_os = "linux")]
+                let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+                #[cfg(target_os = "windows")]
+                let _ = std::process::Command::new("explorer").arg(target).spawn();
+                #[cfg(target_os = "macos")]
+                let _ = std::process::Command::new("open").arg(target).spawn();
+            }
             LibraryEvent::CreatePlaylist(name) => {
                 let mut cfg = self.config.write();
                 cfg.playlists.entry(name.clone()).or_default();
@@ -810,6 +841,28 @@ impl FunsyncApp {
                     },
                     COLOR_CYAN,
                 );
+            }
+            LibraryEvent::SetAutoAiFunscript(enabled) => {
+                {
+                    let mut cfg = self.config.write();
+                    cfg.auto_ai_funscript = enabled;
+                    let _ = cfg.save();
+                }
+                self.osd.show_toast(
+                    "✨",
+                    if enabled {
+                        "Auto AI Funscript: ON"
+                    } else {
+                        "Auto AI Funscript: OFF"
+                    },
+                    COLOR_CYAN,
+                );
+                let status_msg = if enabled {
+                    "Auto AI Funscript enabled: Clicking unscripted videos will generate & play scripts in background"
+                } else {
+                    "Auto AI Funscript disabled"
+                };
+                self.status_message = Some((status_msg.to_string(), Instant::now()));
             }
         }
     }
