@@ -1995,14 +1995,16 @@ impl FunsyncApp {
                             });
                         });
                     }
-                    AiJobState::Queued { .. } => {
+                    AiJobState::Queued { ref output_path, .. } => {
                         let q_len = self.ai_generator.queue_len();
+                        let out_name = output_path.file_name().and_then(|s| s.to_str()).unwrap_or("script.ai.funscript");
                         ui.vertical_centered(|ui| {
                             ui.add_space(12.0);
                             ui.add(egui::Spinner::new().size(28.0));
                             ui.add_space(10.0);
                             ui.heading(RichText::new("Queued for AI Funscript Generation").color(Color32::WHITE));
                             ui.label(RichText::new(video_name).size(12.0).strong().color(Color32::LIGHT_GRAY));
+                            ui.label(RichText::new(format!("Target: {}", out_name)).size(11.0).color(Color32::GRAY));
                             ui.label(
                                 RichText::new(format!("Waiting behind active job ({} queued total)...", q_len))
                                     .color(Color32::from_rgb(0, 229, 255)),
@@ -2018,14 +2020,16 @@ impl FunsyncApp {
                             });
                         });
                     }
-                    AiJobState::Running { video_path: ref running_vid, started_at, ref status_msg, .. } => {
+                    AiJobState::Running { video_path: ref running_vid, ref output_path, started_at, ref status_msg } => {
                         let running_name = running_vid.file_name().and_then(|s| s.to_str()).unwrap_or("video");
+                        let out_name = output_path.file_name().and_then(|s| s.to_str()).unwrap_or("script.ai.funscript");
                         ui.vertical_centered(|ui| {
                             ui.add_space(12.0);
                             ui.add(egui::Spinner::new().size(36.0));
                             ui.add_space(12.0);
                             ui.heading(RichText::new("Analyzing Audio & Generating Beat Funscript...").color(Color32::WHITE));
                             ui.label(RichText::new(running_name).size(12.0).strong().color(Color32::LIGHT_GRAY));
+                            ui.label(RichText::new(format!("Target: {}", out_name)).size(11.0).color(Color32::GRAY));
                             ui.label(RichText::new(status_msg).color(Color32::from_rgb(0, 229, 255)));
                             let elapsed = started_at.elapsed().as_secs_f32();
                             ui.label(RichText::new(format!("Elapsed: {:.1}s", elapsed)).color(Color32::LIGHT_GRAY));
