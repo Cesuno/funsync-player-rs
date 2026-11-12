@@ -50,10 +50,24 @@ impl Funscript {
     /// Builds and sorts in-memory keyframe representations.
     pub fn rebuild_keyframes(&mut self) {
         self.actions.sort_by_key(|a| a.at);
+        // Deduplicate identical timestamps while keeping the latest action written for each timestamp.
+        let mut coalesced: Vec<FunscriptAction> = Vec::with_capacity(self.actions.len());
+        for mut action in self.actions.drain(..) {
+            action.at = action.at.max(0);
+            action.pos = action.pos.clamp(0, 100);
+            if let Some(last) = coalesced.last_mut() {
+                if last.at == action.at {
+                    *last = action;
+                    continue;
+                }
+            }
+            coalesced.push(action);
+        }
+        self.actions = coalesced;
         self.keyframes = self
             .actions
             .iter()
-            .map(|a| (a.at.max(0) as u64, a.pos.clamp(0, 100) as u8))
+            .map(|a| (a.at as u64, a.pos as u8))
             .collect();
     }
 
@@ -156,7 +170,12 @@ impl Funscript {
         let a1 = &self.actions[idx];
         let a2 = &self.actions[idx + 1];
 
-        let dt = (a2.at - a1.at).max(1) as f32; // ms
+        if a2.at <= a1.at {
+            let pos = (a2.pos as f32).clamp(0.0, 100.0);
+            return (pos, 0.0, false, false, false);
+        }
+
+        let dt = (a2.at - a1.at) as f32; // ms
         let dp = (a2.pos - a1.pos) as f32;
         let progress = ((time_ms - a1.at) as f32 / dt).clamp(0.0, 1.0);
 
@@ -272,10 +291,31 @@ impl Funscript {
         let bucket_duration = duration as f64 / num_buckets as f64;
         let mut heatmap = vec![0.0f32; num_buckets];
 
-        for i in 0..num_buckets {
-            let t = (i as f64 * bucket_duration) as i64;
-            let (_, vel, _, _) = self.evaluate_at(t);
-            heatmap[i] = (vel / 400.0).clamp(0.0, 1.0); // 400%/s as typical high speed
+        // Aggregate peak velocity across every bucket overlapped by each action segment
+        // so brief high-speed strokes between bucket boundaries are never missed.
+        for pair in self.actions.windows(2) {
+            let a1 = &pair[0];
+            let a2 = &pair[1];
+            let dt_ms = a2.at - a1.at;
+            if dt_ms <= 0 {
+                continue;
+            }
+            let vel = ((a2.pos - a1.pos).abs() as f32) / (dt_ms as f32 / 1000.0);
+            let intensity = (vel / 400.0).clamp(0.0, 1.0);
+            if intensity <= 0.0 {
+                continue;
+            }
+            let b_start = ((a1.at.max(0) as f64) / bucket_duration)
+                .floor()
+                .clamp(0.0, (num_buckets - 1) as f64) as usize;
+            let b_end = (((a2.at.max(0) as f64) - f64::EPSILON) / bucket_duration)
+                .floor()
+                .clamp(b_start as f64, (num_buckets - 1) as f64) as usize;
+            for b in b_start..=b_end {
+                if intensity > heatmap[b] {
+                    heatmap[b] = intensity;
+                }
+            }
         }
 
         heatmap
@@ -413,5 +453,46 @@ mod tests {
         let (is_at, ms_to) = script.extrema_proximity(500);
         assert!(!is_at);
         assert_eq!(ms_to, Some(500));
+    }
+
+    #[test]
+    fn test_duplicate_timestamp_coalescing() {
+        let mut script = Funscript {
+            actions: vec![
+                FunscriptAction { at: 0, pos: 0 },
+                FunscriptAction { at: 500, pos: 20 },
+                FunscriptAction { at: 500, pos: 90 },
+                FunscriptAction { at: 1000, pos: 10 },
+            ],
+            ..Default::default()
+        };
+        script.rebuild_keyframes();
+
+        assert_eq!(script.actions.len(), 3);
+        assert_eq!(script.actions[1], FunscriptAction { at: 500, pos: 90 });
+        let (pos, vel, _, _) = script.evaluate_at(500);
+        assert!((pos - 90.0).abs() < 0.01);
+        assert!(vel.is_finite());
+    }
+
+    #[test]
+    fn test_heatmap_bucket_peak_captures_brief_strokes() {
+        let mut script = Funscript {
+            actions: vec![
+                FunscriptAction { at: 0, pos: 0 },
+                FunscriptAction { at: 400, pos: 0 },
+                FunscriptAction { at: 500, pos: 100 }, // 1000%/sec pulse inside bucket 0 (0..1000ms)
+                FunscriptAction { at: 600, pos: 0 },
+                FunscriptAction { at: 2000, pos: 0 },
+            ],
+            ..Default::default()
+        };
+        script.rebuild_keyframes();
+
+        // Point-sampling at t=0ms would have yielded 0.0, whereas bucket-peak captures the burst in bucket 0.
+        let heatmap = script.generate_heatmap(2);
+        assert_eq!(heatmap.len(), 2);
+        assert!((heatmap[0] - 1.0).abs() < 0.001);
+        assert!(heatmap[1] <= 0.01);
     }
 }
