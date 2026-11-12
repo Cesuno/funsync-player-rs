@@ -1,7 +1,7 @@
 use directories::ProjectDirs;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use parking_lot::RwLock;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,11 +21,15 @@ pub struct ThumbnailJob {
     pub kind: ThumbnailKind,
 }
 
+pub const MAX_CACHED_TEXTURES: usize = 200;
+
 pub struct ThumbnailManager {
     cache_dir: PathBuf,
     job_tx: Sender<ThumbnailJob>,
     // In-memory cache of uploaded textures: key -> TextureHandle
     textures: Arc<RwLock<HashMap<String, TextureHandle>>>,
+    // LRU access tracking for bounded memory usage
+    access_order: Arc<RwLock<VecDeque<String>>>,
     // Track jobs queued or in-flight to prevent duplicate queueing
     pending: Arc<RwLock<HashSet<String>>>,
     // Saved egui context to request repaint upon thumbnail generation
@@ -47,6 +51,8 @@ impl ThumbnailManager {
         let (job_tx, job_rx) = mpsc::channel::<ThumbnailJob>();
         let job_rx = Arc::new(parking_lot::Mutex::new(job_rx));
         let egui_ctx = Arc::new(RwLock::new(None::<egui::Context>));
+        let textures = Arc::new(RwLock::new(HashMap::new()));
+        let access_order = Arc::new(RwLock::new(VecDeque::new()));
 
         // Launch 4 concurrent worker threads for high-speed parallel extraction
         let num_workers = 4;
@@ -98,7 +104,8 @@ impl ThumbnailManager {
         Arc::new(Self {
             cache_dir,
             job_tx,
-            textures: Arc::new(RwLock::new(HashMap::new())),
+            textures,
+            access_order,
             pending: Arc::new(RwLock::new(HashSet::new())),
             egui_ctx,
         })
@@ -195,19 +202,47 @@ impl ThumbnailManager {
         });
     }
 
+    fn touch_texture(&self, key: &str) {
+        let mut order = self.access_order.write();
+        if let Some(pos) = order.iter().position(|k| k == key) {
+            order.remove(pos);
+        }
+        order.push_back(key.to_string());
+    }
+
+    fn insert_texture(&self, key: String, tex: TextureHandle) {
+        let mut textures = self.textures.write();
+        let mut order = self.access_order.write();
+
+        if let Some(pos) = order.iter().position(|k| k == &key) {
+            order.remove(pos);
+        }
+        order.push_back(key.clone());
+        textures.insert(key, tex);
+
+        while textures.len() > MAX_CACHED_TEXTURES {
+            if let Some(oldest) = order.pop_front() {
+                textures.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
     /// Gets poster thumbnail texture
     pub fn get_poster_texture(&self, ctx: &egui::Context, video_path: &Path) -> Option<TextureHandle> {
         let id = Self::hash_path(video_path);
         let key = format!("{}_poster", id);
 
         if let Some(tex) = self.textures.read().get(&key) {
+            self.touch_texture(&key);
             return Some(tex.clone());
         }
 
         let poster_path = self.cache_dir.join(format!("{}.jpg", key));
         if poster_path.exists() {
             if let Some(tex) = Self::load_image_file(ctx, &key, &poster_path) {
-                self.textures.write().insert(key, tex.clone());
+                self.insert_texture(key, tex.clone());
                 return Some(tex);
             }
         }
@@ -227,18 +262,56 @@ impl ThumbnailManager {
         let key = format!("{}_prev_{}", id, frame_idx);
 
         if let Some(tex) = self.textures.read().get(&key) {
+            self.touch_texture(&key);
             return Some(tex.clone());
         }
 
         let frame_path = self.cache_dir.join(format!("{}.jpg", key));
         if frame_path.exists() {
             if let Some(tex) = Self::load_image_file(ctx, &key, &frame_path) {
-                self.textures.write().insert(key, tex.clone());
+                self.insert_texture(key, tex.clone());
                 return Some(tex);
             }
         }
 
         // Fallback to poster thumbnail while hover frames generate
+        self.get_poster_texture(ctx, video_path)
+    }
+
+    /// Gets seekbar hover thumbnail preview corresponding to the hovered timestamp.
+    /// Uses pre-extracted hover preview frames or falls back to poster thumbnail.
+    pub fn get_timeline_preview(
+        &self,
+        ctx: &egui::Context,
+        video_path: &Path,
+        time_secs: f64,
+        duration_secs: f64,
+    ) -> Option<TextureHandle> {
+        self.ensure_hover_previews(ctx, video_path, Some(duration_secs));
+
+        let id = Self::hash_path(video_path);
+        let pct = if duration_secs > 0.0 {
+            (time_secs / duration_secs).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let frame_idx = ((pct * 4.0).floor() as usize).min(3);
+        let key = format!("{}_prev_{}", id, frame_idx);
+
+        if let Some(tex) = self.textures.read().get(&key) {
+            self.touch_texture(&key);
+            return Some(tex.clone());
+        }
+
+        let frame_path = self.cache_dir.join(format!("{}.jpg", key));
+        if frame_path.exists() {
+            if let Some(tex) = Self::load_image_file(ctx, &key, &frame_path) {
+                self.insert_texture(key, tex.clone());
+                return Some(tex);
+            }
+        }
+
+        // Smooth fallback to poster thumbnail if preview frames are still extracting
         self.get_poster_texture(ctx, video_path)
     }
 
@@ -255,5 +328,34 @@ impl ThumbnailManager {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_thumbnail_lru_eviction() {
+        let mgr = ThumbnailManager::new();
+        let ctx = egui::Context::default();
+        let dummy_img = ColorImage::new([1, 1], egui::Color32::WHITE);
+
+        // Insert MAX_CACHED_TEXTURES + 10 items
+        for i in 0..(MAX_CACHED_TEXTURES + 10) {
+            let key = format!("tex_{}", i);
+            let tex = ctx.load_texture(&key, dummy_img.clone(), TextureOptions::LINEAR);
+            mgr.insert_texture(key, tex);
+        }
+
+        assert_eq!(mgr.textures.read().len(), MAX_CACHED_TEXTURES);
+        // The first 10 items should have been evicted
+        for i in 0..10 {
+            assert!(!mgr.textures.read().contains_key(&format!("tex_{}", i)));
+        }
+        // Items from 10 onwards should be present
+        for i in 10..(MAX_CACHED_TEXTURES + 10) {
+            assert!(mgr.textures.read().contains_key(&format!("tex_{}", i)));
+        }
     }
 }
