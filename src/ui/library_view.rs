@@ -30,6 +30,12 @@ pub enum LibraryEvent {
     CreatePlaylist(String),
     DeletePlaylist(String),
     SelectPlaylist(Option<String>),
+    CreateCollection(String),
+    DeleteCollection(String),
+    SelectCollection(Option<String>),
+    AddFoldersToCollection { collection: String, folders: Vec<PathBuf> },
+    RemoveFolderFromCollection { collection: String, folder: PathBuf },
+    SetCollectionIncludeSubfolders { collection: String, include_subfolders: bool },
     RevealInFileManager(PathBuf),
     SetFilterOnlyFavorites(bool),
     SetFilterOnlyScripts(bool),
@@ -53,6 +59,8 @@ pub struct LibraryViewState {
     pub sidebar_expanded: bool,
     pub new_playlist_name: String,
     pub show_new_playlist_input: bool,
+    pub new_collection_name: String,
+    pub show_new_collection_input: bool,
     pub hovered_video: Option<(PathBuf, Instant)>,
     pub editing_path: bool,
     pub path_edit_buf: String,
@@ -64,6 +72,8 @@ impl Default for LibraryViewState {
             sidebar_expanded: true,
             new_playlist_name: String::new(),
             show_new_playlist_input: false,
+            new_collection_name: String::new(),
+            show_new_collection_input: false,
             hovered_video: None,
             editing_path: false,
             path_edit_buf: String::new(),
@@ -87,6 +97,7 @@ impl LibraryView {
         filter_only_scripts: &mut bool,
         filter_only_favorites: &mut bool,
         selected_playlist: &mut Option<String>,
+        selected_collection: &mut Option<String>,
     ) -> Vec<LibraryEvent> {
         let mut events = Vec::new();
         let lib_state = library.get_state();
@@ -130,6 +141,7 @@ impl LibraryView {
                         filter_only_scripts,
                         filter_only_favorites,
                         selected_playlist,
+                        selected_collection,
                         &mut events,
                     );
                 });
@@ -150,6 +162,7 @@ impl LibraryView {
                         filter_only_scripts,
                         filter_only_favorites,
                         selected_playlist,
+                        selected_collection,
                         &mut events,
                     );
                 });
@@ -169,6 +182,7 @@ impl LibraryView {
                     search_query,
                     *filter_only_favorites,
                     selected_playlist,
+                    selected_collection,
                 );
                 let active_items = get_filtered_items(
                     &lib_state,
@@ -177,6 +191,7 @@ impl LibraryView {
                     *filter_only_scripts,
                     *filter_only_favorites,
                     selected_playlist,
+                    selected_collection,
                 );
 
                 // Hero Title & Header Toolbar
@@ -192,6 +207,7 @@ impl LibraryView {
                     filter_only_scripts,
                     filter_only_favorites,
                     selected_playlist,
+                    selected_collection,
                     &mut events,
                 );
 
@@ -199,16 +215,36 @@ impl LibraryView {
                 ui.separator();
                 ui.add_space(8.0);
 
-                if let Some(ref err) = lib_state.error_message {
-                    render_error_state(ui, err, &mut events);
+                if let Some(ref col_name) = *selected_collection {
+                    if let Some(col) = cfg.get_monitored_collection(col_name) {
+                        render_monitored_collection_bar(
+                            ui,
+                            col,
+                            &lib_state.current_dir,
+                            &mut events,
+                        );
+                        ui.add_space(8.0);
+                    }
+                }
+
+                let browsing_regular_dir = !*filter_only_favorites
+                    && selected_playlist.is_none()
+                    && selected_collection.is_none();
+
+                if browsing_regular_dir && lib_state.error_message.is_some() {
+                    if let Some(ref err) = lib_state.error_message {
+                        render_error_state(ui, err, &mut events);
+                    }
                 } else if active_folders.is_empty() && active_items.is_empty() {
                     render_empty_state(
                         ui,
                         &lib_state,
+                        &cfg,
                         search_query,
                         filter_only_scripts,
                         filter_only_favorites,
                         selected_playlist,
+                        selected_collection,
                         &mut events,
                     );
                 } else {
@@ -397,6 +433,7 @@ fn render_expanded_sidebar(
     _filter_only_scripts: &mut bool,
     filter_only_favorites: &mut bool,
     selected_playlist: &mut Option<String>,
+    selected_collection: &mut Option<String>,
     events: &mut Vec<LibraryEvent>,
 ) {
     // Header & Brand
@@ -409,19 +446,29 @@ fn render_expanded_sidebar(
         });
     });
 
-    let current_folder_name = lib_state
-        .current_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("/");
-    ui.label(
-        RichText::new(format!(
+    let sidebar_sub = if *filter_only_favorites {
+        format!("Favorites • {} videos", cfg.favorites.len())
+    } else if let Some(ref pl) = selected_playlist {
+        let cnt = cfg.playlists.get(pl).map(|v| v.len()).unwrap_or(0);
+        format!("Playlist '{}' • {} videos", pl, cnt)
+    } else if let Some(ref col) = selected_collection {
+        format!("Monitored '{}' • {} videos", col, lib_state.collection_items.len())
+    } else {
+        let current_folder_name = lib_state
+            .current_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("/");
+        format!(
             "In '{}' • {} items",
             current_folder_name,
             lib_state.items.len() + lib_state.folders.len()
-        ))
-        .size(11.0)
-        .color(COLOR_TEXT_MUTED),
+        )
+    };
+    ui.label(
+        RichText::new(sidebar_sub)
+            .size(11.0)
+            .color(COLOR_TEXT_MUTED),
     );
 
     ui.add_space(8.0);
@@ -440,6 +487,7 @@ fn render_expanded_sidebar(
             for place in system_places {
                 let is_sel = !*filter_only_favorites
                     && selected_playlist.is_none()
+                    && selected_collection.is_none()
                     && lib_state.current_dir == place.path;
                 let label_text = format!("{} {}", place.icon, place.name);
                 if ui
@@ -447,9 +495,11 @@ fn render_expanded_sidebar(
                     .clicked()
                 {
                     *selected_playlist = None;
+                    *selected_collection = None;
                     *filter_only_favorites = false;
                     events.push(LibraryEvent::NavigateTo(place.path.clone()));
                     events.push(LibraryEvent::SelectPlaylist(None));
+                    events.push(LibraryEvent::SelectCollection(None));
                     events.push(LibraryEvent::SetFilterOnlyFavorites(false));
                 }
             }
@@ -465,6 +515,7 @@ fn render_expanded_sidebar(
                 for drive in drives {
                     let is_sel = !*filter_only_favorites
                         && selected_playlist.is_none()
+                        && selected_collection.is_none()
                         && lib_state.current_dir == drive.path;
                     let label_text = format!("{} {}", drive.icon, drive.name);
                     if ui
@@ -472,9 +523,11 @@ fn render_expanded_sidebar(
                         .clicked()
                     {
                         *selected_playlist = None;
+                        *selected_collection = None;
                         *filter_only_favorites = false;
                         events.push(LibraryEvent::NavigateTo(drive.path.clone()));
                         events.push(LibraryEvent::SelectPlaylist(None));
+                        events.push(LibraryEvent::SelectCollection(None));
                         events.push(LibraryEvent::SetFilterOnlyFavorites(false));
                     }
                 }
@@ -512,6 +565,7 @@ fn render_expanded_sidebar(
                         .unwrap_or_else(|| folder.to_str().unwrap_or("Folder"));
                     let is_sel = !*filter_only_favorites
                         && selected_playlist.is_none()
+                        && selected_collection.is_none()
                         && lib_state.current_dir == *folder;
 
                     ui.horizontal(|ui| {
@@ -524,9 +578,11 @@ fn render_expanded_sidebar(
                         );
                         if sel_btn.on_hover_text(folder.to_string_lossy()).clicked() {
                             *selected_playlist = None;
+                            *selected_collection = None;
                             *filter_only_favorites = false;
                             events.push(LibraryEvent::NavigateTo(folder.clone()));
                             events.push(LibraryEvent::SelectPlaylist(None));
+                            events.push(LibraryEvent::SelectCollection(None));
                             events.push(LibraryEvent::SetFilterOnlyFavorites(false));
                         }
 
@@ -563,8 +619,10 @@ fn render_expanded_sidebar(
                 {
                     *filter_only_favorites = true;
                     *selected_playlist = None;
+                    *selected_collection = None;
                     events.push(LibraryEvent::SetFilterOnlyFavorites(true));
                     events.push(LibraryEvent::SelectPlaylist(None));
+                    events.push(LibraryEvent::SelectCollection(None));
                 }
                 if fav_count > 0 {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -577,6 +635,108 @@ fn render_expanded_sidebar(
                     });
                 }
             });
+
+            // Monitored Folder Collections Section
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("MONITORED COLLECTIONS").size(10.0).color(COLOR_TEXT_MUTED).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let toggle_label = if state.show_new_collection_input { "×" } else { "➕ New" };
+                    if ui
+                        .small_button(RichText::new(toggle_label).size(11.0))
+                        .on_hover_text("Create a collection that monitors one or more folders")
+                        .clicked()
+                    {
+                        state.show_new_collection_input = !state.show_new_collection_input;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            if state.show_new_collection_input {
+                ui.horizontal(|ui| {
+                    let edit_resp = ui.add(
+                        egui::TextEdit::singleline(&mut state.new_collection_name)
+                            .hint_text("Collection name...")
+                            .desired_width(140.0),
+                    );
+
+                    let commit_col =
+                        edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.small_button("✔").clicked() || commit_col)
+                        && !state.new_collection_name.trim().is_empty()
+                    {
+                        let name = state.new_collection_name.trim().to_string();
+                        *selected_collection = Some(name.clone());
+                        *selected_playlist = None;
+                        *filter_only_favorites = false;
+                        events.push(LibraryEvent::CreateCollection(name));
+                        state.new_collection_name.clear();
+                        state.show_new_collection_input = false;
+                    }
+                });
+                ui.add_space(4.0);
+            }
+
+            if cfg.monitored_collections.is_empty() {
+                ui.label(
+                    RichText::new("No monitored collections yet")
+                        .size(11.0)
+                        .color(Color32::from_rgb(100, 115, 135)),
+                );
+            } else {
+                for col in &cfg.monitored_collections {
+                    let folder_count = col.folders.len();
+                    let is_sel = selected_collection.as_deref() == Some(col.name.as_str())
+                        && !*filter_only_favorites
+                        && selected_playlist.is_none();
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let btn_label = format!("📂 {}", col.name);
+                        let label_w = (ui.available_width() - 50.0).max(60.0);
+                        let sel_btn = ui.add_sized(
+                            [label_w, 22.0],
+                            egui::SelectableLabel::new(is_sel, RichText::new(btn_label).size(12.0)),
+                        );
+                        let hover_txt = format!(
+                            "{} monitored {} • Subfolders: {} • Click to open & refresh",
+                            folder_count,
+                            if folder_count == 1 { "folder" } else { "folders" },
+                            if col.include_subfolders { "On" } else { "Off" }
+                        );
+                        if sel_btn.on_hover_text(hover_txt).clicked() {
+                            *selected_collection = Some(col.name.clone());
+                            *selected_playlist = None;
+                            *filter_only_favorites = false;
+                            events.push(LibraryEvent::SelectCollection(Some(col.name.clone())));
+                            events.push(LibraryEvent::SelectPlaylist(None));
+                            events.push(LibraryEvent::SetFilterOnlyFavorites(false));
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let del_btn = egui::Button::new(
+                                RichText::new("×")
+                                    .size(13.0)
+                                    .color(COLOR_TEXT_MUTED),
+                            )
+                            .frame(false);
+                            if ui
+                                .add(del_btn)
+                                .on_hover_text("Delete monitored collection")
+                                .clicked()
+                            {
+                                events.push(LibraryEvent::DeleteCollection(col.name.clone()));
+                            }
+                            badge_pill(
+                                ui,
+                                &folder_count.to_string(),
+                                Color32::from_rgba_unmultiplied(16, 185, 129, 30),
+                                COLOR_EMERALD,
+                            );
+                        });
+                    });
+                }
+            }
 
             // Playlists Section
             ui.add_space(6.0);
@@ -625,8 +785,9 @@ fn render_expanded_sidebar(
             } else {
                 for name in &playlist_names {
                     let count = cfg.playlists.get(name).map(|v| v.len()).unwrap_or(0);
-                    let is_sel =
-                        selected_playlist.as_deref() == Some(name) && !*filter_only_favorites;
+                    let is_sel = selected_playlist.as_deref() == Some(name)
+                        && !*filter_only_favorites
+                        && selected_collection.is_none();
 
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -638,8 +799,10 @@ fn render_expanded_sidebar(
                         );
                         if sel_btn.clicked() {
                             *selected_playlist = Some(name.clone());
+                            *selected_collection = None;
                             *filter_only_favorites = false;
                             events.push(LibraryEvent::SelectPlaylist(Some(name.clone())));
+                            events.push(LibraryEvent::SelectCollection(None));
                             events.push(LibraryEvent::SetFilterOnlyFavorites(false));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -740,6 +903,7 @@ fn render_collapsed_rail(
     filter_only_scripts: &mut bool,
     filter_only_favorites: &mut bool,
     selected_playlist: &mut Option<String>,
+    selected_collection: &mut Option<String>,
     events: &mut Vec<LibraryEvent>,
 ) {
     ui.vertical_centered(|ui| {
@@ -754,6 +918,7 @@ fn render_collapsed_rail(
         if let Some(user_dirs) = directories::UserDirs::new() {
             if ui.button(RichText::new("🏠").size(16.0)).on_hover_text("Home folder").clicked() {
                 *selected_playlist = None;
+                *selected_collection = None;
                 *filter_only_favorites = false;
                 events.push(LibraryEvent::NavigateTo(user_dirs.home_dir().to_path_buf()));
             }
@@ -763,6 +928,7 @@ fn render_collapsed_rail(
             if let Some(vids) = user_dirs.video_dir() {
                 if ui.button(RichText::new("🎬").size(16.0)).on_hover_text("Videos folder").clicked() {
                     *selected_playlist = None;
+                    *selected_collection = None;
                     *filter_only_favorites = false;
                     events.push(LibraryEvent::NavigateTo(vids.to_path_buf()));
                 }
@@ -772,6 +938,7 @@ fn render_collapsed_rail(
 
         if ui.button(RichText::new("💾").size(16.0)).on_hover_text("Root filesystem (/)").clicked() {
             *selected_playlist = None;
+            *selected_collection = None;
             *filter_only_favorites = false;
             events.push(LibraryEvent::NavigateTo(PathBuf::from("/")));
         }
@@ -781,8 +948,10 @@ fn render_collapsed_rail(
         if ui.button(RichText::new("⭐").size(16.0)).on_hover_text("Favorites").clicked() {
             *filter_only_favorites = true;
             *selected_playlist = None;
+            *selected_collection = None;
             events.push(LibraryEvent::SetFilterOnlyFavorites(true));
             events.push(LibraryEvent::SelectPlaylist(None));
+            events.push(LibraryEvent::SelectCollection(None));
         }
 
         ui.add_space(6.0);
@@ -799,6 +968,7 @@ fn render_collapsed_rail(
         if ui.button(RichText::new("📂").size(14.0)).on_hover_text("Jump to folder...").clicked() {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                 *selected_playlist = None;
+                *selected_collection = None;
                 *filter_only_favorites = false;
                 events.push(LibraryEvent::NavigateTo(folder));
             }
@@ -822,6 +992,7 @@ fn render_header_toolbar(
     filter_only_scripts: &mut bool,
     filter_only_favorites: &mut bool,
     selected_playlist: &Option<String>,
+    selected_collection: &Option<String>,
     events: &mut Vec<LibraryEvent>,
 ) {
     let (item_count, total_dur, synced_count) = calculate_library_stats(active_items);
@@ -885,7 +1056,7 @@ fn render_header_toolbar(
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 44, 68)))
         .rounding(Rounding::same(5.0));
 
-        if ui.add(ref_btn).on_hover_text("Refresh folder (F5)").clicked() {
+        if ui.add(ref_btn).on_hover_text("Refresh (F5)").clicked() {
             events.push(LibraryEvent::RefreshCurrentDir);
         }
 
@@ -898,6 +1069,8 @@ fn render_header_toolbar(
             ui.heading(RichText::new("⭐ Favorite Media").size(16.0).strong().color(COLOR_AMBER));
         } else if let Some(ref pl) = selected_playlist {
             ui.heading(RichText::new(format!("🎵 {}", pl)).size(16.0).strong().color(COLOR_CYAN));
+        } else if let Some(ref col) = selected_collection {
+            ui.heading(RichText::new(format!("📂 {}", col)).size(16.0).strong().color(COLOR_EMERALD));
         } else if state.editing_path {
             ui.horizontal(|ui| {
                 let edit_w = (ui.available_width() - 250.0).max(180.0);
@@ -964,7 +1137,10 @@ fn render_header_toolbar(
                 }
             }
 
-            if !*filter_only_favorites && selected_playlist.is_none() {
+            if !*filter_only_favorites
+                && selected_playlist.is_none()
+                && selected_collection.is_none()
+            {
                 ui.add_space(4.0);
                 let is_pinned = cfg.is_folder_pinned(&lib_state.current_dir);
                 let pin_label = if is_pinned { "📌 Pinned" } else { "📌 Pin" };
@@ -1149,6 +1325,170 @@ fn render_header_toolbar(
             Color32::from_rgb(160, 180, 205),
         );
     });
+}
+
+fn render_monitored_collection_bar(
+    ui: &mut Ui,
+    col: &crate::config::MonitoredCollection,
+    current_explorer_dir: &Path,
+    events: &mut Vec<LibraryEvent>,
+) {
+    Frame::none()
+        .fill(Color32::from_rgb(15, 21, 34))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 44, 68)))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(10.0, 7.0))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                ui.label(
+                    RichText::new("Monitored Folders:")
+                        .size(11.0)
+                        .strong()
+                        .color(COLOR_TEXT_MUTED),
+                );
+
+                if col.folders.is_empty() {
+                    ui.label(
+                        RichText::new("None yet")
+                            .size(11.0)
+                            .color(Color32::from_rgb(110, 125, 145)),
+                    );
+                } else {
+                    for folder in &col.folders {
+                        let exists = folder.is_dir();
+                        let name = folder
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| folder.to_str().unwrap_or("Folder"));
+                        let (icon, stroke_col, text_col) = if exists {
+                            ("📁", Color32::from_rgb(42, 60, 90), Color32::from_rgb(215, 228, 245))
+                        } else {
+                            ("⚠", COLOR_AMBER, COLOR_AMBER)
+                        };
+                        let tooltip = if exists {
+                            folder.to_string_lossy().to_string()
+                        } else {
+                            format!("Folder not found on disk: {}", folder.display())
+                        };
+
+                        Frame::none()
+                            .fill(Color32::from_rgb(22, 30, 48))
+                            .stroke(Stroke::new(1.0_f32, stroke_col))
+                            .rounding(Rounding::same(12.0))
+                            .inner_margin(Margin::symmetric(8.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(RichText::new(format!("{icon} {name}")).size(11.0).color(text_col))
+                                        .on_hover_text(tooltip);
+                                    let rm_btn = egui::Button::new(
+                                        RichText::new("×").size(12.0).color(COLOR_TEXT_MUTED),
+                                    )
+                                    .frame(false);
+                                    if ui
+                                        .add(rm_btn)
+                                        .on_hover_text("Stop monitoring this folder")
+                                        .clicked()
+                                    {
+                                        events.push(LibraryEvent::RemoveFolderFromCollection {
+                                            collection: col.name.clone(),
+                                            folder: folder.clone(),
+                                        });
+                                    }
+                                });
+                            });
+                    }
+                }
+
+                ui.add_space(4.0);
+
+                let add_btn = egui::Button::new(
+                    RichText::new("➕ Add Folder...")
+                        .color(COLOR_CYAN)
+                        .strong()
+                        .size(11.0),
+                )
+                .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 18))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
+                .rounding(Rounding::same(6.0));
+
+                if ui
+                    .add_sized([0.0, 24.0], add_btn)
+                    .on_hover_text("Pick one or more folders to monitor in this collection")
+                    .clicked()
+                {
+                    if let Some(folders) = rfd::FileDialog::new().pick_folders() {
+                        if !folders.is_empty() {
+                            events.push(LibraryEvent::AddFoldersToCollection {
+                                collection: col.name.clone(),
+                                folders,
+                            });
+                        }
+                    }
+                }
+
+                if current_explorer_dir.is_dir() && !col.folders.contains(&current_explorer_dir.to_path_buf()) {
+                    let cur_name = current_explorer_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Current");
+                    let cur_btn = egui::Button::new(
+                        RichText::new(format!("➕ Add '{cur_name}'"))
+                            .color(Color32::from_rgb(200, 215, 235))
+                            .size(11.0),
+                    )
+                    .fill(Color32::from_rgb(22, 28, 44))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 72)))
+                    .rounding(Rounding::same(6.0));
+
+                    if ui
+                        .add_sized([0.0, 24.0], cur_btn)
+                        .on_hover_text(format!("Monitor current folder: {}", current_explorer_dir.display()))
+                        .clicked()
+                    {
+                        events.push(LibraryEvent::AddFoldersToCollection {
+                            collection: col.name.clone(),
+                            folders: vec![current_explorer_dir.to_path_buf()],
+                        });
+                    }
+                }
+
+                let sub_label = if col.include_subfolders {
+                    "📂 Subfolders: ON"
+                } else {
+                    "📂 Subfolders: OFF"
+                };
+                if pill_button(ui, sub_label, col.include_subfolders, COLOR_EMERALD)
+                    .on_hover_text("Toggle scanning subfolders inside monitored folders")
+                    .clicked()
+                {
+                    events.push(LibraryEvent::SetCollectionIncludeSubfolders {
+                        collection: col.name.clone(),
+                        include_subfolders: !col.include_subfolders,
+                    });
+                }
+
+                let refresh_btn = egui::Button::new(
+                    RichText::new("🔄 Refresh")
+                        .color(Color32::from_rgb(200, 215, 235))
+                        .size(11.0),
+                )
+                .fill(Color32::from_rgb(22, 28, 44))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 72)))
+                .rounding(Rounding::same(6.0));
+
+                if ui
+                    .add_sized([0.0, 24.0], refresh_btn)
+                    .on_hover_text("Rescan monitored folders for new or removed videos (F5)")
+                    .clicked()
+                {
+                    events.push(LibraryEvent::RefreshCurrentDir);
+                }
+            });
+        });
 }
 
 fn render_breadcrumbs(
@@ -2254,10 +2594,12 @@ fn render_error_state(
 fn render_empty_state(
     ui: &mut Ui,
     lib_state: &LibraryState,
+    cfg: &AppConfig,
     search_query: &mut String,
     filter_only_scripts: &mut bool,
     filter_only_favorites: &mut bool,
     selected_playlist: &mut Option<String>,
+    selected_collection: &mut Option<String>,
     events: &mut Vec<LibraryEvent>,
 ) {
     ui.centered_and_justified(|ui| {
@@ -2336,6 +2678,106 @@ fn render_empty_state(
                             *selected_playlist = None;
                             events.push(LibraryEvent::SelectPlaylist(None));
                         }
+                    } else if let Some(ref col_name) = *selected_collection {
+                        let col_opt = cfg.get_monitored_collection(col_name);
+                        let has_folders = col_opt.map(|c| !c.folders.is_empty()).unwrap_or(false);
+                        let include_subs = col_opt.map(|c| c.include_subfolders).unwrap_or(true);
+
+                        ui.label(RichText::new("📂").size(44.0));
+                        ui.add_space(8.0);
+                        if !has_folders {
+                            ui.heading(
+                                RichText::new("No Monitored Folders Yet")
+                                    .color(Color32::WHITE)
+                                    .size(18.0)
+                                    .strong(),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Add one or more folders to automatically list all videos inside them whenever you open this collection.")
+                                    .color(COLOR_TEXT_MUTED)
+                                    .size(12.5),
+                            );
+                            ui.add_space(14.0);
+                            ui.horizontal(|ui| {
+                                let add_btn = egui::Button::new(
+                                    RichText::new("➕ Add Folder to Monitor...")
+                                        .color(Color32::WHITE)
+                                        .strong()
+                                        .size(12.5),
+                                )
+                                .fill(Color32::from_rgb(2, 132, 199))
+                                .stroke(Stroke::new(1.0_f32, COLOR_CYAN))
+                                .rounding(Rounding::same(8.0));
+
+                                if ui.add(add_btn).clicked() {
+                                    if let Some(folders) = rfd::FileDialog::new().pick_folders() {
+                                        if !folders.is_empty() {
+                                            events.push(LibraryEvent::AddFoldersToCollection {
+                                                collection: col_name.clone(),
+                                                folders,
+                                            });
+                                        }
+                                    }
+                                }
+
+                                if lib_state.current_dir.is_dir() {
+                                    let cur_name = lib_state
+                                        .current_dir
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("Current");
+                                    if ui.button(format!("➕ Add '{cur_name}'")).clicked() {
+                                        events.push(LibraryEvent::AddFoldersToCollection {
+                                            collection: col_name.clone(),
+                                            folders: vec![lib_state.current_dir.clone()],
+                                        });
+                                    }
+                                }
+                            });
+                        } else {
+                            let folder_cnt = col_opt.map(|c| c.folders.len()).unwrap_or(0);
+                            ui.heading(
+                                RichText::new("No Videos Found in Monitored Folders")
+                                    .color(Color32::WHITE)
+                                    .size(18.0)
+                                    .strong(),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Scanned {} monitored {} (subfolders: {}).",
+                                    folder_cnt,
+                                    if folder_cnt == 1 { "folder" } else { "folders" },
+                                    if include_subs { "included" } else { "excluded" }
+                                ))
+                                .color(COLOR_TEXT_MUTED)
+                                .size(12.5),
+                            );
+                            ui.add_space(14.0);
+                            ui.horizontal(|ui| {
+                                if !include_subs && ui.button("📂 Enable Subfolders").clicked() {
+                                    events.push(LibraryEvent::SetCollectionIncludeSubfolders {
+                                        collection: col_name.clone(),
+                                        include_subfolders: true,
+                                    });
+                                }
+                                if ui.button("➕ Add Folder...").clicked() {
+                                    if let Some(folders) = rfd::FileDialog::new().pick_folders() {
+                                        if !folders.is_empty() {
+                                            events.push(LibraryEvent::AddFoldersToCollection {
+                                                collection: col_name.clone(),
+                                                folders,
+                                            });
+                                        }
+                                    }
+                                }
+                                if ui.button("🔄 Refresh").clicked() {
+                                    events.push(LibraryEvent::RefreshCurrentDir);
+                                }
+                            });
+                        }
                     } else {
                         ui.label(RichText::new("📂").size(48.0));
                         ui.add_space(10.0);
@@ -2400,8 +2842,9 @@ fn get_filtered_folders(
     query: &str,
     filter_favs: bool,
     selected_playlist: &Option<String>,
+    selected_collection: &Option<String>,
 ) -> Vec<FolderItem> {
-    if filter_favs || selected_playlist.is_some() {
+    if filter_favs || selected_playlist.is_some() || selected_collection.is_some() {
         return Vec::new();
     }
     let q = query.to_lowercase();
@@ -2422,6 +2865,7 @@ fn get_filtered_items(
     filter_scripts: bool,
     filter_favs: bool,
     selected_playlist: &Option<String>,
+    selected_collection: &Option<String>,
 ) -> Vec<MediaItem> {
     let q = query.to_lowercase();
 
@@ -2441,6 +2885,8 @@ fn get_filtered_items(
                     .collect()
             })
             .unwrap_or_default()
+    } else if selected_collection.is_some() {
+        lib_state.collection_items.clone()
     } else {
         lib_state.items.clone()
     };
@@ -2660,5 +3106,55 @@ mod tests {
             card_rects[0],
             card_rects[1]
         );
+    }
+
+    #[test]
+    fn test_monitored_collection_view_renders_without_panic() {
+        let temp_dir = std::env::temp_dir().join("funsync_test_ui_monitored_col");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let vid = temp_dir.join("clip.mp4");
+        std::fs::write(&vid, b"dummy").unwrap();
+
+        let library = LibraryManager::new(temp_dir.clone(), false, None);
+        let mut cfg = AppConfig::default();
+        cfg.create_monitored_collection("Inbox".to_string());
+        cfg.add_folder_to_collection("Inbox", temp_dir.clone());
+        library.load_monitored_collection(Some("Inbox"), &[temp_dir.clone()], true);
+
+        let config = Arc::new(RwLock::new(cfg));
+        let thumbnails = ThumbnailManager::new();
+        let metrics = LivePlaybackMetrics::default();
+        let mpv_stat = MpvStatus::default();
+        let mut state = LibraryViewState::default();
+        let mut search = String::new();
+        let mut filter_scripts = false;
+        let mut filter_favs = false;
+        let mut selected_pl: Option<String> = None;
+        let mut selected_col: Option<String> = Some("Inbox".to_string());
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(1100.0);
+                let _events = LibraryView::render(
+                    ctx,
+                    ui,
+                    &mut state,
+                    &library,
+                    &config,
+                    &thumbnails,
+                    &metrics,
+                    &mpv_stat,
+                    &mut search,
+                    &mut filter_scripts,
+                    &mut filter_favs,
+                    &mut selected_pl,
+                    &mut selected_col,
+                );
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

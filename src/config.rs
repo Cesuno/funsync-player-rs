@@ -115,6 +115,25 @@ pub enum KeymapPreset {
     Vlc,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MonitoredCollection {
+    pub name: String,
+    #[serde(default)]
+    pub folders: Vec<PathBuf>,
+    #[serde(default = "default_true")]
+    pub include_subfolders: bool,
+}
+
+impl MonitoredCollection {
+    pub fn new(name: String) -> Self {
+        Self {
+            name,
+            folders: Vec::new(),
+            include_subfolders: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub intiface_url: String,
@@ -124,6 +143,8 @@ pub struct AppConfig {
     pub pinned_folders: Vec<PathBuf>,
     #[serde(default)]
     pub watched_folders: Vec<PathBuf>,
+    #[serde(default)]
+    pub monitored_collections: Vec<MonitoredCollection>,
     pub edge_m1: MotorConfig, // Edge 2 Tip / Head
     pub edge_m2: MotorConfig, // Edge 2 Base / Arm
     pub gush_m1: MotorConfig, // Gush 2 Motor
@@ -319,6 +340,7 @@ impl Default for AppConfig {
             current_dir: None,
             pinned_folders: default_pinned_folders(),
             watched_folders: Vec::new(),
+            monitored_collections: Vec::new(),
             edge_m1: MotorConfig::new("Edge 2 — Head (Tip)", VibrationMode::Speed),
             edge_m2: MotorConfig::new("Edge 2 — Base (Body)", VibrationMode::Hybrid),
             gush_m1: MotorConfig::new("Gush 2 — Stroker Vibe", VibrationMode::Speed),
@@ -437,6 +459,66 @@ impl AppConfig {
             true
         }
     }
+
+    pub fn get_monitored_collection(&self, name: &str) -> Option<&MonitoredCollection> {
+        self.monitored_collections.iter().find(|c| c.name == name)
+    }
+
+    pub fn get_monitored_collection_mut(&mut self, name: &str) -> Option<&mut MonitoredCollection> {
+        self.monitored_collections.iter_mut().find(|c| c.name == name)
+    }
+
+    pub fn create_monitored_collection(&mut self, name: String) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || self.monitored_collections.iter().any(|c| c.name == trimmed) {
+            return false;
+        }
+        self.monitored_collections.push(MonitoredCollection::new(trimmed.to_string()));
+        true
+    }
+
+    pub fn delete_monitored_collection(&mut self, name: &str) -> bool {
+        let initial = self.monitored_collections.len();
+        self.monitored_collections.retain(|c| c.name != name);
+        self.monitored_collections.len() < initial
+    }
+
+    pub fn add_folder_to_collection(&mut self, collection_name: &str, folder: PathBuf) -> bool {
+        if let Some(col) = self.get_monitored_collection_mut(collection_name) {
+            if !col.folders.contains(&folder) {
+                col.folders.push(folder);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn remove_folder_from_collection(
+        &mut self,
+        collection_name: &str,
+        folder: &std::path::Path,
+    ) -> bool {
+        if let Some(col) = self.get_monitored_collection_mut(collection_name) {
+            let initial = col.folders.len();
+            col.folders.retain(|f| f != folder);
+            return col.folders.len() < initial;
+        }
+        false
+    }
+
+    pub fn set_collection_include_subfolders(
+        &mut self,
+        collection_name: &str,
+        include_subfolders: bool,
+    ) -> bool {
+        if let Some(col) = self.get_monitored_collection_mut(collection_name) {
+            if col.include_subfolders != include_subfolders {
+                col.include_subfolders = include_subfolders;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -503,5 +585,37 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize");
         let deserialized: AppConfig = serde_json::from_str(&json).expect("deserialize");
         assert!(deserialized.auto_ai_funscript);
+    }
+    #[test]
+    fn test_monitored_collections_crud_and_roundtrip() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.monitored_collections.is_empty());
+
+        assert!(cfg.create_monitored_collection("VR Clips".to_string()));
+        assert!(!cfg.create_monitored_collection("VR Clips".to_string()));
+        assert!(!cfg.create_monitored_collection("   ".to_string()));
+
+        assert!(cfg.add_folder_to_collection("VR Clips", PathBuf::from("/media/vr1")));
+        assert!(cfg.add_folder_to_collection("VR Clips", PathBuf::from("/media/vr2")));
+        assert!(!cfg.add_folder_to_collection("VR Clips", PathBuf::from("/media/vr1")));
+
+        assert!(cfg.set_collection_include_subfolders("VR Clips", false));
+        assert!(!cfg.set_collection_include_subfolders("VR Clips", false));
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let mut deserialized: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        let col = deserialized
+            .get_monitored_collection("VR Clips")
+            .expect("collection should roundtrip");
+        assert_eq!(col.folders.len(), 2);
+        assert!(!col.include_subfolders);
+
+        assert!(deserialized.remove_folder_from_collection("VR Clips", std::path::Path::new("/media/vr1")));
+        assert_eq!(
+            deserialized.get_monitored_collection("VR Clips").unwrap().folders,
+            vec![PathBuf::from("/media/vr2")]
+        );
+        assert!(deserialized.delete_monitored_collection("VR Clips"));
+        assert!(deserialized.monitored_collections.is_empty());
     }
 }

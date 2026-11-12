@@ -146,6 +146,14 @@ impl MediaItem {
     }
 
     pub fn from_video_path_with_central(path: &Path, central_dir: Option<&Path>) -> Option<Self> {
+        Self::from_video_path_with_cache(path, central_dir, None)
+    }
+
+    pub fn from_video_path_with_cache(
+        path: &Path,
+        central_dir: Option<&Path>,
+        duration_cache: Option<&mut HashMap<(PathBuf, u64, u64), Option<f64>>>,
+    ) -> Option<Self> {
         if !path.exists() {
             return None;
         }
@@ -225,13 +233,27 @@ impl MediaItem {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
+        let probe_with_cache = |cache: Option<&mut HashMap<(PathBuf, u64, u64), Option<f64>>>| {
+            let key = (path.to_path_buf(), file_size, modified_time_ms);
+            if let Some(c) = cache {
+                if let Some(&cached) = c.get(&key) {
+                    return cached;
+                }
+                let probed = probe_video_duration(path);
+                c.insert(key, probed);
+                probed
+            } else {
+                probe_video_duration(path)
+            }
+        };
+
         let duration_secs = if let Some(ref p_path) = primary {
             Funscript::load_from_file(p_path)
                 .ok()
                 .map(|s| s.duration_ms() as f64 / 1000.0)
-                .or_else(|| probe_video_duration(path))
+                .or_else(|| probe_with_cache(duration_cache))
         } else {
-            probe_video_duration(path)
+            probe_with_cache(duration_cache)
         };
 
         let is_hidden = path
@@ -352,6 +374,8 @@ pub struct LibraryState {
     pub current_dir: PathBuf,
     pub folders: Vec<FolderItem>,
     pub items: Vec<MediaItem>,
+    pub active_collection_name: Option<String>,
+    pub collection_items: Vec<MediaItem>,
     pub history_back: Vec<PathBuf>,
     pub history_forward: Vec<PathBuf>,
     pub error_message: Option<String>,
@@ -365,6 +389,8 @@ impl Default for LibraryState {
             current_dir: PathBuf::from("/"),
             folders: Vec::new(),
             items: Vec::new(),
+            active_collection_name: None,
+            collection_items: Vec::new(),
             history_back: Vec::new(),
             history_forward: Vec::new(),
             error_message: None,
@@ -377,6 +403,7 @@ impl Default for LibraryState {
 pub struct LibraryManager {
     state: Arc<RwLock<LibraryState>>,
     watcher: Arc<parking_lot::Mutex<Option<RecommendedWatcher>>>,
+    duration_cache: Arc<parking_lot::Mutex<HashMap<(PathBuf, u64, u64), Option<f64>>>>,
 }
 
 impl LibraryManager {
@@ -405,6 +432,8 @@ impl LibraryManager {
             current_dir: resolved_dir.clone(),
             folders: Vec::new(),
             items: Vec::new(),
+            active_collection_name: None,
+            collection_items: Vec::new(),
             history_back: Vec::new(),
             history_forward: Vec::new(),
             error_message: None,
@@ -413,9 +442,11 @@ impl LibraryManager {
         }));
 
         let watcher = Arc::new(parking_lot::Mutex::new(None));
+        let duration_cache = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let mgr = Arc::new(Self {
             state: state.clone(),
             watcher: watcher.clone(),
+            duration_cache,
         });
 
         mgr.read_directory_internal(&resolved_dir);
@@ -518,6 +549,124 @@ impl LibraryManager {
 
     pub fn rescan(&self) {
         self.refresh();
+    }
+
+    pub fn load_monitored_collection(
+        &self,
+        name: Option<&str>,
+        folders: &[PathBuf],
+        include_subfolders: bool,
+    ) {
+        let Some(col_name) = name else {
+            let mut s = self.state.write();
+            s.active_collection_name = None;
+            s.collection_items.clear();
+            return;
+        };
+
+        let (show_hidden, central_dir) = {
+            let s = self.state.read();
+            (s.show_hidden, s.central_scripts_dir.clone())
+        };
+
+        let items = {
+            let mut cache = self.duration_cache.lock();
+            Self::scan_monitored_folders(
+                folders,
+                include_subfolders,
+                show_hidden,
+                central_dir.as_deref(),
+                Some(&mut *cache),
+            )
+        };
+
+        let mut s = self.state.write();
+        s.active_collection_name = Some(col_name.to_string());
+        s.collection_items = items;
+    }
+
+    pub fn scan_monitored_folders(
+        folders: &[PathBuf],
+        include_subfolders: bool,
+        show_hidden: bool,
+        central_scripts_dir: Option<&Path>,
+        mut duration_cache: Option<&mut HashMap<(PathBuf, u64, u64), Option<f64>>>,
+    ) -> Vec<MediaItem> {
+        let mut items = Vec::new();
+        let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+
+        for folder in folders {
+            if !folder.exists() || !folder.is_dir() {
+                continue;
+            }
+            Self::scan_monitored_dir_internal(
+                folder,
+                include_subfolders,
+                show_hidden,
+                central_scripts_dir,
+                &mut duration_cache,
+                &mut seen_files,
+                &mut visited_dirs,
+                &mut items,
+            );
+        }
+
+        items.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        items
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_monitored_dir_internal(
+        dir: &Path,
+        include_subfolders: bool,
+        show_hidden: bool,
+        central_scripts_dir: Option<&Path>,
+        duration_cache: &mut Option<&mut HashMap<(PathBuf, u64, u64), Option<f64>>>,
+        seen_files: &mut HashSet<PathBuf>,
+        visited_dirs: &mut HashSet<PathBuf>,
+        items: &mut Vec<MediaItem>,
+    ) {
+        let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if !visited_dirs.insert(canon_dir) {
+            return;
+        }
+
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                let file_name = entry.file_name().to_string_lossy().to_string();
+                if file_name.starts_with('.') && !show_hidden {
+                    continue;
+                }
+
+                if path.is_dir() {
+                    if include_subfolders {
+                        Self::scan_monitored_dir_internal(
+                            &path,
+                            include_subfolders,
+                            show_hidden,
+                            central_scripts_dir,
+                            duration_cache,
+                            seen_files,
+                            visited_dirs,
+                            items,
+                        );
+                    }
+                } else if path.is_file() && is_video_file(&path) {
+                    let canon_file = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if seen_files.insert(canon_file) {
+                        if let Some(item) = MediaItem::from_video_path_with_cache(
+                            &path,
+                            central_scripts_dir,
+                            duration_cache.as_deref_mut(),
+                        ) {
+                            items.push(item);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn read_directory_internal(&self, dir: &Path) {
@@ -1105,5 +1254,67 @@ mod tests {
         assert_eq!(item.axis_scripts.get("pitch"), Some(&pitch));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_monitored_collection_scan_subfolders_and_refresh() {
+        let temp_root = std::env::temp_dir().join("funsync_test_monitored_col");
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let dir_a = temp_root.join("folder_a");
+        let dir_a_sub = dir_a.join("nested");
+        let dir_a_hidden_sub = dir_a.join(".hidden_sub");
+        let dir_b = temp_root.join("folder_b");
+        let missing_dir = temp_root.join("does_not_exist");
+
+        std::fs::create_dir_all(&dir_a_sub).unwrap();
+        std::fs::create_dir_all(&dir_a_hidden_sub).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let vid_a1 = dir_a.join("alpha.mp4");
+        let vid_a_sub = dir_a_sub.join("beta_nested.mkv");
+        let vid_a_hidden = dir_a_hidden_sub.join("secret.mp4");
+        let vid_b1 = dir_b.join("gamma.webm");
+        let non_vid = dir_a.join("readme.txt");
+
+        std::fs::write(&vid_a1, b"dummy").unwrap();
+        std::fs::write(&vid_a_sub, b"dummy").unwrap();
+        std::fs::write(&vid_a_hidden, b"dummy").unwrap();
+        std::fs::write(&vid_b1, b"dummy").unwrap();
+        std::fs::write(&non_vid, b"not a video").unwrap();
+
+        let mgr = LibraryManager::new(dir_a.clone(), false, None);
+        let folders = vec![dir_a.clone(), dir_b.clone(), dir_a_sub.clone(), missing_dir];
+
+        // 1. Subfolders = true (also deduplicates overlapping dir_a + dir_a_sub, skips hidden)
+        mgr.load_monitored_collection(Some("All"), &folders, true);
+        let st1 = mgr.get_state();
+        assert_eq!(st1.active_collection_name.as_deref(), Some("All"));
+        let titles1: Vec<String> = st1.collection_items.iter().map(|i| i.title.clone()).collect();
+        assert_eq!(titles1, vec!["alpha", "beta_nested", "gamma"]);
+
+        // 2. Subfolders = false (only direct children of dir_a, dir_b, dir_a_sub)
+        let folders_no_overlap = vec![dir_a.clone(), dir_b.clone()];
+        mgr.load_monitored_collection(Some("All"), &folders_no_overlap, false);
+        let st2 = mgr.get_state();
+        let titles2: Vec<String> = st2.collection_items.iter().map(|i| i.title.clone()).collect();
+        assert_eq!(titles2, vec!["alpha", "gamma"]);
+
+        // 3. Add a new video and remove an old one, then reopen/refresh collection
+        let vid_new = dir_a_sub.join("delta_new.mp4");
+        std::fs::write(&vid_new, b"dummy").unwrap();
+        std::fs::remove_file(&vid_b1).unwrap();
+
+        mgr.load_monitored_collection(Some("All"), &folders_no_overlap, true);
+        let st3 = mgr.get_state();
+        let titles3: Vec<String> = st3.collection_items.iter().map(|i| i.title.clone()).collect();
+        assert_eq!(titles3, vec!["alpha", "beta_nested", "delta_new"]);
+
+        // 4. Clearing active collection
+        mgr.load_monitored_collection(None, &[], false);
+        let st4 = mgr.get_state();
+        assert!(st4.active_collection_name.is_none());
+        assert!(st4.collection_items.is_empty());
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

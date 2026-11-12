@@ -68,6 +68,7 @@ pub struct FunsyncApp {
     filter_only_scripts: bool,
     filter_only_favorites: bool,
     selected_playlist: Option<String>,
+    selected_collection: Option<String>,
     library_view_state: LibraryViewState,
     status_message: Option<(String, Instant)>,
     ai_generator: Arc<AiGenerator>,
@@ -157,6 +158,7 @@ impl FunsyncApp {
             filter_only_scripts: false,
             filter_only_favorites: false,
             selected_playlist: None,
+            selected_collection: None,
             library_view_state: LibraryViewState::default(),
             status_message: None,
             ai_generator: Arc::new(AiGenerator::new()),
@@ -338,6 +340,31 @@ impl FunsyncApp {
         self.status_message = Some((text, Instant::now()));
     }
 
+    fn refresh_active_collection(&mut self) {
+        if let Some(ref col_name) = self.selected_collection {
+            let col_opt = self.config.read().get_monitored_collection(col_name).cloned();
+            if let Some(col) = col_opt {
+                self.library.load_monitored_collection(
+                    Some(&col.name),
+                    &col.folders,
+                    col.include_subfolders,
+                );
+            } else {
+                self.selected_collection = None;
+                self.library.load_monitored_collection(None, &[], false);
+            }
+        } else {
+            self.library.load_monitored_collection(None, &[], false);
+        }
+    }
+
+    fn enter_library_mode(&mut self) {
+        self.app_mode = AppMode::Library;
+        if self.selected_collection.is_some() {
+            self.refresh_active_collection();
+        }
+    }
+
     fn get_active_items(&self) -> Vec<MediaItem> {
         let lib_state = self.library.get_state();
         let cfg = self.config.read();
@@ -357,6 +384,8 @@ impl FunsyncApp {
                         .collect()
                 })
                 .unwrap_or_default()
+        } else if self.selected_collection.is_some() {
+            lib_state.collection_items.clone()
         } else {
             lib_state.items.clone()
         };
@@ -667,7 +696,7 @@ impl FunsyncApp {
     fn handle_player_event(&mut self, ctx: &egui::Context, event: PlayerEvent) {
         match event {
             PlayerEvent::ReturnToLibrary => {
-                self.app_mode = AppMode::Library;
+                self.enter_library_mode();
             }
             PlayerEvent::TogglePause => {
                 self.pending_canvas_click = None;
@@ -897,6 +926,10 @@ impl FunsyncApp {
                 cfg.playlists.entry(name.clone()).or_default();
                 let _ = cfg.save();
                 self.selected_playlist = Some(name);
+                self.selected_collection = None;
+                self.filter_only_favorites = false;
+                drop(cfg);
+                self.library.load_monitored_collection(None, &[], false);
             }
             LibraryEvent::DeletePlaylist(name) => {
                 let mut cfg = self.config.write();
@@ -908,12 +941,108 @@ impl FunsyncApp {
             }
             LibraryEvent::SelectPlaylist(name) => {
                 self.selected_playlist = name;
-                self.filter_only_favorites = false;
+                if self.selected_playlist.is_some() {
+                    self.selected_collection = None;
+                    self.filter_only_favorites = false;
+                    self.library.load_monitored_collection(None, &[], false);
+                }
+            }
+            LibraryEvent::CreateCollection(name) => {
+                let trimmed = name.trim().to_string();
+                if !trimmed.is_empty() {
+                    {
+                        let mut cfg = self.config.write();
+                        if cfg.create_monitored_collection(trimmed.clone()) {
+                            let _ = cfg.save();
+                        }
+                    }
+                    self.selected_collection = Some(trimmed.clone());
+                    self.selected_playlist = None;
+                    self.filter_only_favorites = false;
+                    self.refresh_active_collection();
+                    self.set_status(format!("Created monitored collection '{trimmed}'"));
+                }
+            }
+            LibraryEvent::DeleteCollection(name) => {
+                {
+                    let mut cfg = self.config.write();
+                    if cfg.delete_monitored_collection(&name) {
+                        let _ = cfg.save();
+                    }
+                }
+                if self.selected_collection.as_deref() == Some(&name) {
+                    self.selected_collection = None;
+                    self.library.load_monitored_collection(None, &[], false);
+                }
+                self.set_status(format!("Deleted monitored collection '{name}'"));
+            }
+            LibraryEvent::SelectCollection(name) => {
+                self.selected_collection = name;
+                if self.selected_collection.is_some() {
+                    self.selected_playlist = None;
+                    self.filter_only_favorites = false;
+                }
+                self.refresh_active_collection();
+            }
+            LibraryEvent::AddFoldersToCollection { collection, folders } => {
+                let mut added_count = 0usize;
+                {
+                    let mut cfg = self.config.write();
+                    for folder in folders {
+                        if cfg.add_folder_to_collection(&collection, folder) {
+                            added_count += 1;
+                        }
+                    }
+                    if added_count > 0 {
+                        let _ = cfg.save();
+                    }
+                }
+                if added_count > 0 {
+                    self.refresh_active_collection();
+                    let noun = if added_count == 1 { "folder" } else { "folders" };
+                    self.set_status(format!("Added {added_count} {noun} to '{collection}'"));
+                }
+            }
+            LibraryEvent::RemoveFolderFromCollection { collection, folder } => {
+                let removed = {
+                    let mut cfg = self.config.write();
+                    let ok = cfg.remove_folder_from_collection(&collection, &folder);
+                    if ok {
+                        let _ = cfg.save();
+                    }
+                    ok
+                };
+                if removed {
+                    self.refresh_active_collection();
+                    self.set_status(format!("Removed folder from '{collection}'"));
+                }
+            }
+            LibraryEvent::SetCollectionIncludeSubfolders {
+                collection,
+                include_subfolders,
+            } => {
+                let changed = {
+                    let mut cfg = self.config.write();
+                    let ok = cfg.set_collection_include_subfolders(&collection, include_subfolders);
+                    if ok {
+                        let _ = cfg.save();
+                    }
+                    ok
+                };
+                if changed {
+                    self.refresh_active_collection();
+                    self.set_status(format!(
+                        "Subfolders {} for '{collection}'",
+                        if include_subfolders { "included" } else { "excluded" }
+                    ));
+                }
             }
             LibraryEvent::SetFilterOnlyFavorites(fav) => {
                 self.filter_only_favorites = fav;
                 if fav {
                     self.selected_playlist = None;
+                    self.selected_collection = None;
+                    self.library.load_monitored_collection(None, &[], false);
                 }
             }
             LibraryEvent::SetFilterOnlyScripts(scripts) => {
@@ -946,7 +1075,9 @@ impl FunsyncApp {
                     let _ = cfg.save();
                 }
                 self.selected_playlist = None;
+                self.selected_collection = None;
                 self.filter_only_favorites = false;
+                self.library.load_monitored_collection(None, &[], false);
                 self.set_status(format!("Opened folder '{}'", dir.display()));
             }
             LibraryEvent::NavigateUp => {
@@ -958,7 +1089,9 @@ impl FunsyncApp {
                     let _ = cfg.save();
                 }
                 self.selected_playlist = None;
+                self.selected_collection = None;
                 self.filter_only_favorites = false;
+                self.library.load_monitored_collection(None, &[], false);
             }
             LibraryEvent::NavigateBack => {
                 self.library.navigate_back();
@@ -969,7 +1102,9 @@ impl FunsyncApp {
                     let _ = cfg.save();
                 }
                 self.selected_playlist = None;
+                self.selected_collection = None;
                 self.filter_only_favorites = false;
+                self.library.load_monitored_collection(None, &[], false);
             }
             LibraryEvent::NavigateForward => {
                 self.library.navigate_forward();
@@ -980,11 +1115,18 @@ impl FunsyncApp {
                     let _ = cfg.save();
                 }
                 self.selected_playlist = None;
+                self.selected_collection = None;
                 self.filter_only_favorites = false;
+                self.library.load_monitored_collection(None, &[], false);
             }
             LibraryEvent::RefreshCurrentDir => {
-                self.library.refresh();
-                self.set_status("Refreshed folder");
+                if let Some(ref col_name) = self.selected_collection.clone() {
+                    self.refresh_active_collection();
+                    self.set_status(format!("Refreshed collection '{col_name}'"));
+                } else {
+                    self.library.refresh();
+                    self.set_status("Refreshed folder");
+                }
             }
             LibraryEvent::PinFolder(folder) => {
                 let mut cfg = self.config.read().clone();
@@ -1009,6 +1151,9 @@ impl FunsyncApp {
                     let _ = cfg.save();
                 }
                 self.library.set_show_hidden(show);
+                if self.selected_collection.is_some() {
+                    self.refresh_active_collection();
+                }
                 self.osd.show_toast(
                     "👁",
                     if show {
@@ -1494,6 +1639,9 @@ impl eframe::App for FunsyncApp {
                         self.osd.show_toast("✨", &msg, COLOR_CYAN);
                         self.status_message = Some((msg, Instant::now()));
                     }
+                    if self.selected_collection.is_some() {
+                        self.refresh_active_collection();
+                    }
                 }
                 AiEvent::Error { video_path, message } => {
                     let stem = video_path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
@@ -1658,6 +1806,7 @@ impl eframe::App for FunsyncApp {
                             &mut self.filter_only_scripts,
                             &mut self.filter_only_favorites,
                             &mut self.selected_playlist,
+                            &mut self.selected_collection,
                         );
                         for event in events {
                             self.handle_library_event(event);
@@ -1734,7 +1883,7 @@ impl eframe::App for FunsyncApp {
                     self.toggle_fullscreen(ctx);
                     self.osd.show_toast("⛶", "Windowed", Color32::WHITE);
                 } else if self.app_mode == AppMode::Player {
-                    self.app_mode = AppMode::Library;
+                    self.enter_library_mode();
                 }
             }
 
@@ -1768,10 +1917,10 @@ impl eframe::App for FunsyncApp {
 
             // L: Switch view between Player and Library
             if ctx.input(|i| i.key_pressed(egui::Key::L)) {
-                self.app_mode = match self.app_mode {
-                    AppMode::Player => AppMode::Library,
-                    AppMode::Library => AppMode::Player,
-                };
+                match self.app_mode {
+                    AppMode::Player => self.enter_library_mode(),
+                    AppMode::Library => self.app_mode = AppMode::Player,
+                }
             }
 
             // Keymap Preset Seek & Volume Actions
