@@ -5,12 +5,22 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "webm", "avi", "mov", "m4v", "flv", "wmv", "ts", "m2ts", "mpg", "mpeg", "vob",
     "ogv", "3gp", "rmvb",
+];
+
+pub const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "wav", "ogg", "m4a", "opus", "aac",
+];
+
+pub const SUPPORTED_MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "avi", "mov", "m4v", "flv", "wmv", "ts", "m2ts", "mpg", "mpeg", "vob",
+    "ogv", "3gp", "rmvb", "mp3", "flac", "wav", "ogg", "m4a", "opus", "aac",
 ];
 
 pub fn normalize_media_stem(stem: &str) -> String {
@@ -65,49 +75,85 @@ pub fn normalize_media_stem(stem: &str) -> String {
     tokens.join(" ").to_lowercase()
 }
 
+pub fn is_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| SUPPORTED_AUDIO_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+pub fn is_media_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            let ext_lower = ext.to_lowercase();
+            SUPPORTED_VIDEO_EXTENSIONS.contains(&ext_lower.as_str())
+                || SUPPORTED_AUDIO_EXTENSIONS.contains(&ext_lower.as_str())
+        })
+        .unwrap_or(false)
+}
+
 pub fn is_video_file(path: &Path) -> bool {
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let ext_lower = ext.to_lowercase();
-        SUPPORTED_VIDEO_EXTENSIONS.contains(&ext_lower.as_str())
-    } else {
-        false
-    }
+    is_media_file(path)
+}
+
+static FFPROBE_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn resolve_ffprobe_bin() -> Option<&'static PathBuf> {
+    FFPROBE_BIN
+        .get_or_init(|| {
+            let candidates = [
+                PathBuf::from("ffprobe"),
+                PathBuf::from("/run/current-system/sw/bin/ffprobe"),
+                PathBuf::from("/etc/profiles/per-user/user/bin/ffprobe"),
+            ];
+            for cmd in candidates {
+                if let Ok(out) = std::process::Command::new(&cmd).arg("-version").output() {
+                    if out.status.success() {
+                        return Some(cmd);
+                    }
+                }
+            }
+            None
+        })
+        .as_ref()
+}
+
+type DurationCacheMap = HashMap<(PathBuf, u64, u64), Option<f64>>;
+
+static GLOBAL_DURATION_CACHE: OnceLock<RwLock<DurationCacheMap>> = OnceLock::new();
+
+fn global_duration_cache() -> &'static RwLock<DurationCacheMap> {
+    GLOBAL_DURATION_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 pub fn probe_video_duration(path: &Path) -> Option<f64> {
     if !path.exists() {
         return None;
     }
-    let candidates = [
-        PathBuf::from("ffprobe"),
-        PathBuf::from("/run/current-system/sw/bin/ffprobe"),
-        PathBuf::from("/etc/profiles/per-user/user/bin/ffprobe"),
-    ];
-    for cmd in &candidates {
-        if let Ok(output) = std::process::Command::new(cmd)
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-            ])
-            .arg(path)
-            .output()
-        {
-            if output.status.success() {
-                if let Ok(text) = std::str::from_utf8(&output.stdout) {
-                    if let Ok(val) = text.trim().parse::<f64>() {
-                        if val > 0.0 {
-                            return Some(val);
-                        }
-                    }
-                }
-            }
-        }
+    let cmd = resolve_ffprobe_bin()?;
+    let output = std::process::Command::new(cmd)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
-    None
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let val = text.trim().parse::<f64>().ok()?;
+    if val > 0.0 {
+        Some(val)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -146,13 +192,30 @@ impl MediaItem {
     }
 
     pub fn from_video_path_with_central(path: &Path, central_dir: Option<&Path>) -> Option<Self> {
-        Self::from_video_path_with_cache(path, central_dir, None)
+        Self::from_video_path_internal(path, central_dir, None, true)
+    }
+
+    pub fn from_video_path_nonblocking(
+        path: &Path,
+        central_dir: Option<&Path>,
+        duration_cache: Option<&mut HashMap<(PathBuf, u64, u64), Option<f64>>>,
+    ) -> Option<Self> {
+        Self::from_video_path_internal(path, central_dir, duration_cache, false)
     }
 
     pub fn from_video_path_with_cache(
         path: &Path,
         central_dir: Option<&Path>,
         duration_cache: Option<&mut HashMap<(PathBuf, u64, u64), Option<f64>>>,
+    ) -> Option<Self> {
+        Self::from_video_path_internal(path, central_dir, duration_cache, true)
+    }
+
+    fn from_video_path_internal(
+        path: &Path,
+        central_dir: Option<&Path>,
+        duration_cache: Option<&mut HashMap<(PathBuf, u64, u64), Option<f64>>>,
+        allow_sync_probe: bool,
     ) -> Option<Self> {
         if !path.exists() {
             return None;
@@ -235,16 +298,23 @@ impl MediaItem {
 
         let probe_with_cache = |cache: Option<&mut HashMap<(PathBuf, u64, u64), Option<f64>>>| {
             let key = (path.to_path_buf(), file_size, modified_time_ms);
-            if let Some(c) = cache {
+            if let Some(ref c) = cache {
                 if let Some(&cached) = c.get(&key) {
                     return cached;
                 }
-                let probed = probe_video_duration(path);
-                c.insert(key, probed);
-                probed
-            } else {
-                probe_video_duration(path)
             }
+            if let Some(&cached) = global_duration_cache().read().get(&key) {
+                return cached;
+            }
+            if !allow_sync_probe {
+                return None;
+            }
+            let probed = probe_video_duration(path);
+            global_duration_cache().write().insert(key.clone(), probed);
+            if let Some(c) = cache {
+                c.insert(key, probed);
+            }
+            probed
         };
 
         let duration_secs = if let Some(ref p_path) = primary {
@@ -288,6 +358,16 @@ pub struct SystemPlace {
 }
 
 pub fn get_system_places() -> Vec<SystemPlace> {
+    static PLACES_CACHE: OnceLock<parking_lot::Mutex<Option<(Instant, Vec<SystemPlace>)>>> =
+        OnceLock::new();
+    let cache = PLACES_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
+    let mut guard = cache.lock();
+    if let Some((ts, ref cached)) = *guard {
+        if ts.elapsed() < Duration::from_secs(5) {
+            return cached.clone();
+        }
+    }
+
     let mut places = Vec::new();
     if let Some(user_dirs) = directories::UserDirs::new() {
         places.push(SystemPlace {
@@ -330,10 +410,21 @@ pub fn get_system_places() -> Vec<SystemPlace> {
         path: PathBuf::from("/"),
     });
 
+    *guard = Some((Instant::now(), places.clone()));
     places
 }
 
 pub fn get_mounted_drives() -> Vec<SystemPlace> {
+    static DRIVES_CACHE: OnceLock<parking_lot::Mutex<Option<(Instant, Vec<SystemPlace>)>>> =
+        OnceLock::new();
+    let cache = DRIVES_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
+    let mut guard = cache.lock();
+    if let Some((ts, ref cached)) = *guard {
+        if ts.elapsed() < Duration::from_secs(5) {
+            return cached.clone();
+        }
+    }
+
     let mut drives = Vec::new();
     let mut seen = HashSet::new();
 
@@ -366,6 +457,7 @@ pub fn get_mounted_drives() -> Vec<SystemPlace> {
         }
     }
 
+    *guard = Some((Instant::now(), drives.clone()));
     drives
 }
 
@@ -381,6 +473,8 @@ pub struct LibraryState {
     pub error_message: Option<String>,
     pub show_hidden: bool,
     pub central_scripts_dir: Option<PathBuf>,
+    pub is_scanning: bool,
+    pub revision: u64,
 }
 
 impl Default for LibraryState {
@@ -396,6 +490,8 @@ impl Default for LibraryState {
             error_message: None,
             show_hidden: false,
             central_scripts_dir: None,
+            is_scanning: false,
+            revision: 0,
         }
     }
 }
@@ -404,6 +500,10 @@ pub struct LibraryManager {
     state: Arc<RwLock<LibraryState>>,
     watcher: Arc<parking_lot::Mutex<Option<RecommendedWatcher>>>,
     duration_cache: Arc<parking_lot::Mutex<HashMap<(PathBuf, u64, u64), Option<f64>>>>,
+    egui_ctx: Arc<RwLock<Option<egui::Context>>>,
+    scan_generation: Arc<AtomicU64>,
+    probe_tx: mpsc::Sender<(PathBuf, u64, u64)>,
+    queued_probes: Arc<parking_lot::Mutex<HashSet<(PathBuf, u64, u64)>>>,
 }
 
 impl LibraryManager {
@@ -439,14 +539,76 @@ impl LibraryManager {
             error_message: None,
             show_hidden,
             central_scripts_dir,
+            is_scanning: false,
+            revision: 0,
         }));
 
         let watcher = Arc::new(parking_lot::Mutex::new(None));
         let duration_cache = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let egui_ctx: Arc<RwLock<Option<egui::Context>>> = Arc::new(RwLock::new(None));
+        let scan_generation = Arc::new(AtomicU64::new(0));
+        let (probe_tx, probe_rx) = mpsc::channel::<(PathBuf, u64, u64)>();
+        let queued_probes: Arc<parking_lot::Mutex<HashSet<(PathBuf, u64, u64)>>> =
+            Arc::new(parking_lot::Mutex::new(HashSet::new()));
+
+        // Background ffprobe worker: probes durations lazily off the UI/scan threads.
+        {
+            let state_bg = state.clone();
+            let cache_bg = duration_cache.clone();
+            let ctx_bg = egui_ctx.clone();
+            let queued_bg = queued_probes.clone();
+            std::thread::spawn(move || {
+                while let Ok((path, size, mtime)) = probe_rx.recv() {
+                    let key = (path.clone(), size, mtime);
+                    let already = global_duration_cache().read().get(&key).copied();
+                    let dur = match already {
+                        Some(d) => d,
+                        None => {
+                            let probed = probe_video_duration(&path);
+                            global_duration_cache().write().insert(key.clone(), probed);
+                            cache_bg.lock().insert(key.clone(), probed);
+                            probed
+                        }
+                    };
+                    queued_bg.lock().remove(&key);
+                    if let Some(d) = dur {
+                        let mut changed = false;
+                        {
+                            let mut s = state_bg.write();
+                            for item in &mut s.items {
+                                if item.video_path == path && item.duration_secs.is_none() {
+                                    item.duration_secs = Some(d);
+                                    changed = true;
+                                }
+                            }
+                            for item in &mut s.collection_items {
+                                if item.video_path == path && item.duration_secs.is_none() {
+                                    item.duration_secs = Some(d);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                s.revision = s.revision.wrapping_add(1);
+                            }
+                        }
+                        if changed {
+                            if let Some(ref ctx) = *ctx_bg.read() {
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         let mgr = Arc::new(Self {
             state: state.clone(),
             watcher: watcher.clone(),
             duration_cache,
+            egui_ctx,
+            scan_generation,
+            probe_tx,
+            queued_probes,
         });
 
         mgr.read_directory_internal(&resolved_dir);
@@ -454,9 +616,62 @@ impl LibraryManager {
         mgr
     }
 
+    pub fn set_egui_ctx(&self, ctx: egui::Context) {
+        *self.egui_ctx.write() = Some(ctx);
+    }
+
+    fn enqueue_missing_durations(&self, items: &[MediaItem]) {
+        let mut queued = self.queued_probes.lock();
+        let global_cache = global_duration_cache().read();
+        for item in items {
+            if item.duration_secs.is_none() {
+                let key = (
+                    item.video_path.clone(),
+                    item.file_size_bytes,
+                    item.modified_time_ms,
+                );
+                if !global_cache.contains_key(&key) && queued.insert(key.clone()) {
+                    let _ = self.probe_tx.send(key);
+                }
+            }
+        }
+    }
+
+    pub fn resolve_media_item_cached(&self, path: &Path) -> Option<MediaItem> {
+        {
+            let s = self.state.read();
+            if let Some(found) = s.items.iter().find(|i| i.video_path == path) {
+                return Some(found.clone());
+            }
+            if let Some(found) = s.collection_items.iter().find(|i| i.video_path == path) {
+                return Some(found.clone());
+            }
+        }
+        let central_dir = self.state.read().central_scripts_dir.clone();
+        let mut cache = self.duration_cache.lock();
+        let item = MediaItem::from_video_path_nonblocking(
+            path,
+            central_dir.as_deref(),
+            Some(&mut *cache),
+        )?;
+        if item.duration_secs.is_none() {
+            let key = (
+                item.video_path.clone(),
+                item.file_size_bytes,
+                item.modified_time_ms,
+            );
+            if !global_duration_cache().read().contains_key(&key)
+                && self.queued_probes.lock().insert(key.clone())
+            {
+                let _ = self.probe_tx.send(key);
+            }
+        }
+        Some(item)
+    }
+
     pub fn set_central_scripts_dir(&self, dir: PathBuf) {
         self.state.write().central_scripts_dir = Some(dir);
-        self.refresh();
+        self.refresh_async();
     }
 
     pub fn set_show_hidden(&self, show_hidden: bool) {
@@ -500,12 +715,37 @@ impl LibraryManager {
         }
     }
 
+    pub fn navigate_to_async(&self, target: PathBuf) {
+        if !target.exists() || !target.is_dir() {
+            return;
+        }
+        let current = self.state.read().current_dir.clone();
+        if current != target {
+            {
+                let mut s = self.state.write();
+                s.history_back.push(current);
+                s.history_forward.clear();
+            }
+            self.read_directory_async(&target);
+        }
+    }
+
     pub fn navigate_up(&self) {
         let current = self.state.read().current_dir.clone();
         if let Some(parent) = current.parent() {
             let parent_buf = parent.to_path_buf();
             if parent_buf != current {
                 self.navigate_to(parent_buf);
+            }
+        }
+    }
+
+    pub fn navigate_up_async(&self) {
+        let current = self.state.read().current_dir.clone();
+        if let Some(parent) = current.parent() {
+            let parent_buf = parent.to_path_buf();
+            if parent_buf != current {
+                self.navigate_to_async(parent_buf);
             }
         }
     }
@@ -526,6 +766,22 @@ impl LibraryManager {
         }
     }
 
+    pub fn navigate_back_async(&self) {
+        let prev = {
+            let mut s = self.state.write();
+            if let Some(target) = s.history_back.pop() {
+                let current = s.current_dir.clone();
+                s.history_forward.push(current);
+                Some(target)
+            } else {
+                None
+            }
+        };
+        if let Some(target) = prev {
+            self.read_directory_async(&target);
+        }
+    }
+
     pub fn navigate_forward(&self) {
         let next = {
             let mut s = self.state.write();
@@ -542,13 +798,39 @@ impl LibraryManager {
         }
     }
 
+    pub fn navigate_forward_async(&self) {
+        let next = {
+            let mut s = self.state.write();
+            if let Some(target) = s.history_forward.pop() {
+                let current = s.current_dir.clone();
+                s.history_back.push(current);
+                Some(target)
+            } else {
+                None
+            }
+        };
+        if let Some(target) = next {
+            self.read_directory_async(&target);
+        }
+    }
+
+    pub fn set_show_hidden_async(&self, show_hidden: bool) {
+        self.state.write().show_hidden = show_hidden;
+        self.refresh_async();
+    }
+
     pub fn refresh(&self) {
         let cur = self.state.read().current_dir.clone();
         self.read_directory_internal(&cur);
     }
 
+    pub fn refresh_async(&self) {
+        let cur = self.state.read().current_dir.clone();
+        self.read_directory_async(&cur);
+    }
+
     pub fn rescan(&self) {
-        self.refresh();
+        self.refresh_async();
     }
 
     pub fn load_monitored_collection(
@@ -561,6 +843,7 @@ impl LibraryManager {
             let mut s = self.state.write();
             s.active_collection_name = None;
             s.collection_items.clear();
+            s.revision = s.revision.wrapping_add(1);
             return;
         };
 
@@ -580,9 +863,87 @@ impl LibraryManager {
             )
         };
 
+        self.enqueue_missing_durations(&items);
         let mut s = self.state.write();
         s.active_collection_name = Some(col_name.to_string());
         s.collection_items = items;
+        s.is_scanning = false;
+        s.revision = s.revision.wrapping_add(1);
+    }
+
+    pub fn load_monitored_collection_async(
+        &self,
+        name: Option<&str>,
+        folders: &[PathBuf],
+        include_subfolders: bool,
+    ) {
+        let Some(col_name) = name.map(|s| s.to_string()) else {
+            self.scan_generation.fetch_add(1, Ordering::SeqCst);
+            let mut s = self.state.write();
+            s.active_collection_name = None;
+            s.collection_items.clear();
+            s.is_scanning = false;
+            s.revision = s.revision.wrapping_add(1);
+            return;
+        };
+        let folders = folders.to_vec();
+
+        let gen = self.scan_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let (show_hidden, central_dir) = {
+            let mut s = self.state.write();
+            s.active_collection_name = Some(col_name.clone());
+            s.is_scanning = true;
+            (s.show_hidden, s.central_scripts_dir.clone())
+        };
+
+        let state_bg = self.state.clone();
+        let gen_bg = self.scan_generation.clone();
+        let cache_bg = self.duration_cache.clone();
+        let ctx_bg = self.egui_ctx.clone();
+        let probe_tx = self.probe_tx.clone();
+        let queued_bg = self.queued_probes.clone();
+
+        std::thread::spawn(move || {
+            let mut cache = cache_bg.lock();
+            let items = Self::scan_monitored_folders(
+                &folders,
+                include_subfolders,
+                show_hidden,
+                central_dir.as_deref(),
+                Some(&mut *cache),
+            );
+            drop(cache);
+
+            if gen_bg.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            {
+                let mut q = queued_bg.lock();
+                let gc = global_duration_cache().read();
+                for item in &items {
+                    if item.duration_secs.is_none() {
+                        let key = (
+                            item.video_path.clone(),
+                            item.file_size_bytes,
+                            item.modified_time_ms,
+                        );
+                        if !gc.contains_key(&key) && q.insert(key.clone()) {
+                            let _ = probe_tx.send(key);
+                        }
+                    }
+                }
+            }
+            {
+                let mut s = state_bg.write();
+                s.active_collection_name = Some(col_name);
+                s.collection_items = items;
+                s.is_scanning = false;
+                s.revision = s.revision.wrapping_add(1);
+            }
+            if let Some(ref ctx) = *ctx_bg.read() {
+                ctx.request_repaint();
+            }
+        });
     }
 
     pub fn scan_monitored_folders(
@@ -656,7 +1017,7 @@ impl LibraryManager {
                 } else if path.is_file() && is_video_file(&path) {
                     let canon_file = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                     if seen_files.insert(canon_file) {
-                        if let Some(item) = MediaItem::from_video_path_with_cache(
+                        if let Some(item) = MediaItem::from_video_path_nonblocking(
                             &path,
                             central_scripts_dir,
                             duration_cache.as_deref_mut(),
@@ -670,6 +1031,7 @@ impl LibraryManager {
     }
 
     fn read_directory_internal(&self, dir: &Path) {
+        self.scan_generation.fetch_add(1, Ordering::SeqCst);
         let (show_hidden, central_dir) = {
             let s = self.state.read();
             (s.show_hidden, s.central_scripts_dir.clone())
@@ -677,15 +1039,73 @@ impl LibraryManager {
         let (folders, items, error_msg) =
             Self::scan_dir_contents(dir, show_hidden, central_dir.as_deref());
 
+        self.enqueue_missing_durations(&items);
         {
             let mut s = self.state.write();
             s.current_dir = dir.to_path_buf();
             s.folders = folders;
             s.items = items;
             s.error_message = error_msg;
+            s.is_scanning = false;
+            s.revision = s.revision.wrapping_add(1);
         }
 
         self.update_watcher(dir);
+    }
+
+    fn read_directory_async(&self, dir: &Path) {
+        let gen = self.scan_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let dir_buf = dir.to_path_buf();
+        let (show_hidden, central_dir) = {
+            let mut s = self.state.write();
+            s.current_dir = dir_buf.clone();
+            s.is_scanning = true;
+            s.error_message = None;
+            (s.show_hidden, s.central_scripts_dir.clone())
+        };
+        self.update_watcher(&dir_buf);
+
+        let state_bg = self.state.clone();
+        let gen_bg = self.scan_generation.clone();
+        let ctx_bg = self.egui_ctx.clone();
+        let probe_tx = self.probe_tx.clone();
+        let queued_bg = self.queued_probes.clone();
+
+        std::thread::spawn(move || {
+            let (folders, items, error_msg) =
+                Self::scan_dir_contents(&dir_buf, show_hidden, central_dir.as_deref());
+            if gen_bg.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            {
+                let mut q = queued_bg.lock();
+                let gc = global_duration_cache().read();
+                for item in &items {
+                    if item.duration_secs.is_none() {
+                        let key = (
+                            item.video_path.clone(),
+                            item.file_size_bytes,
+                            item.modified_time_ms,
+                        );
+                        if !gc.contains_key(&key) && q.insert(key.clone()) {
+                            let _ = probe_tx.send(key);
+                        }
+                    }
+                }
+            }
+            {
+                let mut s = state_bg.write();
+                s.current_dir = dir_buf;
+                s.folders = folders;
+                s.items = items;
+                s.error_message = error_msg;
+                s.is_scanning = false;
+                s.revision = s.revision.wrapping_add(1);
+            }
+            if let Some(ref ctx) = *ctx_bg.read() {
+                ctx.request_repaint();
+            }
+        });
     }
 
     fn scan_dir_contents(
@@ -719,7 +1139,7 @@ impl LibraryManager {
                         });
                     } else if path.is_file() && is_video_file(&path) {
                         if let Some(item) =
-                            MediaItem::from_video_path_with_central(&path, central_scripts_dir)
+                            MediaItem::from_video_path_nonblocking(&path, central_scripts_dir, None)
                         {
                             items.push(item);
                         }
@@ -814,12 +1234,14 @@ impl LibraryManager {
             s.folders = folders;
             s.items = items;
             s.error_message = error_msg;
+            s.revision = s.revision.wrapping_add(1);
         }
     }
 
     fn update_watcher(&self, dir: &Path) {
         let state_clone = self.state.clone();
         let current_dir = dir.to_path_buf();
+        let ctx_clone = self.egui_ctx.clone();
 
         let mut watcher_guard = self.watcher.lock();
         *watcher_guard = None; // Drop old watcher
@@ -835,6 +1257,9 @@ impl LibraryManager {
                             let cur = state_clone.read().current_dir.clone();
                             if cur == current_dir {
                                 Self::reload_dir_into_state(&state_clone, &cur);
+                                if let Some(ref ctx) = *ctx_clone.read() {
+                                    ctx.request_repaint();
+                                }
                             }
                         }
                     }
@@ -1316,5 +1741,51 @@ mod tests {
         assert!(st4.collection_items.is_empty());
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_audio_formats_supported() {
+        for ext in ["mp3", "flac", "wav", "ogg", "m4a", "opus", "aac"] {
+            let p = PathBuf::from(format!("track.{}", ext));
+            assert!(is_audio_file(&p), "{} should be detected as audio", ext);
+            assert!(is_media_file(&p), "{} should be detected as playable media", ext);
+            assert!(is_video_file(&p), "{} should be accepted by directory scan", ext);
+        }
+        assert!(!is_audio_file(Path::new("video.mp4")));
+        assert!(is_media_file(Path::new("video.mp4")));
+        assert!(!is_media_file(Path::new("readme.txt")));
+    }
+
+    #[test]
+    fn test_async_navigation_and_cached_resolve() {
+        let temp_dir = std::env::temp_dir().join(format!("funsync_test_async_lib_{}", std::process::id()));
+        let sub_dir = temp_dir.join("audio_set");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&sub_dir);
+        let song = sub_dir.join("groove.mp3");
+        std::fs::write(&song, b"audio").unwrap();
+
+        let mgr = LibraryManager::new(temp_dir.clone(), false, None);
+        let rev0 = mgr.get_state().revision;
+        mgr.navigate_to_async(sub_dir.clone());
+
+        for _ in 0..50 {
+            let st = mgr.get_state();
+            if !st.is_scanning && st.revision > rev0 && !st.items.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let st = mgr.get_state();
+        assert!(!st.is_scanning);
+        assert_eq!(st.current_dir, sub_dir);
+        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.items[0].title, "groove");
+
+        let resolved = mgr.resolve_media_item_cached(&song);
+        assert!(resolved.is_some());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

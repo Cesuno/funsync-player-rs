@@ -81,6 +81,7 @@ fn main() -> eframe::Result {
         native_options,
         Box::new(|cc| {
             thumbnails.set_egui_ctx(cc.egui_ctx.clone());
+            library.set_egui_ctx(cc.egui_ctx.clone());
             Ok(Box::new(FunsyncApp::new(
                 cc,
                 config,
