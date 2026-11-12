@@ -113,8 +113,8 @@ pub struct LivePlaybackMetrics {
     pub has_primary_script: bool,
     pub has_edge_script: bool,
     pub has_gush_script: bool,
-    pub heatmap: Vec<f32>,
-    pub curve_points: Vec<f32>,
+    pub heatmap: Arc<Vec<f32>>,
+    pub curve_points: Arc<Vec<f32>>,
     pub extrema_locked: bool,
     pub current_primary_script_path: Option<PathBuf>,
     pub available_scripts: Vec<PathBuf>,
@@ -126,7 +126,6 @@ pub struct LivePlaybackMetrics {
 
 pub struct SyncWorker {
     metrics: Arc<RwLock<LivePlaybackMetrics>>,
-    #[allow(dead_code)]
     config: Arc<RwLock<AppConfig>>,
     mpv: Arc<MpvController>,
     intiface: Arc<IntifaceClient>,
@@ -135,7 +134,6 @@ pub struct SyncWorker {
     gush_script: Arc<RwLock<Option<Funscript>>>,
     axis_scripts: Arc<RwLock<HashMap<String, Funscript>>>,
     emergency_panic: Arc<AtomicBool>,
-    #[allow(dead_code)]
     is_running: Arc<AtomicBool>,
     is_scrubbing: Arc<AtomicBool>,
     a_b_loop: Arc<RwLock<Option<(f64, f64)>>>,
@@ -250,13 +248,18 @@ fn load_scripts_for_video(
         }
     }
 
-    let (heatmap, curve_points) = if let Some(ref s) = p_script {
-        (s.generate_heatmap(400), s.generate_curve_points(400))
+    let visual_script = p_script
+        .as_ref()
+        .or(e_script.as_ref())
+        .or(g_script.as_ref());
+
+    let (heatmap, curve_points) = if let Some(s) = visual_script {
+        (Arc::new(s.generate_heatmap(400)), Arc::new(s.generate_curve_points(400)))
     } else {
-        (vec![0.0; 400], vec![0.0; 400])
+        (Arc::new(vec![0.0; 400]), Arc::new(vec![0.0; 400]))
     };
 
-    let duration_ms = p_script.as_ref().map(|s| s.duration_ms()).unwrap_or(0);
+    let duration_ms = visual_script.map(|s| s.duration_ms()).unwrap_or(0);
     let title = stem.to_string();
 
     {
@@ -285,7 +288,10 @@ impl SyncWorker {
         mpv: Arc<MpvController>,
         intiface: Arc<IntifaceClient>,
     ) -> Arc<Self> {
-        let metrics = Arc::new(RwLock::new(LivePlaybackMetrics::default()));
+        let saved_loop = config.read().a_b_loop;
+        let mut init_metrics = LivePlaybackMetrics::default();
+        init_metrics.a_b_loop = saved_loop;
+        let metrics = Arc::new(RwLock::new(init_metrics));
         let primary_script = Arc::new(RwLock::new(None));
         let edge_script = Arc::new(RwLock::new(None));
         let gush_script = Arc::new(RwLock::new(None));
@@ -293,7 +299,7 @@ impl SyncWorker {
         let emergency_panic = Arc::new(AtomicBool::new(false));
         let is_running = Arc::new(AtomicBool::new(true));
         let is_scrubbing = Arc::new(AtomicBool::new(false));
-        let a_b_loop = Arc::new(RwLock::new(None));
+        let a_b_loop = Arc::new(RwLock::new(saved_loop));
         let worker = Arc::new(Self {
             metrics: metrics.clone(),
             config: config.clone(),
@@ -320,6 +326,10 @@ impl SyncWorker {
             let mut last_edge_send = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
             let mut last_gush_send = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
             let mut last_extrema_locked = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
+            let mut last_ab_seek = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
+            let mut last_linear_targets: HashMap<u32, (u64, u32, u32)> = HashMap::new();
+            let mut last_aux_axis_send = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
+            let mut last_rotate_val: HashMap<u32, f32> = HashMap::new();
             let mut was_active_or_playing = false;
             let mut inactive_ticks: u32 = 0;
 
@@ -345,6 +355,8 @@ impl SyncWorker {
                     last_edge_m1 = 0.0;
                     last_edge_m2 = 0.0;
                     last_gush_m1 = 0.0;
+                    last_linear_targets.clear();
+                    last_rotate_val.clear();
                     std::thread::sleep(Duration::from_millis(40));
                     continue;
                 }
@@ -358,6 +370,8 @@ impl SyncWorker {
                         last_edge_m2 = 0.0;
                         last_gush_m1 = 0.0;
                     }
+                    last_linear_targets.clear();
+                    last_rotate_val.clear();
                     edge_m1_smoother.reset();
                     edge_m2_smoother.reset();
                     gush_m1_smoother.reset();
@@ -460,14 +474,65 @@ impl SyncWorker {
                     let m2_smooth = edge_m2_smoother.update(m2_val, cfg.edge_m2.smoothing_ms);
                     let gush_smooth = gush_m1_smoother.update(gush_val, cfg.gush_m1.smoothing_ms);
 
-                    let linear_cmd_opt = if let Some(s) = edge_script_ref {
-                        s.interpolate_linear_cmd(playhead_ms.max(0) as u64)
-                    } else {
-                        None
-                    };
-
+                    let linear_script_ref = p_guard.as_ref().or(e_guard.as_ref());
                     let l_min = cfg.linear_min.clamp(0.0, 0.95);
                     let l_max = cfg.linear_max.clamp(l_min + 0.05, 1.0);
+                    let speed = mpv_stat.speed.max(0.1);
+                    let speed_q = (speed * 100.0).round() as u32;
+
+                    // Pre-evaluate per-device LinearCmd targets with individual device offsets (H1)
+                    // and multi-axis linear vectors for OSR2/SR6-class hardware (H2).
+                    let mut linear_dispatches: Vec<(u32, u64, u32, Vec<(u32, u32, f64)>)> = Vec::new();
+                    {
+                        let axis_guard = axis_scripts.read();
+                        for dev in &intiface_stat.devices {
+                            if !dev.supports_linear || !dev.enabled {
+                                continue;
+                            }
+                            let dev_playhead_ms = (playhead_ms + dev.latency_offset_ms).max(0) as u64;
+                            if let Some((_k1, k2)) = linear_script_ref.and_then(|s| s.active_segment(dev_playhead_ms)) {
+                                let adjusted_duration =
+                                    ((k2.0.saturating_sub(dev_playhead_ms) as f64) / speed).max(20.0) as u32;
+                                let mapped_pos =
+                                    l_min + ((k2.1 as f64 / 100.0).clamp(0.0, 1.0)) * (l_max - l_min);
+
+                                let mut vectors = vec![(0u32, adjusted_duration, mapped_pos)];
+                                if dev.linear_actuators_count > 1 {
+                                    // Map T-Code multi-axis companion scripts onto extra LinearCmd actuators
+                                    let aux_mapping = [
+                                        (1u32, "surge"),
+                                        (2u32, "sway"),
+                                        (3u32, "roll"),
+                                        (4u32, "pitch"),
+                                    ];
+                                    for (vec_idx, axis_name) in aux_mapping {
+                                        if vec_idx < dev.linear_actuators_count {
+                                            if let Some(ax_script) = axis_guard.get(axis_name) {
+                                                if let Some(cmd) = ax_script.interpolate_linear_cmd(dev_playhead_ms) {
+                                                    let ax_dur =
+                                                        ((cmd.duration_ms as f64) / speed).max(20.0) as u32;
+                                                    vectors.push((vec_idx, ax_dur, cmd.target_pos));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let mapped_pos_q = (mapped_pos * 1000.0).round() as u32;
+                                linear_dispatches.push((dev.index, k2.0, mapped_pos_q, vectors));
+                            }
+                        }
+                    }
+
+                    // Evaluate secondary multi-axis funscripts (F-21 / H2)
+                    let evaluated_axes = {
+                        let guard = axis_scripts.read();
+                        let mut map = HashMap::new();
+                        for (axis_name, script) in guard.iter() {
+                            let (pos, _vel, _rev, _up) = script.evaluate_at(playhead_ms);
+                            map.insert(axis_name.clone(), (pos / 100.0).clamp(0.0, 1.0));
+                        }
+                        map
+                    };
 
                     drop(cfg);
                     drop(p_guard);
@@ -524,38 +589,72 @@ impl SyncWorker {
                         }
                     }
 
-                    // Transmit to Linear devices (The Handy, OSR2, etc.) if connected and enabled
-                    let has_linear_devices = intiface_stat.devices.iter().any(|d| d.supports_linear && d.enabled);
-                    if has_linear_devices {
-                        if let Some(linear_cmd) = linear_cmd_opt {
-                            let speed = mpv_stat.speed.max(0.1);
-                            let adjusted_duration = ((linear_cmd.duration_ms as f64) / speed).max(20.0) as u32;
-                            let mapped_pos = l_min + linear_cmd.target_pos.clamp(0.0, 1.0) * (l_max - l_min);
-                            for dev in &intiface_stat.devices {
-                                if dev.supports_linear && dev.enabled {
-                                    intiface.send_linear(dev.index, adjusted_duration, mapped_pos);
+                    // Transmit to Linear devices (The Handy, OSR2, SR6, etc.) only on segment target/speed changes (H1 + H2)
+                    for (dev_idx, target_at_ms, mapped_pos_q, vectors) in linear_dispatches {
+                        let key = (target_at_ms, mapped_pos_q, speed_q);
+                        let changed = last_linear_targets.get(&dev_idx).copied() != Some(key);
+                        if changed {
+                            if vectors.len() > 1 {
+                                intiface.send_linear_vectors(dev_idx, &vectors);
+                            } else if let Some(&(_, adj_dur, mapped_pos)) = vectors.first() {
+                                intiface.send_linear(dev_idx, adj_dur, mapped_pos);
+                            }
+                            last_linear_targets.insert(dev_idx, key);
+                        }
+                    }
+
+                    // Transmit multi-axis companion channels to RotateCmd and typed ScalarCmd actuators (H2)
+                    if !evaluated_axes.is_empty() && last_aux_axis_send.elapsed() >= Duration::from_millis(70) {
+                        let mut sent_any_aux = false;
+                        for dev in &intiface_stat.devices {
+                            if !dev.enabled {
+                                continue;
+                            }
+                            if dev.supports_rotate {
+                                if let Some(&twist_val) = evaluated_axes
+                                    .get("twist")
+                                    .or_else(|| evaluated_axes.get("roll"))
+                                    .or_else(|| evaluated_axes.get("yaw"))
+                                {
+                                    let speed_norm = ((twist_val - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+                                    let clockwise = twist_val >= 0.5;
+                                    let prev = last_rotate_val.get(&dev.index).copied().unwrap_or(-1.0);
+                                    if (twist_val - prev).abs() >= 0.02 {
+                                        intiface.send_rotate(dev.index, 0, speed_norm as f64, clockwise);
+                                        last_rotate_val.insert(dev.index, twist_val);
+                                        sent_any_aux = true;
+                                    }
                                 }
                             }
+                            if let Some(&suction_val) = evaluated_axes
+                                .get("suction")
+                                .or_else(|| evaluated_axes.get("pump"))
+                            {
+                                sent_any_aux |= intiface.send_scalar_actuator(dev.index, "Constrict", suction_val);
+                                sent_any_aux |= intiface.send_scalar_actuator(dev.index, "Inflate", suction_val);
+                            }
+                            if let Some(&osc_val) = evaluated_axes
+                                .get("twist")
+                                .or_else(|| evaluated_axes.get("surge"))
+                            {
+                                sent_any_aux |= intiface.send_scalar_actuator(dev.index, "Oscillate", osc_val);
+                            }
+                        }
+                        if sent_any_aux {
+                            last_aux_axis_send = now;
                         }
                     }
 
-                    // A/B loop enforcement
+                    // A/B loop enforcement with 200ms seek hysteresis cooldown (H4)
                     if let Some((start_sec, end_sec)) = *a_b_loop.read() {
-                        if mpv_stat.position_secs >= end_sec && end_sec > start_sec {
+                        if mpv_stat.position_secs >= end_sec
+                            && end_sec > start_sec
+                            && last_ab_seek.elapsed() >= Duration::from_millis(200)
+                        {
                             let _ = mpv.seek(start_sec);
+                            last_ab_seek = now;
                         }
                     }
-
-                    // Evaluate secondary multi-axis funscripts (F-21)
-                    let evaluated_axes = {
-                        let guard = axis_scripts.read();
-                        let mut map = HashMap::new();
-                        for (axis_name, script) in guard.iter() {
-                            let (pos, _vel, _rev, _up) = script.evaluate_at(playhead_ms);
-                            map.insert(axis_name.clone(), (pos / 100.0).clamp(0.0, 1.0));
-                        }
-                        map
-                    };
 
                     // Update UI metrics
                     {
@@ -585,6 +684,8 @@ impl SyncWorker {
                             last_edge_m1 = 0.0;
                             last_edge_m2 = 0.0;
                             last_gush_m1 = 0.0;
+                            last_linear_targets.clear();
+                            last_rotate_val.clear();
                             was_active_or_playing = false;
                         }
 
@@ -658,8 +759,8 @@ impl SyncWorker {
             }
         }
 
-        let heatmap = loaded.generate_heatmap(400);
-        let curve_points = loaded.generate_curve_points(400);
+        let heatmap = Arc::new(loaded.generate_heatmap(400));
+        let curve_points = Arc::new(loaded.generate_curve_points(400));
         let duration_ms = loaded.duration_ms();
 
         let mut available = crate::library::LibraryManager::discover_funscripts_for_video(
@@ -761,44 +862,42 @@ impl SyncWorker {
         }
     }
 
-    #[allow(dead_code)]
+    fn apply_a_b_loop(&self, new_loop: Option<(f64, f64)>) {
+        *self.a_b_loop.write() = new_loop;
+        self.metrics.write().a_b_loop = new_loop;
+        let mut cfg = self.config.write();
+        cfg.a_b_loop = new_loop;
+        let _ = cfg.save();
+    }
+
     pub fn set_loop_a(&self, pos_sec: f64) {
-        let mut loop_lock = self.a_b_loop.write();
-        let new_loop = match *loop_lock {
+        let new_loop = match *self.a_b_loop.read() {
             Some((_, b)) if b > pos_sec => Some((pos_sec, b)),
             _ => Some((pos_sec, pos_sec + 10.0)),
         };
-        *loop_lock = new_loop;
-        self.metrics.write().a_b_loop = new_loop;
+        self.apply_a_b_loop(new_loop);
     }
 
-    #[allow(dead_code)]
     pub fn set_loop_b(&self, pos_sec: f64) {
-        let mut loop_lock = self.a_b_loop.write();
-        let new_loop = match *loop_lock {
+        let new_loop = match *self.a_b_loop.read() {
             Some((a, _)) if pos_sec > a => Some((a, pos_sec)),
             _ => Some((0.0, pos_sec)),
         };
-        *loop_lock = new_loop;
-        self.metrics.write().a_b_loop = new_loop;
+        self.apply_a_b_loop(new_loop);
     }
 
-    #[allow(dead_code)]
     pub fn clear_loop(&self) {
-        *self.a_b_loop.write() = None;
-        self.metrics.write().a_b_loop = None;
+        self.apply_a_b_loop(None);
     }
 
     #[allow(dead_code)]
     pub fn toggle_loop_at(&self, pos_sec: f64) {
-        let mut loop_lock = self.a_b_loop.write();
-        let next = match *loop_lock {
+        let next = match *self.a_b_loop.read() {
             None => Some((pos_sec, pos_sec + 10.0)),
             Some((a, _)) if pos_sec > a => Some((a, pos_sec)),
             _ => None,
         };
-        *loop_lock = next;
-        self.metrics.write().a_b_loop = next;
+        self.apply_a_b_loop(next);
     }
 
     #[allow(dead_code)]
@@ -910,6 +1009,56 @@ mod tests {
         assert_eq!(metrics.current_primary_script_path.as_deref(), Some(unscripted_ai.as_path()));
         assert!(metrics.available_scripts.contains(&unscripted_ai));
         assert!(metrics.heatmap.iter().any(|&v| v > 0.0));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_a_b_loop_persists_to_config_and_restores() {
+        let mut cfg = AppConfig::default();
+        cfg.a_b_loop = Some((12.0, 24.0));
+        let config = Arc::new(RwLock::new(cfg));
+        let mpv = MpvController::new();
+        let (intiface, _jh) = IntifaceClient::new("ws://127.0.0.1:12345".to_string());
+        let worker = SyncWorker::new(config.clone(), mpv, intiface);
+
+        assert_eq!(worker.get_a_b_loop(), Some((12.0, 24.0)));
+        assert_eq!(worker.get_metrics().a_b_loop, Some((12.0, 24.0)));
+
+        worker.set_loop_a(5.0);
+        assert_eq!(config.read().a_b_loop, Some((5.0, 24.0)));
+
+        worker.set_loop_b(15.0);
+        assert_eq!(config.read().a_b_loop, Some((5.0, 15.0)));
+
+        worker.clear_loop();
+        assert_eq!(config.read().a_b_loop, None);
+    }
+
+    #[tokio::test]
+    async fn test_edge_script_fallback_heatmap() {
+        let temp_dir = std::env::temp_dir().join(format!("funsync_edge_fallback_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let vid = temp_dir.join("clip.mp4");
+        std::fs::write(&vid, b"dummy").unwrap();
+        let edge_script = temp_dir.join("clip.edge.funscript");
+        let funscript_json = r#"{"actions":[{"at":0,"pos":0},{"at":250,"pos":100},{"at":500,"pos":0}]}"#;
+        std::fs::write(&edge_script, funscript_json).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.ai_scripts_dir = temp_dir.join("central");
+        let config = Arc::new(RwLock::new(cfg));
+        let mpv = MpvController::new();
+        let (intiface, _jh) = IntifaceClient::new("ws://127.0.0.1:12345".to_string());
+        let worker = SyncWorker::new(config, mpv, intiface);
+
+        worker.update_active_scripts_for_path(&vid);
+        let m = worker.get_metrics();
+        assert!(m.has_edge_script);
+        assert!(m.heatmap.iter().any(|&v| v > 0.0));
+        assert!(m.duration_ms >= 500);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
