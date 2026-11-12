@@ -158,6 +158,84 @@ impl MonitoredCollection {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum MpvQualityPreset {
+    Performance,
+    #[default]
+    Balanced,
+    HighQuality,
+}
+
+impl MpvQualityPreset {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Performance => "Performance (Low GPU / Fast)",
+            Self::Balanced => "Balanced (Default)",
+            Self::HighQuality => "High Quality (EWA Lanczos + Deband)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PlaybackRepeatMode {
+    Off,
+    #[default]
+    RepeatAll,
+    RepeatOne,
+}
+
+impl PlaybackRepeatMode {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Off => "Repeat: Off",
+            Self::RepeatAll => "Repeat: Playlist",
+            Self::RepeatOne => "Repeat: One",
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Off => "Once",
+            Self::RepeatAll => "All",
+            Self::RepeatOne => "1",
+        }
+    }
+
+    pub fn cycle(&self) -> Self {
+        match self {
+            Self::Off => Self::RepeatAll,
+            Self::RepeatAll => Self::RepeatOne,
+            Self::RepeatOne => Self::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AiInferStyle {
+    #[default]
+    Music,
+    Clench,
+    CockHero,
+}
+
+impl AiInferStyle {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Music => "Music (Full Beat Sync)",
+            Self::Clench => "Clench (Hold & Pulse)",
+            Self::CockHero => "Cock Hero (Transient Ticks)",
+        }
+    }
+
+    pub fn cli_arg(&self) -> &'static str {
+        match self {
+            Self::Music => "music",
+            Self::Clench => "clench",
+            Self::CockHero => "cock_hero",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub intiface_url: String,
@@ -243,6 +321,26 @@ pub struct AppConfig {
     pub startup_dir_mode: StartupDirMode,
     #[serde(default)]
     pub startup_custom_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub mpv_quality: MpvQualityPreset,
+    #[serde(default)]
+    pub repeat_mode: PlaybackRepeatMode,
+    #[serde(default = "default_volume")]
+    pub previous_volume: f64,
+    #[serde(default)]
+    pub ai_infer_style: AiInferStyle,
+    #[serde(default = "default_ai_kick_sensitivity")]
+    pub ai_kick_sensitivity: f32,
+    #[serde(default = "default_ai_kick_boost")]
+    pub ai_kick_boost: f32,
+    #[serde(default)]
+    pub ai_dsp_only: bool,
+    #[serde(default)]
+    pub ai_no_bounce: bool,
+    #[serde(default = "default_ai_window_sec")]
+    pub ai_window_sec: f32,
+    #[serde(default)]
+    pub ai_latency_ms: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -291,8 +389,69 @@ fn default_seek_step_secs() -> f64 {
     5.0
 }
 
-fn default_ai_generator_dir() -> PathBuf {
-    PathBuf::from("/home/user/.gemini/antigravity/scratch/audio-funscript-ai")
+fn default_ai_kick_sensitivity() -> f32 {
+    1.0
+}
+
+fn default_ai_kick_boost() -> f32 {
+    1.35
+}
+
+fn default_ai_window_sec() -> f32 {
+    15.0
+}
+
+pub fn resolve_ai_generator_dir_from(
+    env_override: Option<PathBuf>,
+    exe_path: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+) -> PathBuf {
+    if let Some(dir) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+        return dir;
+    }
+
+    let mut probe_bases = Vec::new();
+    if let Some(cwd_path) = cwd {
+        probe_bases.push(cwd_path.to_path_buf());
+        if let Some(parent) = cwd_path.parent() {
+            probe_bases.push(parent.to_path_buf());
+        }
+    }
+    if let Some(exe) = exe_path {
+        for anc in exe.ancestors().skip(1).take(4) {
+            probe_bases.push(anc.to_path_buf());
+        }
+    }
+    for base in probe_bases {
+        let candidate = base.join("audio-funscript-ai");
+        if candidate.join("infer.py").exists() {
+            return candidate;
+        }
+    }
+
+    if let Some(proj_dirs) = ProjectDirs::from("com", "funsync", "funsync-player-rs") {
+        let data_candidate = proj_dirs.data_dir().join("audio-funscript-ai");
+        if data_candidate.join("infer.py").exists() {
+            return data_candidate;
+        }
+    }
+    if let Some(user_dirs) = directories::UserDirs::new() {
+        let home_candidate = user_dirs
+            .home_dir()
+            .join(".local/share/funsync-player/audio-funscript-ai");
+        if home_candidate.join("infer.py").exists() {
+            return home_candidate;
+        }
+        return home_candidate;
+    }
+    PathBuf::from("audio-funscript-ai")
+}
+
+pub fn default_ai_generator_dir() -> PathBuf {
+    let env_dir = std::env::var_os("FUNSYNC_AI_DIR").map(PathBuf::from);
+    let exe_dir = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    resolve_ai_generator_dir_from(env_dir, exe_dir.as_deref(), cwd.as_deref())
 }
 
 pub fn default_ai_scripts_dir() -> PathBuf {
@@ -305,6 +464,33 @@ pub fn default_ai_scripts_dir() -> PathBuf {
     PathBuf::from("scripts")
 }
 
+/// Canonical list of user-rebindable shortcut action IDs and human-readable labels.
+pub const KEYBINDING_ACTIONS: &[(&str, &str)] = &[
+    ("PlayPause", "Play / Pause"),
+    ("Fullscreen", "Toggle Fullscreen"),
+    ("PanicStop", "Panic Stop All Devices"),
+    ("Mute", "Toggle Mute"),
+    ("OpenFile", "Open Media File"),
+    ("CycleAspectRatio", "Cycle Aspect Ratio"),
+    ("ToggleQueue", "Toggle Playback Queue"),
+    ("SeekForward", "Seek Forward"),
+    ("SeekBackward", "Seek Backward"),
+    ("VolumeUp", "Volume Up"),
+    ("VolumeDown", "Volume Down"),
+    ("SetLoopA", "Set A-B Loop Start (A)"),
+    ("SetLoopB", "Set A-B Loop End (B)"),
+    ("ClearLoop", "Clear A-B Loop"),
+    ("SyncOffsetMinus", "Sync Offset -10ms"),
+    ("SyncOffsetPlus", "Sync Offset +10ms"),
+    ("FrameStepBack", "Previous Frame"),
+    ("FrameStepForward", "Next Frame"),
+    ("ToggleRepeat", "Cycle Repeat Mode"),
+    ("Screenshot", "Capture Screenshot"),
+    ("NextTrack", "Next Playlist Item"),
+    ("PrevTrack", "Previous Playlist Item"),
+    ("EditPath", "Focus Library Path Bar"),
+];
+
 impl KeymapPreset {
     pub fn display_name(&self) -> &'static str {
         match self {
@@ -314,7 +500,6 @@ impl KeymapPreset {
         }
     }
 
-    #[allow(dead_code)]
     pub fn get_keybindings(&self) -> HashMap<String, String> {
         let mut map = default_keybindings();
         match self {
@@ -353,6 +538,15 @@ pub fn default_keybindings() -> HashMap<String, String> {
     map.insert("SetLoopA".to_string(), "[".to_string());
     map.insert("SetLoopB".to_string(), "]".to_string());
     map.insert("ClearLoop".to_string(), "\\".to_string());
+    map.insert("SyncOffsetMinus".to_string(), "Z".to_string());
+    map.insert("SyncOffsetPlus".to_string(), "C".to_string());
+    map.insert("FrameStepBack".to_string(), ",".to_string());
+    map.insert("FrameStepForward".to_string(), ".".to_string());
+    map.insert("ToggleRepeat".to_string(), "R".to_string());
+    map.insert("Screenshot".to_string(), "S".to_string());
+    map.insert("NextTrack".to_string(), "N".to_string());
+    map.insert("PrevTrack".to_string(), "P".to_string());
+    map.insert("EditPath".to_string(), "Ctrl+L".to_string());
     map
 }
 
@@ -424,11 +618,33 @@ impl Default for AppConfig {
             default_ai_preset: AiStylePreset::Balanced,
             startup_dir_mode: StartupDirMode::LastVisited,
             startup_custom_dir: None,
+            mpv_quality: MpvQualityPreset::default(),
+            repeat_mode: PlaybackRepeatMode::default(),
+            previous_volume: default_volume(),
+            ai_infer_style: AiInferStyle::default(),
+            ai_kick_sensitivity: default_ai_kick_sensitivity(),
+            ai_kick_boost: default_ai_kick_boost(),
+            ai_dsp_only: false,
+            ai_no_bounce: false,
+            ai_window_sec: default_ai_window_sec(),
+            ai_latency_ms: 0.0,
         }
     }
 }
 
 impl AppConfig {
+    /// Returns the merged keybinding map combining missing defaults from the active preset
+    /// with user customizations.
+    pub fn effective_keybindings(&self) -> HashMap<String, String> {
+        let mut merged = self.keymap_preset.get_keybindings();
+        for (action, key) in &self.keybindings {
+            if !key.trim().is_empty() {
+                merged.insert(action.clone(), key.clone());
+            }
+        }
+        merged
+    }
+
     pub fn config_path() -> PathBuf {
         #[cfg(test)]
         {
@@ -706,5 +922,66 @@ mod tests {
         );
         assert!(deserialized.delete_monitored_collection("VR Clips"));
         assert!(deserialized.monitored_collections.is_empty());
+    }
+
+    #[test]
+    fn test_new_presets_and_ai_config_roundtrip() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.mpv_quality, MpvQualityPreset::Balanced);
+        assert_eq!(cfg.repeat_mode, PlaybackRepeatMode::RepeatAll);
+        assert_eq!(cfg.ai_infer_style, AiInferStyle::Music);
+        assert!(!cfg.ai_dsp_only);
+        assert!(!cfg.ai_no_bounce);
+
+        cfg.mpv_quality = MpvQualityPreset::HighQuality;
+        cfg.repeat_mode = cfg.repeat_mode.cycle();
+        assert_eq!(cfg.repeat_mode, PlaybackRepeatMode::RepeatOne);
+        cfg.ai_infer_style = AiInferStyle::CockHero;
+        cfg.ai_dsp_only = true;
+        cfg.ai_kick_sensitivity = 1.6;
+        cfg.ai_kick_boost = 2.0;
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.mpv_quality, MpvQualityPreset::HighQuality);
+        assert_eq!(parsed.repeat_mode, PlaybackRepeatMode::RepeatOne);
+        assert_eq!(parsed.ai_infer_style, AiInferStyle::CockHero);
+        assert!(parsed.ai_dsp_only);
+        assert!((parsed.ai_kick_sensitivity - 1.6).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_default_keybindings_have_no_collisions() {
+        let bindings = default_keybindings();
+        let mut seen_keys = HashSet::new();
+        for (action, key) in &bindings {
+            assert!(
+                seen_keys.insert(key.clone()),
+                "Duplicate default keybinding '{}' for action '{}'",
+                key,
+                action
+            );
+        }
+        assert_ne!(bindings.get("SetLoopA"), bindings.get("SyncOffsetMinus"));
+        assert_ne!(bindings.get("SetLoopB"), bindings.get("SyncOffsetPlus"));
+        assert_eq!(bindings.get("EditPath"), Some(&"Ctrl+L".to_string()));
+    }
+
+    #[test]
+    fn test_resolve_ai_generator_dir_portable() {
+        let tmp = std::env::temp_dir().join(format!("funsync_cfg_probe_{}", std::process::id()));
+        let ai_dir = tmp.join("audio-funscript-ai");
+        let _ = std::fs::create_dir_all(&ai_dir);
+        std::fs::write(ai_dir.join("infer.py"), b"# stub").expect("write infer.py");
+
+        let resolved = resolve_ai_generator_dir_from(None, None, Some(&tmp));
+        assert_eq!(resolved, ai_dir);
+
+        let override_dir = PathBuf::from("/custom/ai/dir");
+        assert_eq!(
+            resolve_ai_generator_dir_from(Some(override_dir.clone()), None, Some(&tmp)),
+            override_dir
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
