@@ -17,6 +17,8 @@ pkgs.mkShell {
   buildInputs = with pkgs; [
     cargo
     rustc
+    clippy
+    rustfmt
     pkg-config
     mpv
     ffmpeg
