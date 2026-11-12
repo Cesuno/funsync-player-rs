@@ -13,6 +13,58 @@ pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &[
     "ogv", "3gp", "rmvb",
 ];
 
+pub fn normalize_media_stem(stem: &str) -> String {
+    let mut cleaned = String::with_capacity(stem.len());
+    let mut in_bracket = 0;
+    for c in stem.chars() {
+        match c {
+            '[' | '(' | '{' => in_bracket += 1,
+            ']' | ')' | '}' => {
+                if in_bracket > 0 {
+                    in_bracket -= 1;
+                }
+            }
+            _ => {
+                if in_bracket == 0 {
+                    cleaned.push(c);
+                }
+            }
+        }
+    }
+
+    let tokens: Vec<&str> = cleaned
+        .split(|c: char| c == '.' || c == '_' || c == '-' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .filter(|t| {
+            let lower = t.to_lowercase();
+            !matches!(
+                lower.as_str(),
+                "1080p"
+                    | "720p"
+                    | "480p"
+                    | "2160p"
+                    | "4k"
+                    | "8k"
+                    | "x264"
+                    | "x265"
+                    | "h264"
+                    | "h265"
+                    | "hevc"
+                    | "avc"
+                    | "aac"
+                    | "web-dl"
+                    | "webrip"
+                    | "bluray"
+                    | "remux"
+                    | "hdr"
+                    | "sdr"
+            )
+        })
+        .collect();
+
+    tokens.join(" ").to_lowercase()
+}
+
 pub fn is_video_file(path: &Path) -> bool {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let ext_lower = ext.to_lowercase();
@@ -20,6 +72,42 @@ pub fn is_video_file(path: &Path) -> bool {
     } else {
         false
     }
+}
+
+pub fn probe_video_duration(path: &Path) -> Option<f64> {
+    if !path.exists() {
+        return None;
+    }
+    let candidates = [
+        PathBuf::from("ffprobe"),
+        PathBuf::from("/run/current-system/sw/bin/ffprobe"),
+        PathBuf::from("/etc/profiles/per-user/user/bin/ffprobe"),
+    ];
+    for cmd in &candidates {
+        if let Ok(output) = std::process::Command::new(cmd)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(path)
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(text) = std::str::from_utf8(&output.stdout) {
+                    if let Ok(val) = text.trim().parse::<f64>() {
+                        if val > 0.0 {
+                            return Some(val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -124,8 +212,9 @@ impl MediaItem {
             Funscript::load_from_file(p_path)
                 .ok()
                 .map(|s| s.duration_ms() as f64 / 1000.0)
+                .or_else(|| probe_video_duration(path))
         } else {
-            None
+            probe_video_duration(path)
         };
 
         let is_hidden = path
@@ -496,6 +585,56 @@ impl LibraryManager {
         Some(count)
     }
 
+    #[allow(dead_code)]
+    pub fn scan_dir_recursive(
+        dir: &Path,
+        max_depth: usize,
+        show_hidden: bool,
+        central_scripts_dir: Option<&Path>,
+    ) -> Vec<MediaItem> {
+        let mut results = Vec::new();
+        Self::scan_dir_recursive_internal(dir, 0, max_depth, show_hidden, central_scripts_dir, &mut results);
+        results.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        results
+    }
+
+    #[allow(dead_code)]
+    fn scan_dir_recursive_internal(
+        dir: &Path,
+        current_depth: usize,
+        max_depth: usize,
+        show_hidden: bool,
+        central_scripts_dir: Option<&Path>,
+        results: &mut Vec<MediaItem>,
+    ) {
+        if current_depth > max_depth {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                let file_name = entry.file_name().to_string_lossy().to_string();
+                if file_name.starts_with('.') && !show_hidden {
+                    continue;
+                }
+                if path.is_dir() {
+                    Self::scan_dir_recursive_internal(
+                        &path,
+                        current_depth + 1,
+                        max_depth,
+                        show_hidden,
+                        central_scripts_dir,
+                        results,
+                    );
+                } else if path.is_file() && is_video_file(&path) {
+                    if let Some(item) = MediaItem::from_video_path_with_central(&path, central_scripts_dir) {
+                        results.push(item);
+                    }
+                }
+            }
+        }
+    }
+
     fn reload_dir_into_state(state: &Arc<RwLock<LibraryState>>, dir: &Path) {
         let (show_hidden, central_dir) = {
             let s = state.read();
@@ -547,6 +686,7 @@ impl LibraryManager {
         central_dir: Option<&Path>,
     ) -> Vec<PathBuf> {
         let stem = video_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let norm_stem = normalize_media_stem(stem);
         let parent = video_path.parent().unwrap_or(Path::new(""));
 
         let mut local_scripts = Vec::new();
@@ -555,15 +695,27 @@ impl LibraryManager {
                 let p = entry.path();
                 if p.is_file() {
                     if let Some(file_name) = p.file_name().and_then(|n| n.to_str()) {
-                        if file_name.ends_with(".funscript") && file_name.starts_with(stem) {
-                            local_scripts.push(p);
+                        if file_name.ends_with(".funscript") {
+                            let script_stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                            let is_prefix = file_name.starts_with(stem);
+                            let is_norm_match = !norm_stem.is_empty() && {
+                                let norm_script = normalize_media_stem(script_stem);
+                                !norm_script.is_empty()
+                                    && (norm_script == norm_stem
+                                        || norm_stem.starts_with(&norm_script)
+                                        || norm_script.starts_with(&norm_stem))
+                            };
+
+                            if is_prefix || is_norm_match {
+                                local_scripts.push(p);
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Sort so primary <stem>.funscript comes first, then .ai.funscript, then alphabetical
+        // Sort so primary <stem>.funscript comes first, then .ai.funscript, then prefix matches, then normalized matches, then alphabetical
         let exact_standard = format!("{}.funscript", stem);
         let ai_standard = format!("{}.ai.funscript", stem);
 
@@ -575,16 +727,20 @@ impl LibraryManager {
                 0
             } else if a_name == ai_standard {
                 1
-            } else {
+            } else if a_name.starts_with(stem) {
                 2
+            } else {
+                3
             };
 
             let b_rank = if b_name == exact_standard {
                 0
             } else if b_name == ai_standard {
                 1
-            } else {
+            } else if b_name.starts_with(stem) {
                 2
+            } else {
+                3
             };
 
             if a_rank != b_rank {
@@ -882,4 +1038,29 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_normalize_media_stem() {
+        assert_eq!(normalize_media_stem("Movie.Title.[1080p].[x265]"), "movie title");
+        assert_eq!(normalize_media_stem("Sample_Video_(2023)_[4k]"), "sample video");
+        assert_eq!(normalize_media_stem("Action-Scene-Remux-HEVC"), "action scene");
+    }
+
+    #[test]
+    fn test_stem_auto_pairing_tags() {
+        let temp_dir = std::env::temp_dir().join("funsync_test_pair_tags");
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let vid = temp_dir.join("Super_Clip_[1080p]_[x265].mp4");
+        let script = temp_dir.join("Super_Clip.funscript");
+        let _ = std::fs::write(&vid, b"dummy");
+        let _ = std::fs::write(&script, b"{}");
+
+        let found = LibraryManager::discover_funscripts_for_video(&vid, None);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0], script);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
 }
