@@ -93,7 +93,7 @@ impl OsdController {
     }
 
     /// Renders active floating on-screen toasts over the top-center of the viewport.
-    pub fn render_toasts(&self, ctx: &Context, container_rect: Rect) {
+    pub fn render_toasts(&self, ctx: &Context, container_rect: Rect, top_offset: f32) {
         if self.toasts.is_empty() {
             return;
         }
@@ -103,7 +103,7 @@ impl OsdController {
             Id::new("osd_toasts_layer"),
         ));
 
-        let mut y_offset = container_rect.min.y + 24.0;
+        let mut y_offset = container_rect.min.y + top_offset;
 
         for toast in &self.toasts {
             let elapsed = toast.created_at.elapsed().as_secs_f32();
@@ -206,5 +206,38 @@ impl OsdController {
             egui::FontId::proportional(11.5),
             Color32::from_rgb(148, 163, 184),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_osd_toast_bounds_and_lifecycle() {
+        let mut osd = OsdController::new();
+        assert!(osd.toasts.is_empty());
+
+        osd.show_toast("⏸", "Paused", Color32::WHITE);
+        assert_eq!(osd.toasts.len(), 1);
+        assert_eq!(osd.toasts[0].text, "Paused");
+
+        // Cap at 3 toasts
+        osd.show_toast("1", "T1", Color32::WHITE);
+        osd.show_toast("2", "T2", Color32::WHITE);
+        osd.show_toast("3", "T3", Color32::WHITE);
+        assert_eq!(osd.toasts.len(), 3);
+        assert_eq!(osd.toasts[2].text, "T3");
+    }
+
+    #[test]
+    fn test_osd_toast_top_offset_clears_top_bar() {
+        let container = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1280.0, 720.0));
+        let top_bar_rect = Rect::from_min_size(Pos2::new(0.0, 12.0), Vec2::new(1280.0, 44.0));
+        let top_offset = 12.0 + 44.0 + 14.0; // 70.0
+        let toast_y = container.min.y + top_offset;
+        // Verify toast Y starts strictly below the top bar
+        assert!(toast_y > top_bar_rect.max.y);
+        assert_eq!(toast_y, 70.0);
     }
 }

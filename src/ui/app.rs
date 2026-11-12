@@ -1,5 +1,5 @@
 use crate::ai_generator::{AiGenerator, AiJobParams, AiJobResult, AiJobState, AiStylePreset};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, KeymapPreset};
 use crate::embedded_player::EmbeddedPlayer;
 use crate::intiface::IntifaceClient;
 use crate::library::{LibraryManager, MediaItem};
@@ -12,6 +12,7 @@ use crate::ui::library_view::{LibraryEvent, LibraryView, LibraryViewState};
 use crate::ui::osd::OsdController;
 use crate::ui::player_view::{PlayerEvent, PlayerView};
 use crate::ui::theme::{COLOR_CANVAS, COLOR_CYAN, COLOR_EMERALD};
+use crate::ui::timeline::format_time;
 use eframe::egui::{self, Color32, Frame, RichText};
 use parking_lot::RwLock;
 use rand::Rng;
@@ -57,6 +58,7 @@ pub struct FunsyncApp {
     current_playlist: Vec<PathBuf>,
     current_playlist_index: usize,
     volume: f64,
+    previous_volume: f64,
     last_volume_hud: Option<(Instant, f64)>,
     is_fullscreen: bool,
     app_mode: AppMode,
@@ -74,11 +76,17 @@ pub struct FunsyncApp {
     ai_dialog_variant: String,
     ai_dialog_preset: AiStylePreset,
     ai_dialog_params: AiJobParams,
+    file_dialog_tx: std::sync::mpsc::Sender<PathBuf>,
+    file_dialog_rx: std::sync::mpsc::Receiver<PathBuf>,
     ai_event_tx: std::sync::mpsc::Sender<AiEvent>,
     ai_event_rx: std::sync::mpsc::Receiver<AiEvent>,
     egui_ctx: egui::Context,
     pub osd: OsdController,
     pub right_drawer_tab: RightDrawerTab,
+    pub watermark_hud: Option<(Instant, bool)>,
+    pub show_queue_drawer: bool,
+    pub last_scrub_seek: Instant,
+    pub is_scrubbing: bool,
     pub show_debug_console: bool,
     pub debug_console: DebugConsoleState,
 }
@@ -119,6 +127,7 @@ impl FunsyncApp {
 
         crate::ui::theme::apply_theme(&cc.egui_ctx, config.read().theme_preset);
 
+        let (file_dialog_tx, file_dialog_rx) = std::sync::mpsc::channel();
         let (ai_event_tx, ai_event_rx) = std::sync::mpsc::channel();
         let egui_ctx = cc.egui_ctx.clone();
 
@@ -138,6 +147,7 @@ impl FunsyncApp {
             current_playlist: Vec::new(),
             current_playlist_index: 0,
             volume: 100.0,
+            previous_volume: 50.0,
             last_volume_hud: None,
             is_fullscreen: false,
             app_mode: AppMode::Library,
@@ -155,11 +165,17 @@ impl FunsyncApp {
             ai_dialog_variant: "ai".to_string(),
             ai_dialog_preset: AiStylePreset::Balanced,
             ai_dialog_params: AiJobParams::default(),
+            file_dialog_tx,
+            file_dialog_rx,
             ai_event_tx,
             ai_event_rx,
             egui_ctx,
             osd: OsdController::new(),
             right_drawer_tab: RightDrawerTab::Toys,
+            watermark_hud: None,
+            show_queue_drawer: false,
+            last_scrub_seek: Instant::now(),
+            is_scrubbing: false,
             show_debug_console: false,
             debug_console: DebugConsoleState::new(),
         }
@@ -392,23 +408,50 @@ impl FunsyncApp {
             let _ = cfg.save();
         }
 
+        let mut load_err = None;
+        let mut resume_pos = None;
+
         if let Some(player) = &mut self.embedded_player {
             self.mpv.stop_external();
             if let Err(e) = player.load_file(&item.video_path) {
-                self.set_status(format!("Error loading video in embedded player: {e}"));
-                return;
+                load_err = Some(e.to_string());
+            } else {
+                {
+                    let cfg = self.config.read();
+                    player.set_brightness(cfg.video_brightness);
+                    player.set_contrast(cfg.video_contrast);
+                    player.set_gamma(cfg.video_gamma);
+                    player.set_saturation(cfg.video_saturation);
+                    player.set_deband(cfg.video_deband);
+                }
+                let _ = player.set_volume(self.volume);
+
+                resume_pos = {
+                    let cfg = self.config.read();
+                    cfg.resume_history.get(&item.video_path).and_then(|entry| {
+                        if entry.position_secs > 5.0 && (entry.duration_secs <= 0.0 || entry.position_secs < entry.duration_secs - 10.0) {
+                            Some(entry.position_secs)
+                        } else {
+                            None
+                        }
+                    })
+                };
+
+                if let Some(pos) = resume_pos {
+                    let _ = player.seek(pos);
+                }
             }
-            {
-                let cfg = self.config.read();
-                player.set_brightness(cfg.video_brightness);
-                player.set_contrast(cfg.video_contrast);
-                player.set_gamma(cfg.video_gamma);
-                player.set_saturation(cfg.video_saturation);
-                player.set_deband(cfg.video_deband);
-            }
-            let _ = player.set_volume(self.volume);
-            self.app_mode = AppMode::Player;
-            self.set_status(format!("Playing '{}'", item.title));
+        }
+
+        if let Some(err) = load_err {
+            self.set_status(format!("Error loading video in embedded player: {err}"));
+            return;
+        }
+
+        self.app_mode = AppMode::Player;
+        self.set_status(format!("Playing '{}'", item.title));
+        if let Some(pos) = resume_pos {
+            self.osd.show_toast("⏱", &format!("Resumed from {}", format_time(pos)), COLOR_CYAN);
         }
 
         self.maybe_trigger_auto_ai_for_active_video(&item.video_path);
@@ -522,10 +565,29 @@ impl FunsyncApp {
         if let Some(player) = &mut self.embedded_player {
             let _ = player.toggle_pause();
             let paused = player.is_paused();
+            self.watermark_hud = Some((Instant::now(), paused));
+            let cur_pos = player.get_time_pos().unwrap_or(0.0);
+            let cur_dur = player.get_duration().unwrap_or(0.0);
+
+            if let Some(ref path) = player.get_path() {
+                let mut cfg = self.config.write();
+                let now_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                cfg.resume_history.insert(path.clone(), crate::config::PlaybackResumeEntry {
+                    path: path.clone(),
+                    position_secs: cur_pos,
+                    duration_secs: cur_dur,
+                    last_played_timestamp: now_ts as i64,
+                });
+                let _ = cfg.save();
+            }
+
             self.mpv.update_from_embedded(
                 player.get_path(),
-                player.get_time_pos().unwrap_or(0.0),
-                player.get_duration().unwrap_or(0.0),
+                cur_pos,
+                cur_dur,
                 paused,
                 player.get_speed(),
                 player.is_paused_for_cache(),
@@ -543,6 +605,11 @@ impl FunsyncApp {
     }
 
     fn set_volume(&mut self, volume: f64) {
+        if self.volume > 0.0 && volume == 0.0 {
+            self.previous_volume = self.volume;
+        } else if volume > 0.0 {
+            self.previous_volume = volume;
+        }
         self.volume = volume.clamp(0.0, 100.0);
         self.mpv.set_volume(self.volume as i64);
         if let Some(player) = &mut self.embedded_player {
@@ -551,8 +618,42 @@ impl FunsyncApp {
         self.last_volume_hud = Some((Instant::now(), self.volume));
     }
 
+    fn toggle_mute(&mut self) {
+        if self.volume > 0.0 {
+            self.previous_volume = self.volume;
+            self.set_volume(0.0);
+            self.osd.show_toast("🔇", "Muted", Color32::WHITE);
+        } else {
+            let target = if self.previous_volume > 0.0 {
+                self.previous_volume
+            } else {
+                50.0
+            };
+            self.set_volume(target);
+            self.osd.show_toast("🔊", &format!("Unmuted {:.0}%", self.volume), Color32::WHITE);
+        }
+    }
+
     fn adjust_volume(&mut self, delta: f64) {
         self.set_volume(self.volume + delta);
+    }
+
+    fn open_file_dialog_async(&mut self, ctx: &egui::Context) {
+        if let Some(player) = &mut self.embedded_player {
+            let _ = player.pause();
+            self.worker.pause_sync();
+        }
+        let tx = self.file_dialog_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            if let Some(file) = rfd::FileDialog::new()
+                .add_filter("Supported Videos", crate::library::SUPPORTED_VIDEO_EXTENSIONS)
+                .pick_file()
+            {
+                let _ = tx.send(file);
+                ctx_clone.request_repaint();
+            }
+        });
     }
 
     fn toggle_shuffle(&mut self) {
@@ -578,7 +679,16 @@ impl FunsyncApp {
                 self.pending_canvas_click = Some(Instant::now());
             }
             PlayerEvent::SeekAbsolute(s) => {
-                self.seek_absolute(s);
+                if self.is_scrubbing {
+                    if self.last_scrub_seek.elapsed().as_millis() >= 45 {
+                        self.last_scrub_seek = Instant::now();
+                        if let Some(player) = &mut self.embedded_player {
+                            let _ = player.seek_keyframes(s);
+                        }
+                    }
+                } else {
+                    self.seek_absolute(s);
+                }
             }
             PlayerEvent::SetVolume(v) => {
                 self.set_volume(v);
@@ -631,20 +741,87 @@ impl FunsyncApp {
                     self.set_status("Toys resumed.");
                 }
             }
+            PlayerEvent::ToggleMute => {
+                self.toggle_mute();
+            }
+            PlayerEvent::CycleAspectRatio => {
+                let next_ar = self.config.read().aspect_ratio.next();
+                self.config.write().aspect_ratio = next_ar;
+                let _ = self.config.write().save();
+                self.osd.show_toast("📐", next_ar.display_name(), Color32::WHITE);
+            }
+            PlayerEvent::ToggleQueueDrawer => {
+                self.show_queue_drawer = !self.show_queue_drawer;
+            }
             PlayerEvent::SwitchScript(script_path) => {
                 if let Some(ref vid_path) = self.worker.get_metrics().current_video_path {
-                    let _ = self.worker.set_active_primary_script(vid_path, &script_path);
-                    {
-                        let mut cfg = self.config.write();
-                        cfg.selected_scripts.insert(vid_path.clone(), script_path.clone());
-                        let _ = cfg.save();
-                    }
                     let s_name = script_path.file_name().unwrap_or_default().to_string_lossy();
-                    self.set_status(format!("Switched funscript to {s_name}"));
+                    match self.worker.set_active_primary_script(vid_path, &script_path) {
+                        Ok(()) => {
+                            {
+                                let mut cfg = self.config.write();
+                                cfg.selected_scripts.insert(vid_path.clone(), script_path.clone());
+                                let _ = cfg.save();
+                            }
+                            self.set_status(format!("Switched funscript to {s_name}"));
+                            self.osd.show_toast("⚡", &format!("Loaded {s_name}"), COLOR_CYAN);
+                        }
+                        Err(e) => {
+                            self.set_status(format!("Failed to load {s_name}: {e}"));
+                            self.osd.show_toast("⚠️", &format!("Script load error: {e}"), Color32::from_rgb(239, 68, 68));
+                        }
+                    }
                 }
             }
             PlayerEvent::SetScrubbing(scrub) => {
+                self.is_scrubbing = scrub;
                 self.worker.set_scrubbing(scrub);
+                if !scrub {
+                    // Exact seek on release
+                    let cur_pos = self.mpv.get_status().position_secs;
+                    if let Some(player) = &mut self.embedded_player {
+                        let _ = player.seek_exact(cur_pos);
+                    }
+                }
+            }
+            PlayerEvent::SetLoopA(pos) => {
+                self.worker.set_loop_a(pos);
+                log(LogSubsystem::SyncWorker, LogLevel::Info, format!("A-B Loop: Set A at {:.2}s", pos));
+                self.osd.show_toast("🔁", &format!("Loop A set: {:.1}s", pos), COLOR_CYAN);
+            }
+            PlayerEvent::SetLoopB(pos) => {
+                self.worker.set_loop_b(pos);
+                log(LogSubsystem::SyncWorker, LogLevel::Info, format!("A-B Loop: Set B at {:.2}s", pos));
+                self.osd.show_toast("🔁", &format!("Loop B set: {:.1}s", pos), COLOR_CYAN);
+            }
+            PlayerEvent::ClearLoop => {
+                self.worker.clear_loop();
+                log(LogSubsystem::SyncWorker, LogLevel::Info, "A-B Loop cleared".to_string());
+                self.osd.show_toast("🔁", "Loop Cleared", Color32::WHITE);
+            }
+            PlayerEvent::SetAudioTrack(id) => {
+                if let Some(player) = &mut self.embedded_player {
+                    let _ = player.set_audio_track(id);
+                    log(LogSubsystem::Mpv, LogLevel::Info, format!("Switched audio track to ID #{}", id));
+                    self.osd.show_toast("🔊", &format!("Audio Track #{}", id), COLOR_CYAN);
+                }
+            }
+            PlayerEvent::SetSubtitleTrack(id) => {
+                if let Some(player) = &mut self.embedded_player {
+                    let _ = player.set_subtitle_track(id);
+                    let label = if id <= 0 { "Subtitles Disabled".to_string() } else { format!("Subtitle Track #{}", id) };
+                    log(LogSubsystem::Mpv, LogLevel::Info, format!("Switched subtitle track to ID #{}", id));
+                    self.osd.show_toast("💬", &label, COLOR_CYAN);
+                }
+            }
+            PlayerEvent::AdjustSubtitleDelay(delta) => {
+                if let Some(player) = &mut self.embedded_player {
+                    let cur = player.get_subtitle_delay();
+                    let new_delay = (cur + delta).clamp(-60.0, 60.0);
+                    let _ = player.set_subtitle_delay(new_delay);
+                    log(LogSubsystem::Mpv, LogLevel::Info, format!("Adjusted subtitle delay to {:+.2}s", new_delay));
+                    self.osd.show_toast("💬", &format!("Sub Delay: {:+.2}s", new_delay), COLOR_CYAN);
+                }
             }
         }
     }
@@ -1136,6 +1313,97 @@ impl FunsyncApp {
         }
         self.ai_dialog_open = open;
     }
+
+    fn render_queue_drawer(&mut self, ctx: &egui::Context) {
+        if !self.show_queue_drawer || self.app_mode != AppMode::Player {
+            return;
+        }
+
+        let mut is_open = self.show_queue_drawer;
+        let mut switch_idx = None;
+        let mut remove_idx = None;
+
+        egui::Window::new("📑 Playback Queue")
+            .open(&mut is_open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(320.0)
+            .min_width(280.0)
+            .anchor(egui::Align2::LEFT_TOP, [16.0, 56.0])
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(Color32::from_rgba_unmultiplied(12, 16, 26, 245))
+                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(30, 45, 68)))
+                    .rounding(egui::Rounding::same(12.0))
+                    .inner_margin(12.0),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading(RichText::new(format!("Queue ({})", self.current_playlist.len())).size(14.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Clear").clicked() {
+                            self.current_playlist.clear();
+                            self.current_playlist_index = 0;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                if self.current_playlist.is_empty() {
+                    ui.label(RichText::new("Queue is empty").size(11.0).color(Color32::GRAY));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(480.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (idx, p) in self.current_playlist.iter().enumerate() {
+                                let is_current = idx == self.current_playlist_index;
+                                let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+
+                                ui.horizontal(|ui| {
+                                    let icon = if is_current { "▶ " } else { "   " };
+                                    let icon_col = if is_current { Color32::from_rgb(0, 240, 255) } else { Color32::GRAY };
+                                    ui.label(RichText::new(icon).color(icon_col).strong());
+
+                                    let label_col = if is_current { Color32::WHITE } else { Color32::from_rgb(180, 195, 215) };
+                                    if ui.selectable_label(is_current, RichText::new(name).size(12.0).color(label_col)).clicked() {
+                                        switch_idx = Some(idx);
+                                    }
+
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("×").on_hover_text("Remove from queue").clicked() {
+                                            remove_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                }
+            });
+
+        if let Some(idx) = switch_idx {
+            self.current_playlist_index = idx;
+            if let Some(target) = self.current_playlist.get(idx).cloned() {
+                let central_dir = self.config.read().ai_scripts_dir.clone();
+                if let Some(item) = MediaItem::from_video_path_with_central(&target, Some(&central_dir)) {
+                    self.play_media_item(&item);
+                }
+            }
+        }
+
+        if let Some(idx) = remove_idx {
+            if idx < self.current_playlist.len() {
+                self.current_playlist.remove(idx);
+                if self.current_playlist_index >= self.current_playlist.len() && !self.current_playlist.is_empty() {
+                    self.current_playlist_index = self.current_playlist.len() - 1;
+                }
+            }
+        }
+
+        self.show_queue_drawer = is_open;
+    }
 }
 
 impl eframe::App for FunsyncApp {
@@ -1244,6 +1512,14 @@ impl eframe::App for FunsyncApp {
             }
         }
 
+        // Poll async file picker results
+        while let Ok(file_path) = self.file_dialog_rx.try_recv() {
+            self.play_video_path(&file_path);
+            self.app_mode = AppMode::Player;
+            let name = file_path.file_name().unwrap_or_default().to_string_lossy();
+            self.osd.show_toast("📂", &format!("Opened {name}"), COLOR_CYAN);
+        }
+
         // Handle Drag and Drop media & funscripts
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
@@ -1252,10 +1528,10 @@ impl eframe::App for FunsyncApp {
 
             for d in dropped {
                 if let Some(p) = d.path {
-                    if let Some(ext) = p.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase()) {
-                        if ["mp4", "mkv", "webm", "avi", "mov", "m4v"].contains(&ext.as_str()) {
-                            videos.push(p);
-                        } else if ext == "funscript" {
+                    if crate::library::is_video_file(&p) {
+                        videos.push(p);
+                    } else if let Some(ext) = p.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase()) {
+                        if ext == "funscript" {
                             funscripts.push(p);
                         }
                     }
@@ -1339,6 +1615,8 @@ impl eframe::App for FunsyncApp {
             .show(ctx, |ui| {
                 match self.app_mode {
                     AppMode::Player => {
+                        let aspect_mode = self.config.read().aspect_ratio;
+                        let running_ai_video = self.ai_generator.get_running_video();
                         let events = PlayerView::render(
                             ctx,
                             ui,
@@ -1346,7 +1624,9 @@ impl eframe::App for FunsyncApp {
                             dur_secs,
                             self.volume,
                             self.last_volume_hud,
+                            self.watermark_hud,
                             self.is_fullscreen,
+                            aspect_mode,
                             &mut self.embedded_player,
                             self.gl.as_deref(),
                             &metrics,
@@ -1357,6 +1637,8 @@ impl eframe::App for FunsyncApp {
                             self.calibration_drawer_open,
                             self.picture_popover_open,
                             &mut self.osd,
+                            &self.thumbnails,
+                            running_ai_video.as_ref(),
                         );
                         for event in events {
                             self.handle_player_event(ctx, event);
@@ -1405,83 +1687,236 @@ impl eframe::App for FunsyncApp {
             }
         }
 
-        // Global Keyboard Shortcuts
-        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::F12)) {
-            self.show_debug_console = !self.show_debug_console;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
-            self.toggle_pause();
-            let p = self.worker.get_metrics().is_playing;
-            self.osd.show_toast(if p { "▶" } else { "⏸" }, if p { "Playing" } else { "Paused" }, COLOR_CYAN);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::F11)) {
-            self.toggle_fullscreen(ctx);
-            self.osd.show_toast("⛶", if self.is_fullscreen { "Fullscreen" } else { "Windowed" }, Color32::WHITE);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.calibration_drawer_open {
-                self.calibration_drawer_open = false;
-            } else if self.picture_popover_open {
-                self.picture_popover_open = false;
-            } else if self.ai_dialog_open {
-                self.ai_dialog_open = false;
-            } else if self.is_fullscreen {
+        // Global Keyboard Shortcuts (gated so typing in inputs never triggers player actions)
+        if !ctx.wants_keyboard_input() {
+            let ctrl_down = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
+
+            // Emergency Panic Stop: Shift+Escape or X
+            if ctx.input(|i| (i.modifiers.shift && i.key_pressed(egui::Key::Escape)) || i.key_pressed(egui::Key::X)) {
+                self.worker.toggle_panic();
+                let is_p = self.worker.is_panic();
+                self.osd.show_toast(
+                    if is_p { "🛑" } else { "▶" },
+                    if is_p { "EMERGENCY STOP ENGAGED — HARDWARE HALTED" } else { "Hardware Resumed" },
+                    if is_p { Color32::from_rgb(239, 68, 68) } else { Color32::from_rgb(74, 222, 128) },
+                );
+            }
+
+            // Ctrl+O: Native Open File
+            if ctrl_down && ctx.input(|i| i.key_pressed(egui::Key::O)) {
+                self.open_file_dialog_async(ctx);
+            }
+
+            // Space: Toggle Play/Pause
+            if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+                self.toggle_pause();
+                let p = self.worker.get_metrics().is_playing;
+                self.osd.show_toast(if p { "▶" } else { "⏸" }, if p { "Playing" } else { "Paused" }, COLOR_CYAN);
+            }
+
+            // F / F11: Fullscreen
+            if ctx.input(|i| i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::F11)) {
                 self.toggle_fullscreen(ctx);
-                self.osd.show_toast("⛶", "Windowed", Color32::WHITE);
-            } else if self.app_mode == AppMode::Player {
-                self.app_mode = AppMode::Library;
+                self.osd.show_toast("⛶", if self.is_fullscreen { "Fullscreen" } else { "Windowed" }, Color32::WHITE);
+            }
+
+            // Escape: Dismiss UI elements (drawers, queue, fullscreen, or return to library)
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape) && !i.modifiers.shift) {
+                if self.show_queue_drawer {
+                    self.show_queue_drawer = false;
+                } else if self.calibration_drawer_open {
+                    self.calibration_drawer_open = false;
+                } else if self.picture_popover_open {
+                    self.picture_popover_open = false;
+                } else if self.ai_dialog_open {
+                    self.ai_dialog_open = false;
+                } else if self.is_fullscreen {
+                    self.toggle_fullscreen(ctx);
+                    self.osd.show_toast("⛶", "Windowed", Color32::WHITE);
+                } else if self.app_mode == AppMode::Player {
+                    self.app_mode = AppMode::Library;
+                }
+            }
+
+            // Q: Toggle Queue Drawer
+            if ctx.input(|i| i.key_pressed(egui::Key::Q)) {
+                self.show_queue_drawer = !self.show_queue_drawer;
+            }
+
+            // A: Cycle Aspect Ratio Mode
+            if ctx.input(|i| i.key_pressed(egui::Key::A)) {
+                let next_ar = self.config.read().aspect_ratio.next();
+                self.config.write().aspect_ratio = next_ar;
+                let _ = self.config.write().save();
+                self.osd.show_toast("📐", next_ar.display_name(), Color32::WHITE);
+            }
+
+            // F12: Toggle In-App Diagnostics Log Console (F-25)
+            if ctx.input(|i| i.key_pressed(egui::Key::F12)) {
+                self.show_debug_console = !self.show_debug_console;
+            }
+
+            // A-B Loop Global Shortcuts
+            if ctx.input(|i| i.key_pressed(egui::Key::Backslash)) {
+                self.handle_player_event(ctx, PlayerEvent::ClearLoop);
+            }
+
+            // M: Toggle Mute
+            if ctx.input(|i| i.key_pressed(egui::Key::M)) {
+                self.toggle_mute();
+            }
+
+            // L: Switch view between Player and Library
+            if ctx.input(|i| i.key_pressed(egui::Key::L)) {
+                self.app_mode = match self.app_mode {
+                    AppMode::Player => AppMode::Library,
+                    AppMode::Library => AppMode::Player,
+                };
+            }
+
+            // Keymap Preset Seek & Volume Actions
+            let preset = self.config.read().keymap_preset;
+            match preset {
+                KeymapPreset::Default => {
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                        self.seek_relative(-5.0);
+                        self.osd.show_toast("⏪", "-5s Seek", Color32::from_rgb(56, 189, 248));
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                        self.seek_relative(5.0);
+                        self.osd.show_toast("⏩", "+5s Seek", Color32::from_rgb(56, 189, 248));
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                        self.adjust_volume(5.0);
+                        self.osd.show_toast("🔊", &format!("Volume {:.0}%", self.volume), Color32::WHITE);
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                        self.adjust_volume(-5.0);
+                        self.osd.show_toast("🔉", &format!("Volume {:.0}%", self.volume), Color32::WHITE);
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::OpenBracket)) {
+                        let cur = self.mpv.get_status().position_secs;
+                        self.handle_player_event(ctx, PlayerEvent::SetLoopA(cur));
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::CloseBracket)) {
+                        let cur = self.mpv.get_status().position_secs;
+                        self.handle_player_event(ctx, PlayerEvent::SetLoopB(cur));
+                    }
+                }
+                KeymapPreset::Mpv => {
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                        self.seek_relative(-5.0);
+                        self.osd.show_toast("⏪", "-5s Seek", Color32::from_rgb(56, 189, 248));
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                        self.seek_relative(5.0);
+                        self.osd.show_toast("⏩", "+5s Seek", Color32::from_rgb(56, 189, 248));
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                        self.seek_relative(60.0);
+                        self.osd.show_toast("⏩", "+60s Seek", Color32::from_rgb(56, 189, 248));
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                        self.seek_relative(-60.0);
+                        self.osd.show_toast("⏪", "-60s Seek", Color32::from_rgb(56, 189, 248));
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::Num9)) {
+                        self.adjust_volume(-5.0);
+                        self.osd.show_toast("🔉", &format!("Volume {:.0}%", self.volume), Color32::WHITE);
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
+                        self.adjust_volume(5.0);
+                        self.osd.show_toast("🔊", &format!("Volume {:.0}%", self.volume), Color32::WHITE);
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::OpenBracket)) {
+                        let cur_spd = self.mpv.get_status().speed;
+                        let new_spd = (cur_spd - 0.1).clamp(0.25, 2.5);
+                        self.set_speed(new_spd);
+                        self.osd.show_toast("⚡", &format!("Speed: {:.2}x", new_spd), Color32::WHITE);
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::CloseBracket)) {
+                        let cur_spd = self.mpv.get_status().speed;
+                        let new_spd = (cur_spd + 0.1).clamp(0.25, 2.5);
+                        self.set_speed(new_spd);
+                        self.osd.show_toast("⚡", &format!("Speed: {:.2}x", new_spd), Color32::WHITE);
+                    }
+                }
+                KeymapPreset::Vlc => {
+                    let ctrl_down = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
+                    let alt_down = ctx.input(|i| i.modifiers.alt);
+                    if ctrl_down && ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                        self.seek_relative(-60.0);
+                        self.osd.show_toast("⏪", "-60s Seek", Color32::from_rgb(56, 189, 248));
+                    } else if alt_down && ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                        self.seek_relative(-10.0);
+                        self.osd.show_toast("⏪", "-10s Seek", Color32::from_rgb(56, 189, 248));
+                    } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                        self.seek_relative(-3.0);
+                        self.osd.show_toast("⏪", "-3s Seek", Color32::from_rgb(56, 189, 248));
+                    }
+
+                    if ctrl_down && ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                        self.seek_relative(60.0);
+                        self.osd.show_toast("⏩", "+60s Seek", Color32::from_rgb(56, 189, 248));
+                    } else if alt_down && ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                        self.seek_relative(10.0);
+                        self.osd.show_toast("⏩", "+10s Seek", Color32::from_rgb(56, 189, 248));
+                    } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                        self.seek_relative(3.0);
+                        self.osd.show_toast("⏩", "+3s Seek", Color32::from_rgb(56, 189, 248));
+                    }
+
+                    if ctrl_down && ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                        self.adjust_volume(5.0);
+                        self.osd.show_toast("🔊", &format!("Volume {:.0}%", self.volume), Color32::WHITE);
+                    } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                        self.adjust_volume(5.0);
+                        self.osd.show_toast("🔊", &format!("Volume {:.0}%", self.volume), Color32::WHITE);
+                    }
+
+                    if ctrl_down && ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                        self.adjust_volume(-5.0);
+                        self.osd.show_toast("🔉", &format!("Volume {:.0}%", self.volume), Color32::WHITE);
+                    } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                        self.adjust_volume(-5.0);
+                        self.osd.show_toast("🔉", &format!("Volume {:.0}%", self.volume), Color32::WHITE);
+                    }
+                }
+            }
+
+            // Next / Prev track
+            if ctx.input(|i| i.key_pressed(egui::Key::N)) {
+                self.play_next();
+                self.osd.show_toast("⏭", "Next Video", Color32::WHITE);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::P)) {
+                self.play_prev();
+                self.osd.show_toast("⏮", "Previous Video", Color32::WHITE);
+            }
+
+            // Shuffle
+            if ctx.input(|i| i.key_pressed(egui::Key::S)) {
+                self.toggle_shuffle();
+            }
+
+            // Manual Sync Nudge Hotkeys: [ -10ms, ] +10ms (when in default/vlc preset)
+            if preset != KeymapPreset::Mpv {
+                if ctx.input(|i| i.key_pressed(egui::Key::OpenBracket)) {
+                    let mut cfg = self.config.write();
+                    cfg.global_offset_ms = (cfg.global_offset_ms - 10).clamp(-500, 500);
+                    let off = cfg.global_offset_ms;
+                    let _ = cfg.save();
+                    self.osd.show_toast("⚡", &format!("Sync Nudge: -10ms ({}ms total)", off), COLOR_CYAN);
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::CloseBracket)) {
+                    let mut cfg = self.config.write();
+                    cfg.global_offset_ms = (cfg.global_offset_ms + 10).clamp(-500, 500);
+                    let off = cfg.global_offset_ms;
+                    let _ = cfg.save();
+                    self.osd.show_toast("⚡", &format!("Sync Nudge: +10ms ({}ms total)", off), COLOR_CYAN);
+                }
             }
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::L)) {
-            self.app_mode = match self.app_mode {
-                AppMode::Player => AppMode::Library,
-                AppMode::Library => AppMode::Player,
-            };
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-            self.seek_relative(-5.0);
-            self.osd.show_toast("⏪", "-5s Seek", Color32::from_rgb(56, 189, 248));
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-            self.seek_relative(5.0);
-            self.osd.show_toast("⏩", "+5s Seek", Color32::from_rgb(56, 189, 248));
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-            self.adjust_volume(5.0);
-            self.osd.show_toast("🔊", &format!("Volume {:.0}%", self.volume), Color32::WHITE);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-            self.adjust_volume(-5.0);
-            self.osd.show_toast("🔉", &format!("Volume {:.0}%", self.volume), Color32::WHITE);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::N)) {
-            self.play_next();
-            self.osd.show_toast("⏭", "Next Video", Color32::WHITE);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::P)) {
-            self.play_prev();
-            self.osd.show_toast("⏮", "Previous Video", Color32::WHITE);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::S)) {
-            self.toggle_shuffle();
-        }
-
-        // Manual Sync Nudge Hotkeys: [ -10ms, ] +10ms
-        if ctx.input(|i| i.key_pressed(egui::Key::OpenBracket)) {
-            let mut cfg = self.config.write();
-            cfg.global_offset_ms = (cfg.global_offset_ms - 10).clamp(-500, 500);
-            let off = cfg.global_offset_ms;
-            let _ = cfg.save();
-            self.osd.show_toast("⚡", &format!("Sync Nudge: -10ms ({}ms total)", off), COLOR_CYAN);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::CloseBracket)) {
-            let mut cfg = self.config.write();
-            cfg.global_offset_ms = (cfg.global_offset_ms + 10).clamp(-500, 500);
-            let off = cfg.global_offset_ms;
-            let _ = cfg.save();
-            self.osd.show_toast("⚡", &format!("Sync Nudge: +10ms ({}ms total)", off), COLOR_CYAN);
-        }
-
 
         // Continuous AI generator UI updates if running
         if self.ai_generator.is_running() {
@@ -1500,8 +1935,20 @@ impl eframe::App for FunsyncApp {
             &mut self.embedded_player,
         );
 
+        self.render_queue_drawer(ctx);
+
         self.render_ai_generator_dialog(ctx);
 
         self.debug_console.render(ctx, &mut self.show_debug_console);
+
+        // Global OSD toast notifications across all modes (Player & Library)
+        // In Player mode, offset below top OSD bar so toasts never collide with controls or badges
+        let top_offset = if self.app_mode == AppMode::Player {
+            let top_margin = if self.is_fullscreen { 20.0 } else { 12.0 };
+            top_margin + 44.0 + 14.0
+        } else {
+            24.0
+        };
+        self.osd.render_toasts(ctx, ctx.screen_rect(), top_offset);
     }
 }
