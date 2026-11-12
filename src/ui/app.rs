@@ -6,11 +6,10 @@ use crate::library::{LibraryManager, MediaItem};
 use crate::mpv_controller::MpvController;
 use crate::sync_worker::SyncWorker;
 use crate::thumbnails::ThumbnailManager;
-use crate::ui::calibration_drawer::CalibrationDrawer;
+use crate::ui::calibration_drawer::{CalibrationDrawer, RightDrawerTab};
 use crate::ui::debug_console::{log, DebugConsoleState, LogLevel, LogSubsystem};
 use crate::ui::library_view::{LibraryEvent, LibraryView, LibraryViewState};
 use crate::ui::osd::OsdController;
-use crate::ui::picture_popover::PicturePopover;
 use crate::ui::player_view::{PlayerEvent, PlayerView};
 use crate::ui::theme::{COLOR_CANVAS, COLOR_CYAN};
 use eframe::egui::{self, Color32, Frame, RichText};
@@ -58,6 +57,7 @@ pub struct FunsyncApp {
     ai_dialog_preset: AiStylePreset,
     ai_dialog_params: AiJobParams,
     pub osd: OsdController,
+    pub right_drawer_tab: RightDrawerTab,
     pub show_debug_console: bool,
     pub debug_console: DebugConsoleState,
 }
@@ -132,6 +132,7 @@ impl FunsyncApp {
             ai_dialog_preset: AiStylePreset::Balanced,
             ai_dialog_params: AiJobParams::default(),
             osd: OsdController::new(),
+            right_drawer_tab: RightDrawerTab::Toys,
             show_debug_console: false,
             debug_console: DebugConsoleState::new(),
         }
@@ -469,10 +470,20 @@ impl FunsyncApp {
                 self.osd.show_toast("⚡", &format!("Speed: {:.2}x", spd), Color32::WHITE);
             }
             PlayerEvent::ToggleToysDrawer => {
-                self.calibration_drawer_open = !self.calibration_drawer_open;
+                if self.calibration_drawer_open && self.right_drawer_tab == RightDrawerTab::Toys {
+                    self.calibration_drawer_open = false;
+                } else {
+                    self.calibration_drawer_open = true;
+                    self.right_drawer_tab = RightDrawerTab::Toys;
+                }
             }
             PlayerEvent::TogglePicturePopover => {
-                self.picture_popover_open = !self.picture_popover_open;
+                if self.calibration_drawer_open && self.right_drawer_tab == RightDrawerTab::Shaders {
+                    self.calibration_drawer_open = false;
+                } else {
+                    self.calibration_drawer_open = true;
+                    self.right_drawer_tab = RightDrawerTab::Shaders;
+                }
             }
             PlayerEvent::OpenAiDialog(video_path) => {
                 self.open_ai_generator_dialog(video_path);
@@ -1233,16 +1244,11 @@ impl eframe::App for FunsyncApp {
         CalibrationDrawer::render(
             ctx,
             &mut self.calibration_drawer_open,
+            &mut self.right_drawer_tab,
             &self.intiface,
             &self.config,
             &self.worker,
             &metrics,
-        );
-
-        PicturePopover::render(
-            ctx,
-            &mut self.picture_popover_open,
-            &self.config,
             &mut self.embedded_player,
         );
 

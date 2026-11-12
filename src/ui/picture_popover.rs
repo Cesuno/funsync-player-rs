@@ -4,8 +4,10 @@ use egui::{Color32, Context, Frame, RichText, Rounding, Stroke};
 use parking_lot::RwLock;
 use std::sync::Arc;
 
+#[allow(dead_code)]
 pub struct PicturePopover;
 
+#[allow(dead_code)]
 impl PicturePopover {
     pub fn render(
         ctx: &Context,

@@ -1,11 +1,20 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, KeymapPreset, ThemePreset};
+use crate::embedded_player::EmbeddedPlayer;
 use crate::intiface::{ConnectionStatus, IntifaceClient};
 use crate::sync_worker::{LivePlaybackMetrics, SyncWorker};
-use crate::ui::theme::COLOR_TEXT_MUTED;
+use crate::ui::theme::{apply_theme, COLOR_TEXT_MUTED};
 use crate::vibration_mapper::{MotorConfig, VibrationMode};
-use egui::{Color32, Context, Frame, Id, RichText, Rounding, Stroke, Ui, Vec2};
+use egui::{Color32, Context, Frame, Id, Pos2, Rect, RichText, Rounding, Stroke, Ui, Vec2};
 use parking_lot::RwLock;
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RightDrawerTab {
+    #[default]
+    Toys,
+    Shaders,
+    Settings,
+}
 
 pub struct CalibrationDrawer;
 
@@ -13,10 +22,12 @@ impl CalibrationDrawer {
     pub fn render(
         ctx: &Context,
         open: &mut bool,
+        active_tab: &mut RightDrawerTab,
         intiface: &Arc<IntifaceClient>,
         config: &Arc<RwLock<AppConfig>>,
         worker: &Arc<SyncWorker>,
         metrics: &LivePlaybackMetrics,
+        embedded_player: &mut Option<EmbeddedPlayer>,
     ) {
         if !*open {
             return;
@@ -26,7 +37,7 @@ impl CalibrationDrawer {
         let mut close_drawer = false;
         let stat = intiface.get_state();
 
-        egui::Window::new("🎛️ Toy & Hardware Calibration")
+        egui::Window::new("⚡ Settings & Tuning")
             .open(&mut is_open)
             .collapsible(false)
             .resizable(true)
@@ -42,11 +53,38 @@ impl CalibrationDrawer {
                     .inner_margin(14.0),
             )
             .show(ctx, |ui| {
+                // Tab Header Navigation
+                ui.horizontal(|ui| {
+                    let toys_sel = *active_tab == RightDrawerTab::Toys;
+                    if ui.selectable_label(toys_sel, RichText::new("⚡ Toys").strong().size(12.0)).clicked() {
+                        *active_tab = RightDrawerTab::Toys;
+                    }
+                    let shaders_sel = *active_tab == RightDrawerTab::Shaders;
+                    if ui.selectable_label(shaders_sel, RichText::new("🎨 Shaders").strong().size(12.0)).clicked() {
+                        *active_tab = RightDrawerTab::Shaders;
+                    }
+                    let settings_sel = *active_tab == RightDrawerTab::Settings;
+                    if ui.selectable_label(settings_sel, RichText::new("⚙️ Settings").strong().size(12.0)).clicked() {
+                        *active_tab = RightDrawerTab::Settings;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(6.0);
+
                 egui::ScrollArea::vertical()
                     .max_height(ui.available_height().min(760.0))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // 1. Header: Intiface Connection & Scan
+                        match *active_tab {
+                            RightDrawerTab::Settings => {
+                                Self::render_settings_tab(ui, ctx, config);
+                            }
+                            RightDrawerTab::Shaders => {
+                                Self::render_shaders_tab(ui, config, embedded_player);
+                            }
+                            RightDrawerTab::Toys => {
+                                // 1. Header: Intiface Connection & Scan
                         ui.horizontal_wrapped(|ui| {
                             let (status_text, status_col) = match stat.status {
                                 ConnectionStatus::Connected => {
@@ -67,6 +105,16 @@ impl CalibrationDrawer {
                             let scan_label = if stat.is_scanning { "🔄 Scanning..." } else { "🔍 Scan" };
                             if ui.add_enabled(stat.connected && !stat.is_scanning, egui::Button::new(scan_label)).clicked() {
                                 intiface.start_scanning();
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Server URL:").size(11.5).color(Color32::from_rgb(148, 163, 184)));
+                            let mut cfg = config.write();
+                            let resp = ui.add_sized([220.0, 18.0], egui::TextEdit::singleline(&mut cfg.intiface_url));
+                            if resp.lost_focus() {
+                                let _ = cfg.save();
                             }
                         });
 
@@ -223,6 +271,13 @@ impl CalibrationDrawer {
                                                 if dev.supports_vibrate || dev.supports_scalar {
                                                     ui.label(RichText::new("[VIBRATE]").size(9.5).color(Color32::from_rgb(168, 85, 247)));
                                                 }
+                                                if dev.supports_battery {
+                                                    let batt_text = match dev.battery_level {
+                                                        Some(b) => format!("🔋 {:.0}%", b * 100.0),
+                                                        None => "🔋 --%".to_string(),
+                                                    };
+                                                    ui.label(RichText::new(batt_text).size(9.5).color(Color32::from_rgb(52, 211, 153)).strong());
+                                                }
 
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                     if ui.small_button("⚡ Buzz").clicked() {
@@ -265,7 +320,67 @@ impl CalibrationDrawer {
                         ui.separator();
                         ui.add_space(6.0);
 
-                        // 5. Motor Configurations
+                        // 5. Linear Actuator Stroke Limits
+                        ui.collapsing("📏 Linear Actuator Stroke Limits", |ui| {
+                            ui.label(
+                                RichText::new("Calibrate stroke floor and ceiling to prevent overextension on Handy / OSR2.")
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                            ui.add_space(4.0);
+
+                            let (mut l_min, mut l_max) = {
+                                let c = config.read();
+                                (c.linear_min * 100.0, c.linear_max * 100.0)
+                            };
+
+                            let mut changed = false;
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Stroke Floor (Min):").size(11.0));
+                                if ui.add(egui::Slider::new(&mut l_min, 0.0..=90.0).suffix("%")).changed() {
+                                    if l_min >= l_max {
+                                        l_max = (l_min + 5.0).min(100.0);
+                                    }
+                                    changed = true;
+                                }
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Stroke Ceiling (Max):").size(11.0));
+                                if ui.add(egui::Slider::new(&mut l_max, 10.0..=100.0).suffix("%")).changed() {
+                                    if l_max <= l_min {
+                                        l_min = (l_max - 5.0).max(0.0);
+                                    }
+                                    changed = true;
+                                }
+                            });
+
+                            if changed {
+                                let mut c = config.write();
+                                c.linear_min = (l_min / 100.0).clamp(0.0, 1.0);
+                                c.linear_max = (l_max / 100.0).clamp(0.0, 1.0);
+                                let _ = c.save();
+                            }
+
+                            // Live Stroke Position Gauge
+                            ui.add_space(4.0);
+                            let live_pos = metrics.edge_m1_power.clamp(0.0, 1.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("Live Stroke: {:.0}%", live_pos * 100.0)).size(10.5).color(Color32::from_rgb(0, 240, 255)));
+                                let bar_w = 140.0;
+                                let (gauge_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0), egui::Sense::hover());
+                                ui.painter().rect_filled(gauge_rect, 3.0, Color32::from_rgb(20, 28, 42));
+                                let fill_w = bar_w * live_pos;
+                                let fill_rect = Rect::from_min_max(gauge_rect.min, Pos2::new(gauge_rect.min.x + fill_w, gauge_rect.max.y));
+                                ui.painter().rect_filled(fill_rect, 3.0, Color32::from_rgb(0, 240, 255));
+                            });
+                        });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        // 6. Motor Configurations
                         let mut cfg = config.read().clone();
                         let mut changed = false;
 
@@ -395,18 +510,131 @@ impl CalibrationDrawer {
                             }
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("Close ✕").clicked() {
+                                if ui.button("Close ×").clicked() {
                                     close_drawer = true;
                                 }
                             });
                         });
-                    });
+                    }
+                }
             });
+        });
 
         if close_drawer {
             is_open = false;
         }
         *open = is_open;
+    }
+
+    fn render_shaders_tab(
+        ui: &mut Ui,
+        config: &Arc<RwLock<AppConfig>>,
+        embedded_player: &mut Option<EmbeddedPlayer>,
+    ) {
+        ui.heading(RichText::new("Video Picture & Shaders").size(14.0).strong());
+        ui.label(
+            RichText::new("Real-time GPU color correction & anti-banding filters.")
+                .size(11.0)
+                .color(Color32::from_rgb(148, 163, 184)),
+        );
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        let mut changed = false;
+        let (mut bright, mut contrast, mut gamma, mut sat, mut deband) = {
+            let cfg = config.read();
+            (
+                cfg.video_brightness,
+                cfg.video_contrast,
+                cfg.video_gamma,
+                cfg.video_saturation,
+                cfg.video_deband,
+            )
+        };
+
+        // Brightness
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Brightness:").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("{:+.0}", bright)).color(Color32::from_rgb(0, 240, 255)));
+            });
+        });
+        changed |= ui.add(egui::Slider::new(&mut bright, -50.0..=50.0).show_value(false)).changed();
+        ui.add_space(4.0);
+
+        // Contrast
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Contrast:").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("{:+.0}", contrast)).color(Color32::from_rgb(0, 240, 255)));
+            });
+        });
+        changed |= ui.add(egui::Slider::new(&mut contrast, -50.0..=50.0).show_value(false)).changed();
+        ui.add_space(4.0);
+
+        // Gamma
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Gamma (Shadows):").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("{:+.0}", gamma)).color(Color32::from_rgb(0, 240, 255)));
+            });
+        });
+        changed |= ui.add(egui::Slider::new(&mut gamma, -50.0..=50.0).show_value(false)).changed();
+        ui.add_space(4.0);
+
+        // Saturation
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Saturation:").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("{:+.0}", sat)).color(Color32::from_rgb(0, 240, 255)));
+            });
+        });
+        changed |= ui.add(egui::Slider::new(&mut sat, -50.0..=50.0).show_value(false)).changed();
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Deband filter
+        changed |= ui
+            .checkbox(&mut deband, RichText::new("✨ Anti-Banding Filter (Deband)").strong())
+            .on_hover_text("Removes color banding and compression artifacts in gradients and dark scenes")
+            .changed();
+
+        ui.add_space(10.0);
+
+        // Reset to Defaults
+        if ui
+            .button(RichText::new("↺ Reset Defaults").size(11.5))
+            .on_hover_text("Reset all picture tuning values to default 0 and deband on")
+            .clicked()
+        {
+            bright = 0.0;
+            contrast = 0.0;
+            gamma = 0.0;
+            sat = 0.0;
+            deband = true;
+            changed = true;
+        }
+
+        if changed {
+            {
+                let mut cfg = config.write();
+                cfg.video_brightness = bright;
+                cfg.video_contrast = contrast;
+                cfg.video_gamma = gamma;
+                cfg.video_saturation = sat;
+                cfg.video_deband = deband;
+                let _ = cfg.save();
+            }
+            if let Some(player) = embedded_player {
+                player.set_brightness(bright);
+                player.set_contrast(contrast);
+                player.set_gamma(gamma);
+                player.set_saturation(sat);
+                player.set_deband(deband);
+            }
+        }
     }
 
     fn render_motor_controls(
@@ -483,5 +711,135 @@ impl CalibrationDrawer {
         }
 
         changed
+    }
+
+    fn render_settings_tab(
+        ui: &mut Ui,
+        ctx: &Context,
+        config: &Arc<RwLock<AppConfig>>,
+    ) {
+        ui.heading(RichText::new("Application & Engine Settings").size(14.0).strong());
+        ui.label(
+            RichText::new("Customize themes, key bindings, linear hardware limits, and AI storage.")
+                .size(11.0)
+                .color(Color32::from_rgb(148, 163, 184)),
+        );
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        let mut changed = false;
+        let mut cfg = config.read().clone();
+
+        // 1. Theme Preset Selector (F-28)
+        ui.label(RichText::new("🎨 Visual Theme Preset:").strong().size(12.0));
+        egui::ComboBox::from_id_salt("settings_theme_preset")
+            .selected_text(cfg.theme_preset.display_name())
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                for preset in [
+                    ThemePreset::MidnightDark,
+                    ThemePreset::OledBlack,
+                    ThemePreset::HighContrast,
+                ] {
+                    if ui.selectable_value(&mut cfg.theme_preset, preset, preset.display_name()).clicked() {
+                        apply_theme(ctx, preset);
+                        changed = true;
+                    }
+                }
+            });
+        ui.add_space(8.0);
+
+        // 2. Keymap Preset Selector
+        ui.label(RichText::new("⌨️ Keymap Preset:").strong().size(12.0));
+        egui::ComboBox::from_id_salt("settings_keymap_preset")
+            .selected_text(cfg.keymap_preset.display_name())
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                for preset in [
+                    KeymapPreset::Default,
+                    KeymapPreset::Mpv,
+                    KeymapPreset::Vlc,
+                ] {
+                    if ui.selectable_value(&mut cfg.keymap_preset, preset, preset.display_name()).clicked() {
+                        cfg.keybindings = preset.get_keybindings();
+                        changed = true;
+                    }
+                }
+            });
+        ui.add_space(8.0);
+
+        // 3. UI Scale Slider
+        ui.label(RichText::new("🔍 UI Display Scale:").strong().size(12.0));
+        let scale_resp = ui.add(egui::Slider::new(&mut cfg.ui_scale, 0.80..=2.00).step_by(0.05).custom_formatter(|n, _| format!("{:.2}x", n)));
+        if scale_resp.changed() {
+            ctx.set_pixels_per_point(cfg.ui_scale);
+            changed = true;
+        }
+        ui.add_space(8.0);
+
+        // 4. Global Hardware Offset
+        ui.label(RichText::new("⏱️ Global Hardware Offset:").strong().size(12.0));
+        ui.label(RichText::new("Shifts toy dispatch timing relative to video playhead (in milliseconds).").size(10.5).color(COLOR_TEXT_MUTED));
+        ui.horizontal(|ui| {
+            if ui.small_button("-50ms").clicked() { cfg.global_offset_ms -= 50; changed = true; }
+            if ui.small_button("-10ms").clicked() { cfg.global_offset_ms -= 10; changed = true; }
+            if ui.small_button("+10ms").clicked() { cfg.global_offset_ms += 10; changed = true; }
+            if ui.small_button("+50ms").clicked() { cfg.global_offset_ms += 50; changed = true; }
+            if ui.small_button("Reset").clicked() { cfg.global_offset_ms = 0; changed = true; }
+        });
+        changed |= ui.add(egui::Slider::new(&mut cfg.global_offset_ms, -500..=500).text("ms")).changed();
+        ui.add_space(8.0);
+
+        // 5. Linear Actuator Physical Limits
+        ui.label(RichText::new("📏 Linear Actuator Bounds (The Handy / OSR2 / SR6):").strong().size(12.0));
+        ui.label(RichText::new("Constrains stroke range to prevent physical overextension or device slamming.").size(10.5).color(COLOR_TEXT_MUTED));
+        let mut min_val = cfg.linear_min;
+        let mut max_val = cfg.linear_max;
+        let min_resp = ui.add(egui::Slider::new(&mut min_val, 0.0..=0.95).text("Floor (Min stroke)").custom_formatter(|n, _| format!("{:.0}%", n * 100.0)));
+        let max_resp = ui.add(egui::Slider::new(&mut max_val, 0.05..=1.0).text("Ceiling (Max stroke)").custom_formatter(|n, _| format!("{:.0}%", n * 100.0)));
+        if min_resp.changed() || max_resp.changed() {
+            cfg.linear_min = min_val.min(max_val - 0.05);
+            cfg.linear_max = max_val.max(min_val + 0.05);
+            changed = true;
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // 6. Auto AI Funscript Generation
+        ui.label(RichText::new("✨ Auto AI Funscript Generation:").strong().size(12.0));
+        ui.label(RichText::new("When clicking on a video without a funscript, generate one in the background and hot-load it automatically once ready.").size(10.5).color(COLOR_TEXT_MUTED));
+        if ui.checkbox(&mut cfg.auto_ai_funscript, "Auto AI script generation on video click").changed() {
+            changed = true;
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // 7. External Engine Directories
+        ui.label(RichText::new("📁 Storage & Directories:").strong().size(12.0));
+        let cur_scripts_dir = cfg.ai_scripts_dir.clone();
+        ui.label(RichText::new("Central AI Funscript Directory:").size(11.0));
+        ui.label(RichText::new(format!("{}", cur_scripts_dir.to_string_lossy())).size(10.5).color(Color32::from_rgb(0, 229, 255)));
+        ui.horizontal(|ui| {
+            if ui.button("📁 Choose Folder...").clicked() {
+                if let Some(folder) = rfd::FileDialog::new().set_directory(&cur_scripts_dir).pick_folder() {
+                    cfg.ai_scripts_dir = folder;
+                    changed = true;
+                }
+            }
+            if ui.button("↺ Reset Default").clicked() {
+                cfg.ai_scripts_dir = crate::config::default_ai_scripts_dir();
+                changed = true;
+            }
+        });
+
+        if changed {
+            *config.write() = cfg.clone();
+            let _ = cfg.save();
+        }
     }
 }
