@@ -150,6 +150,24 @@ impl DebugConsoleState {
             .min_size(Vec2::new(450.0, 250.0))
             .resizable(true)
             .show(ctx, |ui| {
+                let logs = get_log_buffer().get_entries();
+                let q_lower = self.search_query.to_lowercase();
+                let mut filtered: Vec<_> = logs
+                    .iter()
+                    .filter(|e| {
+                        if let Some(sub) = self.filter_subsystem {
+                            if e.subsystem != sub {
+                                return false;
+                            }
+                        }
+                        if !q_lower.is_empty() {
+                            return e.message.to_lowercase().contains(&q_lower)
+                                || e.subsystem.display_name().to_lowercase().contains(&q_lower);
+                        }
+                        true
+                    })
+                    .collect();
+
                 // Header Bar: Subsystem filters, search, copy all, clear
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Filter:").strong());
@@ -176,25 +194,8 @@ impl DebugConsoleState {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("🗑 Clear").on_hover_text("Clear all logs").clicked() {
                             get_log_buffer().clear();
+                            filtered.clear();
                         }
-
-                        let logs = get_log_buffer().get_entries();
-                        let filtered: Vec<_> = logs
-                            .into_iter()
-                            .filter(|e| {
-                                if let Some(sub) = self.filter_subsystem {
-                                    if e.subsystem != sub {
-                                        return false;
-                                    }
-                                }
-                                if !self.search_query.is_empty() {
-                                    let q = self.search_query.to_lowercase();
-                                    return e.message.to_lowercase().contains(&q)
-                                        || e.subsystem.display_name().to_lowercase().contains(&q);
-                                }
-                                true
-                            })
-                            .collect();
 
                         if ui.button("📋 Copy All").on_hover_text("Copy filtered logs to clipboard").clicked() {
                             let text = filtered
@@ -211,38 +212,24 @@ impl DebugConsoleState {
 
                 ui.separator();
 
-                // Log Output Table
-                let logs = get_log_buffer().get_entries();
-                let filtered: Vec<_> = logs
-                    .into_iter()
-                    .filter(|e| {
-                        if let Some(sub) = self.filter_subsystem {
-                            if e.subsystem != sub {
-                                return false;
-                            }
-                        }
-                        if !self.search_query.is_empty() {
-                            let q = self.search_query.to_lowercase();
-                            return e.message.to_lowercase().contains(&q)
-                                || e.subsystem.display_name().to_lowercase().contains(&q);
-                        }
-                        true
-                    })
-                    .collect();
-
                 let scroll = ScrollArea::vertical()
                     .auto_shrink([false; 2])
                     .stick_to_bottom(self.auto_scroll);
 
-                scroll.show(ui, |ui| {
-                    if filtered.is_empty() {
+                if filtered.is_empty() {
+                    scroll.show(ui, |ui| {
                         ui.add_space(20.0);
                         ui.centered_and_justified(|ui| {
                             ui.label(RichText::new("No log entries match the current filter.").color(Color32::from_rgb(148, 163, 184)));
                         });
-                    } else {
-                        for e in filtered {
+                    });
+                } else {
+                    let row_height = 18.0_f32;
+                    scroll.show_rows(ui, row_height, filtered.len(), |ui, row_range| {
+                        for e in &filtered[row_range] {
                             ui.horizontal(|ui| {
+                                ui.set_min_height(row_height);
+                                ui.set_max_height(row_height);
                                 // Timestamp
                                 ui.label(RichText::new(&e.timestamp).monospace().size(11.0).color(Color32::from_rgb(100, 116, 139)));
 
@@ -254,12 +241,20 @@ impl DebugConsoleState {
                                 let lvl_col = e.level.color();
                                 ui.label(RichText::new(e.level.label()).monospace().size(11.0).color(lvl_col));
 
-                                // Message
-                                ui.label(RichText::new(&e.message).monospace().size(11.5).color(Color32::from_rgb(226, 232, 240)));
+                                // Message (single-line truncated so fixed-height virtualization never drifts)
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&e.message)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(226, 232, 240)),
+                                    )
+                                    .truncate(),
+                                );
                             });
                         }
-                    }
-                });
+                    });
+                }
             });
 
         *open = is_open;
