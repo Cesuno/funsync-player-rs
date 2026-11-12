@@ -123,7 +123,7 @@ impl FunsyncApp {
                     Some(player)
                 }
                 Err(e) => {
-                    eprintln!("⚠️ Failed to initialize embedded libmpv player: {e}");
+                    eprintln!("⚠ Failed to initialize embedded libmpv player: {e}");
                     None
                 }
             }
@@ -294,7 +294,7 @@ impl FunsyncApp {
 
         if !ai_dir.join("infer.py").exists() {
             self.osd.show_toast(
-                "⚠️",
+                "⚠",
                 "AI infer.py not found. Configure in Settings › AI Funscript.",
                 Color32::from_rgb(248, 113, 113),
             );
@@ -846,7 +846,7 @@ impl FunsyncApp {
                         }
                         Err(e) => {
                             self.set_status(format!("Failed to load {s_name}: {e}"));
-                            self.osd.show_toast("⚠️", &format!("Script load error: {e}"), Color32::from_rgb(239, 68, 68));
+                            self.osd.show_toast("⚠", &format!("Script load error: {e}"), Color32::from_rgb(239, 68, 68));
                         }
                     }
                 }
@@ -1454,7 +1454,7 @@ impl FunsyncApp {
                                     ui.label(RichText::new("Filename:").size(11.0).color(Color32::GRAY));
                                     ui.label(RichText::new(out_name).size(11.0).strong().color(Color32::WHITE));
                                     if file_exists {
-                                        ui.label(RichText::new("⚠️ Overwrites existing file").size(10.0).color(Color32::from_rgb(255, 180, 50)));
+                                        ui.label(RichText::new("⚠ Overwrites existing file").size(10.0).color(Color32::from_rgb(255, 180, 50)));
                                     }
                                 });
                             });
@@ -1482,7 +1482,7 @@ impl FunsyncApp {
                                 ui.add_space(4.0);
 
                                 // Collapsible advanced tuning
-                                ui.collapsing("⚙️ Advanced Tuning & Sliders", |ui| {
+                                ui.collapsing("⚙ Advanced Tuning & Sliders", |ui| {
                                     let mut changed = false;
                                     ui.label(RichText::new("Silence Noise Gate (Energy Threshold):").size(11.0).strong());
                                     changed |= ui.add(egui::Slider::new(&mut self.ai_dialog_params.silence_thresh, 0.01..=0.10).step_by(0.005).text("Floor")).changed();
@@ -1514,7 +1514,7 @@ impl FunsyncApp {
                             let engine_ok = ai_dir.join("infer.py").exists();
 
                             if !engine_ok {
-                                ui.colored_label(Color32::from_rgb(255, 100, 100), format!("⚠️ Engine script not found at {}. Check Settings › AI Funscript.", ai_dir.display()));
+                                ui.colored_label(Color32::from_rgb(255, 100, 100), format!("⚠ Engine script not found at {}. Check Settings › AI Funscript.", ai_dir.display()));
                             }
 
                             ui.horizontal(|ui| {
@@ -1824,7 +1824,7 @@ impl eframe::App for FunsyncApp {
                         format!("AI generation failed for {stem}: {message}"),
                     );
                     self.osd.show_toast(
-                        "⚠️",
+                        "⚠",
                         &format!("AI script failed for '{}'", stem),
                         Color32::from_rgb(248, 113, 113),
                     );
@@ -2038,7 +2038,7 @@ impl eframe::App for FunsyncApp {
                 self.worker.toggle_panic();
                 let is_p = self.worker.is_panic();
                 self.osd.show_toast(
-                    if is_p { "🛑" } else { "▶" },
+                    if is_p { "⛔" } else { "▶" },
                     if is_p { "EMERGENCY STOP ENGAGED — HARDWARE HALTED" } else { "Hardware Resumed" },
                     if is_p { Color32::from_rgb(239, 68, 68) } else { Color32::from_rgb(74, 222, 128) },
                 );

@@ -774,7 +774,7 @@ impl SyncWorker {
                 }
             });
         } else {
-            eprintln!("⚠️ [Test Pulse] No device connected in Intiface! Please scan and connect a device.");
+            eprintln!("⚠ [Test Pulse] No device connected in Intiface! Please scan and connect a device.");
         }
     }
 

@@ -144,7 +144,7 @@ impl DebugConsoleState {
         }
 
         let mut is_open = *open;
-        egui::Window::new("🛠️ Diagnostics & Telemetry Log Console (F12)")
+        egui::Window::new("🛠 Diagnostics & Telemetry Log Console (F12)")
             .open(&mut is_open)
             .default_size(Vec2::new(760.0, 420.0))
             .min_size(Vec2::new(450.0, 250.0))

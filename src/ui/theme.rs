@@ -221,4 +221,77 @@ mod tests {
         assert_eq!(hi_con.border_width, 1.8);
         assert_eq!(hi_con.text_primary, Color32::WHITE);
     }
+
+    /// Regression guard: every non-ASCII character used in Rust source strings
+    /// must exist in `egui`'s bundled default fonts (both Proportional and Monospace)
+    /// and must never include variation selectors (`U+FE0E`/`U+FE0F`) or ZWJ (`U+200D`),
+    /// which `epaint` renders as tofu boxes (`□`) or uncombined pairs.
+    #[test]
+    fn test_audit_all_source_non_ascii_glyphs() {
+        let fonts = egui::epaint::text::Fonts::new(
+            1.0,
+            2048,
+            egui::FontDefinitions::default(),
+        );
+        let prop = egui::FontId::proportional(14.0);
+        let mono = egui::FontId::monospace(14.0);
+
+        let mut missing = Vec::new();
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src_dir];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let content = std::fs::read_to_string(&path).unwrap();
+                    for (line_idx, line) in content.lines().enumerate() {
+                        if line.trim_start().starts_with("//") {
+                            continue;
+                        }
+                        for ch in line.chars() {
+                            if !ch.is_ascii() {
+                                let forbidden_combiner =
+                                    matches!(ch, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}');
+                                let ok_p = !forbidden_combiner && fonts.has_glyph(&prop, ch);
+                                let ok_m = !forbidden_combiner && fonts.has_glyph(&mono, ch);
+                                if !ok_p || !ok_m {
+                                    missing.push((
+                                        ch,
+                                        ch as u32,
+                                        ok_p,
+                                        ok_m,
+                                        format!("{}:{}", path.display(), line_idx + 1),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let mut by_char: std::collections::BTreeMap<u32, (char, bool, bool, Vec<String>)> =
+                std::collections::BTreeMap::new();
+            for (ch, code, ok_p, ok_m, loc) in &missing {
+                by_char
+                    .entry(*code)
+                    .or_insert_with(|| (*ch, *ok_p, *ok_m, Vec::new()))
+                    .3
+                    .push(loc.clone());
+            }
+            for (code, (ch, ok_p, ok_m, locs)) in &by_char {
+                eprintln!(
+                    "MISSING U+{:04X} ({:?}) prop={} mono={} count={} first={}",
+                    code, ch, ok_p, ok_m, locs.len(), locs[0]
+                );
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "Found {} unsupported non-ASCII glyph occurrences in src/",
+            missing.len()
+        );
+    }
 }

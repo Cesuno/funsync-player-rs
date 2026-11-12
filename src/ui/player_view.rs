@@ -64,7 +64,7 @@ fn top_bar_dropdown_button(
     let stroke = Stroke::new(1.0_f32, if is_open { Color32::from_rgb(0, 240, 255) } else { Color32::from_white_alpha(25) });
 
     let btn = egui::Button::new(
-        RichText::new(format!("{} ▾", label)).color(color).size(11.0).strong()
+        RichText::new(format!("{} 🔻", label)).color(color).size(11.0).strong()
     )
     .fill(bg)
     .stroke(stroke)
@@ -653,11 +653,11 @@ impl PlayerView {
                                     Some(p) => format!(" • {}ms", p),
                                     None => String::new(),
                                 };
-                                (format!("🟢 Synced{}", ping), Color32::from_rgb(52, 211, 153), Color32::from_rgb(6, 78, 59))
+                                (format!("• Synced{}", ping), Color32::from_rgb(52, 211, 153), Color32::from_rgb(6, 78, 59))
                             }
-                            ConnectionStatus::Connecting => ("🟡 Connecting...".to_string(), Color32::from_rgb(250, 204, 21), Color32::from_rgb(113, 63, 18)),
-                            ConnectionStatus::Reconnecting => ("🟠 Reconnecting...".to_string(), Color32::from_rgb(251, 146, 60), Color32::from_rgb(124, 45, 18)),
-                            ConnectionStatus::Disconnected => ("🔴 Offline".to_string(), Color32::from_rgb(248, 113, 113), Color32::from_rgb(127, 29, 29)),
+                            ConnectionStatus::Connecting => ("• Connecting...".to_string(), Color32::from_rgb(250, 204, 21), Color32::from_rgb(113, 63, 18)),
+                            ConnectionStatus::Reconnecting => ("• Reconnecting...".to_string(), Color32::from_rgb(251, 146, 60), Color32::from_rgb(124, 45, 18)),
+                            ConnectionStatus::Disconnected => ("• Offline".to_string(), Color32::from_rgb(248, 113, 113), Color32::from_rgb(127, 29, 29)),
                         };
 
                         let pill_btn = egui::Button::new(

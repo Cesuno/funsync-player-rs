@@ -761,7 +761,7 @@ fn render_expanded_sidebar(
 
                     let commit_playlist =
                         edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.small_button("✓").clicked() || commit_playlist)
+                    if (ui.small_button("✔").clicked() || commit_playlist)
                         && !state.new_playlist_name.trim().is_empty()
                     {
                         let name = state.new_playlist_name.trim().to_string();
@@ -1062,7 +1062,7 @@ fn render_header_toolbar(
                 );
                 let enter_hit =
                     edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.small_button("✓ Go").clicked() || enter_hit)
+                if (ui.small_button("✔ Go").clicked() || enter_hit)
                     && !state.path_edit_buf.trim().is_empty()
                 {
                     let target = PathBuf::from(state.path_edit_buf.trim());
@@ -1525,7 +1525,7 @@ fn render_breadcrumbs(
 
         ui.add_space(4.0);
         let edit_btn = egui::Button::new(
-            RichText::new("✎").size(11.0).color(Color32::from_rgb(160, 185, 215)),
+            RichText::new("✏").size(11.0).color(Color32::from_rgb(160, 185, 215)),
         )
         .fill(Color32::from_rgb(20, 26, 40))
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 46, 68)))
@@ -1746,7 +1746,7 @@ fn render_folders_list(
         ui.painter().text(
             open_btn_pos,
             Align2::RIGHT_CENTER,
-            "➔",
+            "➡",
             FontId::proportional(13.0),
             COLOR_CYAN,
         );
@@ -2532,7 +2532,7 @@ fn render_error_state(
             .inner_margin(Margin::symmetric(32.0, 24.0))
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("⚠️").size(40.0));
+                    ui.label(RichText::new("⚠").size(40.0));
                     ui.add_space(8.0);
                     ui.heading(
                         RichText::new("Could Not Open Directory")

@@ -97,11 +97,11 @@ impl CalibrationDrawer {
                                         (Some(p), None) => format!(" (RTT: {}ms)", p),
                                         _ => String::new(),
                                     };
-                                    (format!("● Connected{}", ping_info), Color32::from_rgb(74, 222, 128))
+                                    (format!("• Connected{}", ping_info), Color32::from_rgb(74, 222, 128))
                                 }
-                                ConnectionStatus::Connecting => ("● Connecting...".to_string(), Color32::from_rgb(250, 204, 21)),
-                                ConnectionStatus::Reconnecting => ("● Reconnecting...".to_string(), Color32::from_rgb(251, 146, 60)),
-                                ConnectionStatus::Disconnected => ("● Offline".to_string(), Color32::from_rgb(248, 113, 113)),
+                                ConnectionStatus::Connecting => ("• Connecting...".to_string(), Color32::from_rgb(250, 204, 21)),
+                                ConnectionStatus::Reconnecting => ("• Reconnecting...".to_string(), Color32::from_rgb(251, 146, 60)),
+                                ConnectionStatus::Disconnected => ("• Offline".to_string(), Color32::from_rgb(248, 113, 113)),
                             };
                             ui.label(RichText::new(status_text).color(status_col).strong());
 
@@ -375,7 +375,7 @@ impl CalibrationDrawer {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("🛑 STOP ALL TOYS")
+                                        RichText::new("⛔ STOP ALL TOYS")
                                             .color(Color32::WHITE)
                                             .strong(),
                                     )
