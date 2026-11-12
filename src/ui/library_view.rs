@@ -15,6 +15,8 @@ use egui::{
     Rounding, Sense, Stroke, Ui, Vec2,
 };
 use parking_lot::RwLock;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -53,6 +55,7 @@ pub enum LibraryEvent {
     UnpinFolder(PathBuf),
     SetShowHidden(bool),
     OpenSettings,
+    GenerateMissingAiScripts(Vec<PathBuf>),
 }
 
 pub struct LibraryViewState {
@@ -63,7 +66,10 @@ pub struct LibraryViewState {
     pub show_new_collection_input: bool,
     pub hovered_video: Option<(PathBuf, Instant)>,
     pub editing_path: bool,
+    pub focus_path_input: bool,
     pub path_edit_buf: String,
+    pub cached_filter_key: Option<u64>,
+    pub cached_filtered_items: Vec<MediaItem>,
 }
 
 impl Default for LibraryViewState {
@@ -76,7 +82,10 @@ impl Default for LibraryViewState {
             show_new_collection_input: false,
             hovered_video: None,
             editing_path: false,
+            focus_path_input: false,
             path_edit_buf: String::new(),
+            cached_filter_key: None,
+            cached_filtered_items: Vec::new(),
         }
     }
 }
@@ -177,6 +186,16 @@ impl LibraryView {
                 bottom: 8.0,
             })
             .show(ui, |ui| {
+                if ctx.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::L))
+                    && !*filter_only_favorites
+                    && selected_playlist.is_none()
+                    && selected_collection.is_none()
+                {
+                    state.path_edit_buf = lib_state.current_dir.to_string_lossy().to_string();
+                    state.editing_path = true;
+                    state.focus_path_input = true;
+                }
+
                 let active_folders = get_filtered_folders(
                     &lib_state,
                     search_query,
@@ -184,7 +203,9 @@ impl LibraryView {
                     selected_playlist,
                     selected_collection,
                 );
-                let active_items = get_filtered_items(
+                let active_items = get_filtered_items_cached(
+                    library,
+                    state,
                     &lib_state,
                     &cfg,
                     search_query,
@@ -860,9 +881,11 @@ fn render_expanded_sidebar(
                         .on_hover_text(recent.to_string_lossy())
                         .clicked()
                     {
-                        if let Some(item) =
-                            MediaItem::from_video_path_with_central(recent, Some(&cfg.ai_scripts_dir))
-                        {
+                        if let Some(item) = MediaItem::from_video_path_nonblocking(
+                            recent,
+                            Some(&cfg.ai_scripts_dir),
+                            None,
+                        ) {
                             events.push(LibraryEvent::PlayItem(item));
                         }
                     }
@@ -1055,11 +1078,20 @@ fn render_header_toolbar(
         } else if state.editing_path {
             ui.horizontal(|ui| {
                 let edit_w = (ui.available_width() - 250.0).max(180.0);
+                let path_id = ui.id().with("library_path_edit_input");
                 let edit_resp = ui.add(
                     egui::TextEdit::singleline(&mut state.path_edit_buf)
+                        .id(path_id)
                         .hint_text("Enter directory path...")
                         .desired_width(edit_w),
                 );
+                if state.focus_path_input {
+                    edit_resp.request_focus();
+                    state.focus_path_input = false;
+                }
+                if edit_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    state.editing_path = false;
+                }
                 let enter_hit =
                     edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (ui.small_button("✔ Go").clicked() || enter_hit)
@@ -1295,6 +1327,45 @@ fn render_header_toolbar(
             Color32::from_rgb(18, 24, 38),
             Color32::from_rgb(160, 180, 205),
         );
+
+        if lib_state.is_scanning {
+            badge_pill(
+                ui,
+                "⏱ Scanning...",
+                Color32::from_rgba_unmultiplied(0, 240, 255, 25),
+                COLOR_CYAN,
+            );
+        }
+
+        let unscripted: Vec<PathBuf> = active_items
+            .iter()
+            .filter(|i| {
+                i.primary_funscript.is_none()
+                    && i.edge_funscript.is_none()
+                    && i.gush_funscript.is_none()
+            })
+            .map(|i| i.video_path.clone())
+            .collect();
+        if !unscripted.is_empty() {
+            let batch_btn = egui::Button::new(
+                RichText::new(format!("✨ AI Missing ({})", unscripted.len()))
+                    .size(11.0)
+                    .color(COLOR_CYAN),
+            )
+            .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 14))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(0, 240, 255, 55),
+            ))
+            .rounding(Rounding::same(6.0));
+            if ui
+                .add_sized([0.0, 26.0], batch_btn)
+                .on_hover_text("Queue AI funscript generation for all unscripted media in this view")
+                .clicked()
+            {
+                events.push(LibraryEvent::GenerateMissingAiScripts(unscripted));
+            }
+        }
     });
 }
 
@@ -1538,6 +1609,7 @@ fn render_breadcrumbs(
         {
             state.path_edit_buf = cur_dir.to_string_lossy().to_string();
             state.editing_path = true;
+            state.focus_path_input = true;
         }
     });
 }
@@ -1818,10 +1890,23 @@ fn render_grid(
 
                 let img_height = (inner_card_width * 9.0 / 16.0).round();
                 let card_height = img_height + 76.0;
+                let row_stride = card_height + spacing;
+                let total_rows = items.chunks(cols).len();
+
+                let start_y = ui.cursor().min.y;
+                let clip = ui.clip_rect();
+                let first_row = (((clip.min.y - start_y) / row_stride).floor().max(0.0) as usize)
+                    .saturating_sub(1);
+                let last_row = ((((clip.max.y - start_y) / row_stride).ceil().max(0.0) as usize) + 1)
+                    .min(total_rows);
+
+                if first_row > 0 {
+                    ui.allocate_space(Vec2::new(1.0, first_row as f32 * row_stride));
+                }
 
                 let mut any_card_hovered = false;
 
-                for chunk in items.chunks(cols) {
+                for chunk in items.chunks(cols).skip(first_row).take(last_row.saturating_sub(first_row)) {
                     ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.x = spacing;
                         for item in chunk {
@@ -1848,6 +1933,11 @@ fn render_grid(
                         }
                     });
                     ui.add_space(spacing);
+                }
+
+                if last_row < total_rows {
+                    let rem_rows = total_rows - last_row;
+                    ui.allocate_space(Vec2::new(1.0, rem_rows as f32 * row_stride));
                 }
 
                 if !any_card_hovered {
@@ -1941,25 +2031,32 @@ fn render_grid_card(
         std::time::Duration::ZERO
     };
 
-    let tex = if is_this_hovered && hover_elapsed.as_millis() > 100 {
-        thumbnails.get_hover_texture(ctx, &item.video_path, hover_elapsed)
+    let tex_uv = if is_this_hovered && hover_elapsed.as_millis() > 100 {
+        thumbnails.get_hover_texture_uv(ctx, &item.video_path, hover_elapsed)
     } else {
-        thumbnails.get_poster_texture(ctx, &item.video_path)
+        thumbnails
+            .get_poster_texture(ctx, &item.video_path)
+            .map(|t| (t, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))))
     };
 
-    if let Some(texture) = tex {
+    if let Some((texture, uv_rect)) = tex_uv {
         ui.painter().image(
             texture.id(),
             poster_rect,
-            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            uv_rect,
             Color32::WHITE,
         );
     } else {
         ui.painter().rect_filled(poster_rect, 4.0, Color32::from_rgb(22, 28, 42));
+        let placeholder_icon = if crate::library::is_audio_file(&item.video_path) {
+            "🔊"
+        } else {
+            "🎬"
+        };
         ui.painter().text(
             poster_rect.center(),
             Align2::CENTER_CENTER,
-            "🎬",
+            placeholder_icon,
             FontId::proportional(22.0),
             Color32::from_rgb(80, 95, 120),
         );
@@ -2254,7 +2351,30 @@ fn render_list(
                 ui.add_space(4.0);
             }
 
-            for (i, item) in items.iter().enumerate() {
+            let row_h = 66.0_f32;
+            let spacing = 4.0_f32;
+            let row_stride = row_h + spacing;
+            let start_y = ui.cursor().min.y;
+            let clip = ui.clip_rect();
+            let total_items = items.len();
+            let first_idx = (((clip.min.y - start_y) / row_stride).floor().max(0.0) as usize)
+                .saturating_sub(2);
+            let last_idx = ((((clip.max.y - start_y) / row_stride).ceil().max(0.0) as usize) + 2)
+                .min(total_items);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                if first_idx > 0 {
+                    ui.allocate_space(Vec2::new(1.0, first_idx as f32 * row_stride));
+                }
+
+                for (i, item) in items
+                    .iter()
+                    .enumerate()
+                    .skip(first_idx)
+                    .take(last_idx.saturating_sub(first_idx))
+                {
                 thumbnails.ensure_thumbnails(ctx, &item.video_path, item.duration_secs);
 
                 let is_this_hovered = state.hovered_video.as_ref().map(|(p, _)| p == &item.video_path).unwrap_or(false);
@@ -2277,6 +2397,8 @@ fn render_list(
                     .rounding(Rounding::same(8.0))
                     .inner_margin(Margin::symmetric(10.0, 7.0))
                     .show(ui, |ui| {
+                        ui.set_min_height(52.0);
+                        ui.set_max_height(52.0);
                         ui.horizontal(|ui| {
                             // 16:9 Thumbnail (92x52)
                             let img_size = Vec2::new(92.0, 52.0);
@@ -2305,21 +2427,32 @@ fn render_list(
                                 std::time::Duration::ZERO
                             };
 
-                            let tex = if is_hovered && hover_elapsed.as_millis() > 100 {
-                                thumbnails.get_hover_texture(ctx, &item.video_path, hover_elapsed)
+                            let tex_uv = if is_hovered && hover_elapsed.as_millis() > 100 {
+                                thumbnails.get_hover_texture_uv(ctx, &item.video_path, hover_elapsed)
                             } else {
-                                thumbnails.get_poster_texture(ctx, &item.video_path)
+                                thumbnails
+                                    .get_poster_texture(ctx, &item.video_path)
+                                    .map(|t| (t, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))))
                             };
 
-                            if let Some(texture) = tex {
+                            if let Some((texture, uv_rect)) = tex_uv {
                                 ui.painter().image(
                                     texture.id(),
                                     rect,
-                                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                                    uv_rect,
                                     Color32::WHITE,
                                 );
                             } else {
                                 ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(22, 28, 42));
+                                if crate::library::is_audio_file(&item.video_path) {
+                                    ui.painter().text(
+                                        rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        "🔊",
+                                        FontId::proportional(16.0),
+                                        Color32::from_rgb(120, 155, 195),
+                                    );
+                                }
                             }
 
                             // Duration pill in thumbnail corner
@@ -2509,8 +2642,14 @@ fn render_list(
                             });
                         });
                     });
-                ui.add_space(4.0);
-            }
+                    ui.add_space(spacing);
+                }
+
+                if last_idx < total_items {
+                    let rem = total_items - last_idx;
+                    ui.allocate_space(Vec2::new(1.0, rem as f32 * row_stride));
+                }
+            });
         }
     });
 }
@@ -2829,7 +2968,10 @@ fn get_filtered_folders(
     folders
 }
 
-fn get_filtered_items(
+#[allow(clippy::too_many_arguments)]
+fn get_filtered_items_cached(
+    library: &Arc<LibraryManager>,
+    state: &mut LibraryViewState,
     lib_state: &LibraryState,
     cfg: &AppConfig,
     query: &str,
@@ -2838,21 +2980,42 @@ fn get_filtered_items(
     selected_playlist: &Option<String>,
     selected_collection: &Option<String>,
 ) -> Vec<MediaItem> {
+    let mut hasher = DefaultHasher::new();
+    lib_state.revision.hash(&mut hasher);
+    query.hash(&mut hasher);
+    filter_scripts.hash(&mut hasher);
+    filter_favs.hash(&mut hasher);
+    selected_playlist.hash(&mut hasher);
+    selected_collection.hash(&mut hasher);
+    std::mem::discriminant(&cfg.sort_by).hash(&mut hasher);
+    cfg.ai_scripts_dir.hash(&mut hasher);
+    if filter_favs {
+        let mut sorted_favs: Vec<&PathBuf> = cfg.favorites.iter().collect();
+        sorted_favs.sort();
+        sorted_favs.hash(&mut hasher);
+    }
+    if let Some(ref pl) = selected_playlist {
+        cfg.playlists.get(pl).hash(&mut hasher);
+    }
+    let key = hasher.finish();
+
+    if state.cached_filter_key == Some(key) {
+        return state.cached_filtered_items.clone();
+    }
+
     let q = query.to_lowercase();
 
     let base_items: Vec<MediaItem> = if filter_favs {
         cfg.favorites
             .iter()
-            .filter_map(|p| MediaItem::from_video_path_with_central(p, Some(&cfg.ai_scripts_dir)))
+            .filter_map(|p| library.resolve_media_item_cached(p))
             .collect()
     } else if let Some(ref pl) = selected_playlist {
         cfg.playlists
             .get(pl)
             .map(|list| {
                 list.iter()
-                    .filter_map(|p| {
-                        MediaItem::from_video_path_with_central(p, Some(&cfg.ai_scripts_dir))
-                    })
+                    .filter_map(|p| library.resolve_media_item_cached(p))
                     .collect()
             })
             .unwrap_or_default()
@@ -2875,6 +3038,8 @@ fn get_filtered_items(
         .collect();
 
     LibraryManager::sort_items(&mut filtered, cfg.sort_by);
+    state.cached_filter_key = Some(key);
+    state.cached_filtered_items = filtered.clone();
     filtered
 }
 
