@@ -115,6 +115,10 @@ pub struct AppConfig {
     pub a_b_loop: Option<(f64, f64)>,
     #[serde(default)]
     pub show_hidden_files: bool,
+    #[serde(default = "default_linear_min")]
+    pub linear_min: f64,
+    #[serde(default = "default_linear_max")]
+    pub linear_max: f64,
     #[serde(default)]
     pub theme_preset: ThemePreset,
 }
@@ -135,6 +139,14 @@ impl ThemePreset {
             Self::HighContrast => "High Contrast (WCAG AAA)",
         }
     }
+}
+
+fn default_linear_min() -> f64 {
+    0.0
+}
+
+fn default_linear_max() -> f64 {
+    1.0
 }
 
 fn default_ui_scale() -> f32 {
@@ -232,6 +244,8 @@ impl Default for AppConfig {
             keybindings: default_keybindings(),
             a_b_loop: None,
             show_hidden_files: false,
+            linear_min: 0.0,
+            linear_max: 1.0,
             theme_preset: ThemePreset::default(),
         }
     }

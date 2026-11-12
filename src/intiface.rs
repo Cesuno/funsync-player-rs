@@ -57,6 +57,8 @@ pub struct DiscoveredDevice {
     pub supports_vibrate: bool,
     pub supports_linear: bool,
     pub supports_rotate: bool,
+    pub supports_battery: bool,
+    pub battery_level: Option<f32>,
     pub enabled: bool,
     pub latency_offset_ms: i64,
 }
@@ -417,6 +419,19 @@ impl IntifaceClient {
                         }
                     } else if obj.get("ScanningFinished").is_some() {
                         state.write().is_scanning = false;
+                    } else if let Some(reading) = obj.get("SensorReading") {
+                        if let Some(idx) = reading.get("DeviceIndex").and_then(|i| i.as_u64()) {
+                            let s_type = reading.get("SensorType").and_then(|t| t.as_str()).unwrap_or("");
+                            if s_type.eq_ignore_ascii_case("battery") {
+                                if let Some(data) = reading.get("Data").and_then(|d| d.as_array()).and_then(|a| a.first()).and_then(|v| v.as_f64()) {
+                                    let mut s = state.write();
+                                    if let Some(dev) = s.devices.iter_mut().find(|d| d.index == idx as u32) {
+                                        let level = if data > 1.0 { (data / 100.0) as f32 } else { data as f32 };
+                                        dev.battery_level = Some(level.clamp(0.0, 1.0));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -433,6 +448,19 @@ impl IntifaceClient {
         let supports_vibrate = msgs.and_then(|m| m.get("VibrateCmd")).is_some();
         let supports_linear = msgs.and_then(|m| m.get("LinearCmd")).is_some();
         let supports_rotate = msgs.and_then(|m| m.get("RotateCmd")).is_some();
+        let supports_battery = msgs
+            .and_then(|m| m.get("SensorReadCmd"))
+            .map_or(false, |s| {
+                if let Some(arr) = s.as_array() {
+                    arr.iter().any(|item| {
+                        item.get("SensorType")
+                            .and_then(|t| t.as_str())
+                            .map_or(false, |t| t.eq_ignore_ascii_case("battery"))
+                    })
+                } else {
+                    false
+                }
+            });
 
         let mut actuators = 1;
         if let Some(scalar_arr) = msgs.and_then(|m| m.get("ScalarCmd")).and_then(|s| s.as_array()) {
@@ -452,6 +480,8 @@ impl IntifaceClient {
             supports_vibrate,
             supports_linear,
             supports_rotate,
+            supports_battery,
+            battery_level: None,
             enabled: true,
             latency_offset_ms: 0,
         }
@@ -546,6 +576,29 @@ impl IntifaceClient {
         if let Some(d) = s.devices.iter_mut().find(|d| d.index == device_idx) {
             d.latency_offset_ms = offset_ms;
         }
+    }
+
+    pub fn get_device_latency_offset(&self, device_idx: u32) -> i64 {
+        let s = self.state.read();
+        s.devices
+            .iter()
+            .find(|d| d.index == device_idx)
+            .map(|d| d.latency_offset_ms)
+            .unwrap_or(0)
+    }
+
+    #[allow(dead_code)]
+    pub fn poll_battery(&self, device_idx: u32) {
+        let msg_id = self.msg_id.fetch_add(1, Ordering::Relaxed);
+        let cmd = json!([{
+            "SensorReadCmd": {
+                "Id": msg_id,
+                "DeviceIndex": device_idx,
+                "SensorIndex": 0,
+                "SensorType": "Battery"
+            }
+        }]);
+        let _ = self.cmd_tx.try_send(cmd);
     }
 
     /// Coalesces a batch of queued commands to eliminate stale intermediate movements,
@@ -799,6 +852,8 @@ mod tests {
                 supports_vibrate: true,
                 supports_linear: false,
                 supports_rotate: false,
+                supports_battery: true,
+                battery_level: Some(0.85),
                 enabled: true,
                 latency_offset_ms: 0,
             },
@@ -811,6 +866,8 @@ mod tests {
                 supports_vibrate: true,
                 supports_linear: false,
                 supports_rotate: false,
+                supports_battery: false,
+                battery_level: None,
                 enabled: true,
                 latency_offset_ms: 0,
             },

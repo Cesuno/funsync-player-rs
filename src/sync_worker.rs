@@ -3,6 +3,7 @@ use crate::funscript::Funscript;
 use crate::intiface::IntifaceClient;
 use crate::mpv_controller::MpvController;
 use parking_lot::RwLock;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -120,6 +121,7 @@ pub struct LivePlaybackMetrics {
     pub is_scrubbing: bool,
     pub a_b_loop: Option<(f64, f64)>,
     pub playback_speed: f64,
+    pub axis_positions: HashMap<String, f32>,
 }
 
 pub struct SyncWorker {
@@ -131,6 +133,7 @@ pub struct SyncWorker {
     primary_script: Arc<RwLock<Option<Funscript>>>,
     edge_script: Arc<RwLock<Option<Funscript>>>,
     gush_script: Arc<RwLock<Option<Funscript>>>,
+    axis_scripts: Arc<RwLock<HashMap<String, Funscript>>>,
     emergency_panic: Arc<AtomicBool>,
     #[allow(dead_code)]
     is_running: Arc<AtomicBool>,
@@ -143,6 +146,7 @@ fn load_scripts_for_video(
     primary_script: &Arc<RwLock<Option<Funscript>>>,
     edge_script: &Arc<RwLock<Option<Funscript>>>,
     gush_script: &Arc<RwLock<Option<Funscript>>>,
+    axis_scripts: &Arc<RwLock<HashMap<String, Funscript>>>,
     metrics: &Arc<RwLock<LivePlaybackMetrics>>,
     config: &Arc<RwLock<AppConfig>>,
 ) {
@@ -216,6 +220,26 @@ fn load_scripts_for_video(
         None
     };
 
+    // Discover and load companion multi-axis funscripts (F-21)
+    let mut loaded_axes = HashMap::new();
+    let recognized_axes = ["surge", "sway", "pitch", "roll", "twist", "yaw", "suction", "pump"];
+    for axis in &recognized_axes {
+        let axis_path = parent.join(format!("{}.{}.funscript", stem, axis));
+        let resolved_path = if axis_path.exists() {
+            Some(axis_path)
+        } else {
+            available.iter().find(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                name.contains(&format!(".{}.funscript", axis))
+            }).cloned()
+        };
+        if let Some(p) = resolved_path {
+            if let Ok(fs) = Funscript::load_from_file(&p) {
+                loaded_axes.insert(axis.to_string(), fs);
+            }
+        }
+    }
+
     let (heatmap, curve_points) = if let Some(ref s) = p_script {
         (s.generate_heatmap(400), s.generate_curve_points(400))
     } else {
@@ -242,6 +266,7 @@ fn load_scripts_for_video(
     *primary_script.write() = p_script;
     *edge_script.write() = e_script;
     *gush_script.write() = g_script;
+    *axis_scripts.write() = loaded_axes;
 }
 
 impl SyncWorker {
@@ -254,6 +279,7 @@ impl SyncWorker {
         let primary_script = Arc::new(RwLock::new(None));
         let edge_script = Arc::new(RwLock::new(None));
         let gush_script = Arc::new(RwLock::new(None));
+        let axis_scripts = Arc::new(RwLock::new(HashMap::new()));
         let emergency_panic = Arc::new(AtomicBool::new(false));
         let is_running = Arc::new(AtomicBool::new(true));
         let is_scrubbing = Arc::new(AtomicBool::new(false));
@@ -266,6 +292,7 @@ impl SyncWorker {
             primary_script: primary_script.clone(),
             edge_script: edge_script.clone(),
             gush_script: gush_script.clone(),
+            axis_scripts: axis_scripts.clone(),
             emergency_panic: emergency_panic.clone(),
             is_running: is_running.clone(),
             is_scrubbing: is_scrubbing.clone(),
@@ -335,7 +362,7 @@ impl SyncWorker {
                     metrics.write().is_scrubbing = false;
                 }
 
-                if mpv_stat.is_active && !mpv_stat.paused {
+                if mpv_stat.is_active && !mpv_stat.paused && !mpv_stat.paused_for_cache {
                     was_active_or_playing = true;
                     inactive_ticks = 0;
 
@@ -351,6 +378,7 @@ impl SyncWorker {
                                 &primary_script,
                                 &edge_script,
                                 &gush_script,
+                                &axis_scripts,
                                 &metrics,
                                 &config,
                             );
@@ -370,35 +398,47 @@ impl SyncWorker {
                     let edge_script_ref = e_guard.as_ref().or(p_guard.as_ref());
                     let gush_script_ref = g_guard.as_ref().or(p_guard.as_ref());
 
+                    let edge_offset = intiface_stat
+                        .edge_device_index
+                        .map(|idx| intiface.get_device_latency_offset(idx))
+                        .unwrap_or(0);
+                    let edge_playhead_ms = playhead_ms + edge_offset;
+
+                    let gush_offset = intiface_stat
+                        .gush_device_index
+                        .map(|idx| intiface.get_device_latency_offset(idx))
+                        .unwrap_or(0);
+                    let gush_playhead_ms = playhead_ms + gush_offset;
+
                     // Evaluate Edge 2 Motor 1 (Tip)
                     let m1_val = if let Some(s) = edge_script_ref {
-                        cfg.edge_m1.evaluate(playhead_ms, s, any_solo)
+                        cfg.edge_m1.evaluate(edge_playhead_ms, s, any_solo, mpv_stat.speed)
                     } else {
                         0.0
                     };
 
                     // Evaluate Edge 2 Motor 2 (Base)
                     let m2_val = if let Some(s) = edge_script_ref {
-                        cfg.edge_m2.evaluate(playhead_ms, s, any_solo)
+                        cfg.edge_m2.evaluate(edge_playhead_ms, s, any_solo, mpv_stat.speed)
                     } else {
                         0.0
                     };
 
                     // Evaluate Gush 2 Motor 1
                     let gush_val = if let Some(s) = gush_script_ref {
-                        cfg.gush_m1.evaluate(playhead_ms, s, any_solo)
+                        cfg.gush_m1.evaluate(gush_playhead_ms, s, any_solo, mpv_stat.speed)
                     } else {
                         0.0
                     };
 
                     let (edge_is_at_extrema, edge_ms_to_extrema) = if let Some(s) = edge_script_ref {
-                        s.extrema_proximity(playhead_ms)
+                        s.extrema_proximity(edge_playhead_ms)
                     } else {
                         (false, None)
                     };
 
                     let (gush_is_at_extrema, gush_ms_to_extrema) = if let Some(s) = gush_script_ref {
-                        s.extrema_proximity(playhead_ms)
+                        s.extrema_proximity(gush_playhead_ms)
                     } else {
                         (false, None)
                     };
@@ -415,6 +455,9 @@ impl SyncWorker {
                     } else {
                         None
                     };
+
+                    let l_min = cfg.linear_min.clamp(0.0, 0.95);
+                    let l_max = cfg.linear_max.clamp(l_min + 0.05, 1.0);
 
                     drop(cfg);
                     drop(p_guard);
@@ -477,9 +520,10 @@ impl SyncWorker {
                         if let Some(linear_cmd) = linear_cmd_opt {
                             let speed = mpv_stat.speed.max(0.1);
                             let adjusted_duration = ((linear_cmd.duration_ms as f64) / speed).max(20.0) as u32;
+                            let mapped_pos = l_min + linear_cmd.target_pos.clamp(0.0, 1.0) * (l_max - l_min);
                             for dev in &intiface_stat.devices {
                                 if dev.supports_linear && dev.enabled {
-                                    intiface.send_linear(dev.index, adjusted_duration, linear_cmd.target_pos);
+                                    intiface.send_linear(dev.index, adjusted_duration, mapped_pos);
                                 }
                             }
                         }
@@ -491,6 +535,17 @@ impl SyncWorker {
                             let _ = mpv.seek(start_sec);
                         }
                     }
+
+                    // Evaluate secondary multi-axis funscripts (F-21)
+                    let evaluated_axes = {
+                        let guard = axis_scripts.read();
+                        let mut map = HashMap::new();
+                        for (axis_name, script) in guard.iter() {
+                            let (pos, _vel, _rev, _up) = script.evaluate_at(playhead_ms);
+                            map.insert(axis_name.clone(), (pos / 100.0).clamp(0.0, 1.0));
+                        }
+                        map
+                    };
 
                     // Update UI metrics
                     {
@@ -504,6 +559,7 @@ impl SyncWorker {
                         m.extrema_locked = last_extrema_locked.elapsed().as_millis() <= 120;
                         m.playback_speed = mpv_stat.speed;
                         m.a_b_loop = *a_b_loop.read();
+                        m.axis_positions = evaluated_axes;
                     }
                 } else {
                     inactive_ticks += 1;
@@ -528,6 +584,7 @@ impl SyncWorker {
                         m.edge_m2_power = 0.0;
                         m.gush_m1_power = 0.0;
                         m.extrema_locked = false;
+                        m.axis_positions.clear();
                     }
                 }
 
@@ -545,6 +602,7 @@ impl SyncWorker {
             &self.primary_script,
             &self.edge_script,
             &self.gush_script,
+            &self.axis_scripts,
             &self.metrics,
             &self.config,
         );
@@ -782,4 +840,5 @@ mod tests {
         assert!(!m.has_primary_script, "No funscript file on disk should mean no primary script");
         assert_eq!(m.current_video_path.as_deref(), Some(mp3_path));
     }
+
 }

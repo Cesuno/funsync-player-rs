@@ -3,7 +3,7 @@ use crate::funscript::Funscript;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -134,6 +134,8 @@ pub struct MediaItem {
     #[serde(default)]
     pub available_funscripts: Vec<PathBuf>,
     #[serde(default)]
+    pub axis_scripts: HashMap<String, PathBuf>,
+    #[serde(default)]
     pub is_hidden: bool,
 }
 
@@ -189,6 +191,21 @@ impl MediaItem {
             }).cloned()
         };
 
+        // Discover companion multi-axis scripts (F-21)
+        let mut axis_scripts = HashMap::new();
+        let recognized_axes = ["surge", "sway", "pitch", "roll", "twist", "yaw", "suction", "pump"];
+        for axis in &recognized_axes {
+            let axis_file = parent.join(format!("{}.{}.funscript", stem, axis));
+            if axis_file.exists() {
+                axis_scripts.insert(axis.to_string(), axis_file);
+            } else if let Some(found) = available.iter().find(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                name.contains(&format!(".{}.funscript", axis))
+            }) {
+                axis_scripts.insert(axis.to_string(), found.clone());
+            }
+        }
+
         // Check subtitles
         let srt = parent.join(format!("{}.srt", stem));
         let vtt = parent.join(format!("{}.vtt", stem));
@@ -235,6 +252,7 @@ impl MediaItem {
             modified_time_ms,
             duration_secs,
             available_funscripts: available,
+            axis_scripts,
             is_hidden,
         })
     }
@@ -871,6 +889,7 @@ mod tests {
                 modified_time_ms: 100,
                 duration_secs: Some(30.0),
                 available_funscripts: Vec::new(),
+                axis_scripts: HashMap::new(),
                 is_hidden: false,
             },
             MediaItem {
@@ -885,6 +904,7 @@ mod tests {
                 modified_time_ms: 500,
                 duration_secs: Some(120.0),
                 available_funscripts: Vec::new(),
+                axis_scripts: HashMap::new(),
                 is_hidden: false,
             },
         ];
@@ -1063,4 +1083,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    #[test]
+    fn test_multi_axis_companion_scripts_discovery() {
+        let temp_dir = std::env::temp_dir().join("funsync_test_multi_axis");
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let vid = temp_dir.join("Cosmic_Journey.mp4");
+        let primary = temp_dir.join("Cosmic_Journey.funscript");
+        let roll = temp_dir.join("Cosmic_Journey.roll.funscript");
+        let pitch = temp_dir.join("Cosmic_Journey.pitch.funscript");
+        let _ = std::fs::write(&vid, b"dummy video");
+        let _ = std::fs::write(&primary, b"{\"version\":\"1.0\",\"actions\":[]}");
+        let _ = std::fs::write(&roll, b"{\"version\":\"1.0\",\"actions\":[]}");
+        let _ = std::fs::write(&pitch, b"{\"version\":\"1.0\",\"actions\":[]}");
+
+        let item = MediaItem::from_video_path_with_central(&vid, None).expect("Item should be discovered");
+        assert_eq!(item.primary_funscript, Some(primary));
+        assert!(item.axis_scripts.contains_key("roll"));
+        assert!(item.axis_scripts.contains_key("pitch"));
+        assert_eq!(item.axis_scripts.get("roll"), Some(&roll));
+        assert_eq!(item.axis_scripts.get("pitch"), Some(&pitch));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

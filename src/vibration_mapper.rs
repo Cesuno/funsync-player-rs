@@ -190,7 +190,13 @@ impl MotorConfig {
 
     /// Evaluates vibration level for this motor at timestamp `playhead_ms`.
     /// Returns a scalar in `0.0 ..= 1.0`.
-    pub fn evaluate(&self, playhead_ms: i64, script: &Funscript, any_solo_active: bool) -> f32 {
+    pub fn evaluate(
+        &self,
+        playhead_ms: i64,
+        script: &Funscript,
+        any_solo_active: bool,
+        playback_speed: f64,
+    ) -> f32 {
         if !self.enabled || self.mute || (any_solo_active && !self.solo) {
             return 0.0;
         }
@@ -200,15 +206,18 @@ impl MotorConfig {
             return 0.0;
         }
 
+        let speed = (playback_speed.max(0.1)) as f32;
+
         // Adaptive Velocity Pre-Spin:
         // Physical motors have rotor inertia (~30-60ms spin-up).
         // By evaluating ahead proportionally to upcoming stroke velocity,
         // the motor voltage ramps early and reaches target RPM right on the visual stroke!
         let target_time = if self.pre_spin_ms > 0 {
             let (_, vel, _, _, is_active) = script.evaluate_at_mode(effective_time, self.smooth_curves);
-            if is_active && vel > 10.0 {
-                let lead_factor = (vel / 350.0).clamp(0.15, 1.0);
-                let lead_ms = (self.pre_spin_ms as f32 * lead_factor) as i64;
+            let effective_lead_vel = vel * speed;
+            if is_active && effective_lead_vel > 10.0 {
+                let lead_factor = (effective_lead_vel / 350.0).clamp(0.15, 1.0);
+                let lead_ms = (self.pre_spin_ms as f32 * lead_factor * speed) as i64;
                 effective_time + lead_ms
             } else {
                 effective_time
@@ -220,9 +229,11 @@ impl MotorConfig {
         let (pos, vel, is_reversal, is_upstroke, is_active_stroke) =
             script.evaluate_at_mode(target_time, self.smooth_curves);
 
+        let effective_vel = vel * speed;
+
         self.evaluate_direct(
             pos,
-            vel,
+            effective_vel,
             is_reversal,
             is_upstroke,
             is_active_stroke,
@@ -254,28 +265,28 @@ mod tests {
         config.pre_spin_ms = 0;
 
         // At 250ms, pos is 50 -> intensity 0.5
-        let val = config.evaluate(250, &script, false);
+        let val = config.evaluate(250, &script, false, 1.0);
         assert!((val - 0.5).abs() < 0.05);
 
         // Test Speed mode: with smooth_curves = false (linear: 200 %/s = ~0.57)
         config.mode = VibrationMode::Speed;
         config.smooth_curves = false;
-        let speed_val = config.evaluate(250, &script, false);
+        let speed_val = config.evaluate(250, &script, false, 1.0);
         assert!(speed_val > 0.4 && speed_val < 0.7);
 
         // Test Speed mode: with smooth_curves = true (cosine peak at midpoint: ~314 %/s = ~0.90)
         config.smooth_curves = true;
-        let speed_smooth_val = config.evaluate(250, &script, false);
+        let speed_smooth_val = config.evaluate(250, &script, false, 1.0);
         assert!(speed_smooth_val > 0.8 && speed_smooth_val < 1.0);
 
         // Test UpStroke vs DownStroke
         config.mode = VibrationMode::UpStrokeOnly;
-        assert!(config.evaluate(250, &script, false) > 0.0);
-        assert_eq!(config.evaluate(750, &script, false), 0.0);
+        assert!(config.evaluate(250, &script, false, 1.0) > 0.0);
+        assert_eq!(config.evaluate(750, &script, false, 1.0), 0.0);
 
         config.mode = VibrationMode::DownStrokeOnly;
-        assert_eq!(config.evaluate(250, &script, false), 0.0);
-        assert!(config.evaluate(750, &script, false) > 0.0);
+        assert_eq!(config.evaluate(250, &script, false, 1.0), 0.0);
+        assert!(config.evaluate(750, &script, false, 1.0) > 0.0);
     }
 
     #[test]
@@ -322,11 +333,37 @@ mod tests {
         config_prespin.pre_spin_ms = 50;
 
         // At t=400ms moving upward: pre-spin evaluates further ahead in the stroke
-        let val_no_prespin = config_no_prespin.evaluate(400, &script, false);
-        let val_prespin = config_prespin.evaluate(400, &script, false);
+        let val_no_prespin = config_no_prespin.evaluate(400, &script, false, 1.0);
+        let val_prespin = config_prespin.evaluate(400, &script, false, 1.0);
 
         // Position is monotonically increasing on upstroke, so pre-spin value must be higher
         assert!(val_prespin > val_no_prespin);
+    }
+
+    #[test]
+    fn test_playback_speed_scaling() {
+        let script = Funscript {
+            actions: vec![
+                FunscriptAction { at: 0, pos: 0 },
+                FunscriptAction { at: 1000, pos: 100 },
+                FunscriptAction { at: 2000, pos: 0 },
+            ],
+            ..Default::default()
+        };
+
+        let mut config = MotorConfig::new("SpeedScaleTest", VibrationMode::Speed);
+        config.floor = 0.0;
+        config.ceiling = 1.0;
+        config.gamma = 1.0;
+        config.pre_spin_ms = 0;
+        config.smooth_curves = false;
+
+        // At 1.0x speed, velocity is 100 %/s
+        let val_1x = config.evaluate(500, &script, false, 1.0);
+        // At 2.0x speed, effective velocity is doubled to 200 %/s
+        let val_2x = config.evaluate(500, &script, false, 2.0);
+
+        assert!(val_2x > val_1x, "2x speed ({val_2x}) should produce higher vibration than 1x speed ({val_1x})");
     }
 
     #[test]

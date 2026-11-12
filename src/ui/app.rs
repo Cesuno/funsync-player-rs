@@ -177,6 +177,7 @@ impl FunsyncApp {
                 modified_time_ms: 0,
                 duration_secs: None,
                 available_funscripts: Vec::new(),
+                axis_scripts: std::collections::HashMap::new(),
                 is_hidden,
             };
             self.play_media_item(&item);
@@ -1046,6 +1047,7 @@ impl eframe::App for FunsyncApp {
                     modified_time_ms,
                     duration_secs: None,
                     available_funscripts: all_scripts,
+                    axis_scripts: std::collections::HashMap::new(),
                     is_hidden,
                 };
 
