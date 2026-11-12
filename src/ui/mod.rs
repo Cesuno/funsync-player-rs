@@ -3,7 +3,6 @@ pub mod calibration_drawer;
 pub mod debug_console;
 pub mod library_view;
 pub mod osd;
-pub mod picture_popover;
 pub mod player_view;
 pub mod settings_view;
 pub mod theme;

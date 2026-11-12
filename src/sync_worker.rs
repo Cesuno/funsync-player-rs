@@ -688,35 +688,6 @@ impl SyncWorker {
         Ok(true)
     }
 
-    #[allow(dead_code)]
-    pub fn play_playlist(
-        &self,
-        playlist: &[PathBuf],
-        start_index: usize,
-    ) -> anyhow::Result<()> {
-        if let Some(target) = playlist.get(start_index) {
-            self.update_active_scripts_for_path(target);
-            self.mpv.play_playlist(playlist, start_index)?;
-        }
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn load_media(
-        &self,
-        video_path: PathBuf,
-        primary_script_path: Option<PathBuf>,
-        edge_script_path: Option<PathBuf>,
-        gush_script_path: Option<PathBuf>,
-    ) -> anyhow::Result<()> {
-        self.update_active_scripts_for_path(&video_path);
-        let _ = primary_script_path;
-        let _ = edge_script_path;
-        let _ = gush_script_path;
-        self.mpv.play_file(&video_path)?;
-        Ok(())
-    }
-
     pub fn pause_sync(&self) {
         self.intiface.emergency_stop_all();
         let mut m = self.metrics.write();
