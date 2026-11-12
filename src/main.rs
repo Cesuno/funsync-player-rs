@@ -32,12 +32,13 @@ fn main() -> eframe::Result {
     // 2. Load persistent config
     let config = Arc::new(RwLock::new(AppConfig::load()));
 
-    // 3. Connect to Intiface Central via WebSocket
+    // 3. Connect to Intiface Central via WebSocket and bind persistent device config
     let (intiface, _intiface_task) = {
         let _guard = rt.enter();
         let url = config.read().intiface_url.clone();
         IntifaceClient::new(url)
     };
+    intiface.set_config(config.clone());
 
     // 4. Initialize Library Manager with initial directory and hidden file setting
     let initial_dir = config.read().get_initial_dir();
