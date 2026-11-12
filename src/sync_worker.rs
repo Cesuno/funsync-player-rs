@@ -139,6 +139,12 @@ pub struct SyncWorker {
     a_b_loop: Arc<RwLock<Option<(f64, f64)>>>,
 }
 
+impl Drop for SyncWorker {
+    fn drop(&mut self) {
+        self.is_running.store(false, Ordering::Relaxed);
+    }
+}
+
 fn paths_match(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
