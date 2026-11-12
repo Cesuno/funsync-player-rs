@@ -52,7 +52,7 @@ pub enum LibraryEvent {
     PinFolder(PathBuf),
     UnpinFolder(PathBuf),
     SetShowHidden(bool),
-    SetAutoAiFunscript(bool),
+    OpenSettings,
 }
 
 pub struct LibraryViewState {
@@ -869,31 +869,6 @@ fn render_expanded_sidebar(
                     ui.add_space(2.0);
                 }
             }
-
-            // Explorer Options
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.label(RichText::new("EXPLORER OPTIONS").size(10.0).color(COLOR_TEXT_MUTED).strong());
-            ui.add_space(4.0);
-
-            let mut show_hidden = cfg.show_hidden_files;
-            if ui
-                .checkbox(&mut show_hidden, RichText::new("Show hidden files").size(11.5))
-                .on_hover_text("Show hidden files and folders (starting with '.') [Ctrl+H]")
-                .changed()
-            {
-                events.push(LibraryEvent::SetShowHidden(show_hidden));
-            }
-
-            let mut auto_ai = cfg.auto_ai_funscript;
-            if ui
-                .checkbox(&mut auto_ai, RichText::new("✨ Auto AI script on play").size(11.5))
-                .on_hover_text("Automatically generate an AI funscript in the background when clicking a video without one")
-                .changed()
-            {
-                events.push(LibraryEvent::SetAutoAiFunscript(auto_ai));
-            }
         });
 }
 
@@ -972,6 +947,12 @@ fn render_collapsed_rail(
                 *filter_only_favorites = false;
                 events.push(LibraryEvent::NavigateTo(folder));
             }
+        }
+
+        ui.add_space(6.0);
+
+        if ui.button(RichText::new("⚙").size(14.0)).on_hover_text("Application Settings").clicked() {
+            events.push(LibraryEvent::OpenSettings);
         }
     });
 }
@@ -1098,8 +1079,28 @@ fn render_header_toolbar(
             render_breadcrumbs(ui, state, &lib_state.current_dir, events);
         }
 
-        // Right side: Pin, Jump, Shuffle Play
+        // Right side: Settings, Shuffle Play, Jump, Pin
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let settings_btn = egui::Button::new(
+                RichText::new("⚙ Settings")
+                    .size(11.5)
+                    .strong()
+                    .color(Color32::from_rgb(220, 232, 248)),
+            )
+            .fill(Color32::from_rgb(24, 32, 50))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 64, 92)))
+            .rounding(Rounding::same(6.0));
+
+            if ui
+                .add_sized([86.0, 26.0], settings_btn)
+                .on_hover_text("Open Application Settings (UI Scale, Theme, Sync, AI, Storage)")
+                .clicked()
+            {
+                events.push(LibraryEvent::OpenSettings);
+            }
+
+            ui.add_space(4.0);
+
             let shuffle_btn = egui::Button::new(
                 RichText::new("🔀 Shuffle")
                     .color(COLOR_CYAN)
@@ -1225,36 +1226,6 @@ fn render_header_toolbar(
         if pill_button(ui, "⚡ Funscripts Only", *filter_only_scripts, COLOR_EMERALD).clicked() {
             *filter_only_scripts = !*filter_only_scripts;
             events.push(LibraryEvent::SetFilterOnlyScripts(*filter_only_scripts));
-        }
-
-        ui.add_space(2.0);
-        ui.separator();
-        ui.add_space(2.0);
-
-        // Toggle Hidden Files (26.0px)
-        let show_hidden = cfg.show_hidden_files;
-        let hidden_label = if show_hidden { "👁 Hidden: On" } else { "👁 Hidden: Off" };
-        let hidden_color = if show_hidden { COLOR_AMBER } else { Color32::from_rgb(140, 160, 185) };
-        if pill_button(ui, hidden_label, show_hidden, hidden_color)
-            .on_hover_text("Toggle hidden files and folders (Ctrl+H)")
-            .clicked()
-        {
-            events.push(LibraryEvent::SetShowHidden(!show_hidden));
-        }
-
-        ui.add_space(2.0);
-        ui.separator();
-        ui.add_space(2.0);
-
-        // Toggle Auto AI Funscript Generation (26.0px)
-        let auto_ai = cfg.auto_ai_funscript;
-        let auto_ai_label = if auto_ai { "✨ Auto AI: On" } else { "✨ Auto AI: Off" };
-        let auto_ai_color = if auto_ai { COLOR_CYAN } else { Color32::from_rgb(140, 160, 185) };
-        if pill_button(ui, auto_ai_label, auto_ai, auto_ai_color)
-            .on_hover_text("Automatically generate an AI funscript in the background when clicking a video without one, and hot-load it when ready")
-            .clicked()
-        {
-            events.push(LibraryEvent::SetAutoAiFunscript(!auto_ai));
         }
 
         ui.add_space(2.0);

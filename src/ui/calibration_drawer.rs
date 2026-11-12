@@ -1,10 +1,9 @@
-use crate::config::{AppConfig, KeymapPreset, ThemePreset};
+use crate::config::AppConfig;
 use crate::embedded_player::EmbeddedPlayer;
 use crate::intiface::{ConnectionStatus, IntifaceClient};
 use crate::sync_worker::{LivePlaybackMetrics, SyncWorker};
-use crate::ui::theme::{apply_theme, COLOR_TEXT_MUTED};
 use crate::vibration_mapper::{MotorConfig, VibrationMode};
-use egui::{Color32, Context, Frame, Id, Pos2, Rect, RichText, Rounding, Stroke, Ui, Vec2};
+use egui::{Color32, Context, Frame, Id, RichText, Rounding, Stroke, Ui, Vec2};
 use parking_lot::RwLock;
 use std::sync::Arc;
 
@@ -13,12 +12,12 @@ pub enum RightDrawerTab {
     #[default]
     Toys,
     Shaders,
-    Settings,
 }
 
 pub struct CalibrationDrawer;
 
 impl CalibrationDrawer {
+    /// Renders the live in-player calibration drawer. Returns `true` if the user requested opening the full Settings page.
     pub fn render(
         ctx: &Context,
         open: &mut bool,
@@ -28,16 +27,17 @@ impl CalibrationDrawer {
         worker: &Arc<SyncWorker>,
         metrics: &LivePlaybackMetrics,
         embedded_player: &mut Option<EmbeddedPlayer>,
-    ) {
+    ) -> bool {
         if !*open {
-            return;
+            return false;
         }
 
         let mut is_open = *open;
         let mut close_drawer = false;
+        let mut open_settings_page = false;
         let stat = intiface.get_state();
 
-        egui::Window::new("⚡ Settings & Tuning")
+        egui::Window::new("⚡ Live Tuning")
             .open(&mut is_open)
             .collapsible(false)
             .resizable(true)
@@ -53,7 +53,7 @@ impl CalibrationDrawer {
                     .inner_margin(14.0),
             )
             .show(ctx, |ui| {
-                // Tab Header Navigation
+                // Tab Header Navigation + Link to Full Settings Page
                 ui.horizontal(|ui| {
                     let toys_sel = *active_tab == RightDrawerTab::Toys;
                     if ui.selectable_label(toys_sel, RichText::new("⚡ Toys").strong().size(12.0)).clicked() {
@@ -63,10 +63,17 @@ impl CalibrationDrawer {
                     if ui.selectable_label(shaders_sel, RichText::new("🎨 Shaders").strong().size(12.0)).clicked() {
                         *active_tab = RightDrawerTab::Shaders;
                     }
-                    let settings_sel = *active_tab == RightDrawerTab::Settings;
-                    if ui.selectable_label(settings_sel, RichText::new("⚙️ Settings").strong().size(12.0)).clicked() {
-                        *active_tab = RightDrawerTab::Settings;
-                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("⚙ Settings ↗")
+                            .on_hover_text("Open dedicated Application Settings page")
+                            .clicked()
+                        {
+                            open_settings_page = true;
+                            close_drawer = true;
+                        }
+                    });
                 });
                 ui.add_space(4.0);
                 ui.separator();
@@ -77,9 +84,6 @@ impl CalibrationDrawer {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         match *active_tab {
-                            RightDrawerTab::Settings => {
-                                Self::render_settings_tab(ui, ctx, config);
-                            }
                             RightDrawerTab::Shaders => {
                                 Self::render_shaders_tab(ui, config, embedded_player);
                             }
@@ -105,16 +109,6 @@ impl CalibrationDrawer {
                             let scan_label = if stat.is_scanning { "🔄 Scanning..." } else { "🔍 Scan" };
                             if ui.add_enabled(stat.connected && !stat.is_scanning, egui::Button::new(scan_label)).clicked() {
                                 intiface.start_scanning();
-                            }
-                        });
-
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Server URL:").size(11.5).color(Color32::from_rgb(148, 163, 184)));
-                            let mut cfg = config.write();
-                            let resp = ui.add_sized([220.0, 18.0], egui::TextEdit::singleline(&mut cfg.intiface_url));
-                            if resp.lost_focus() {
-                                let _ = cfg.save();
                             }
                         });
 
@@ -320,67 +314,7 @@ impl CalibrationDrawer {
                         ui.separator();
                         ui.add_space(6.0);
 
-                        // 5. Linear Actuator Stroke Limits
-                        ui.collapsing("📏 Linear Actuator Stroke Limits", |ui| {
-                            ui.label(
-                                RichText::new("Calibrate stroke floor and ceiling to prevent overextension on Handy / OSR2.")
-                                    .size(10.5)
-                                    .color(Color32::from_rgb(148, 163, 184)),
-                            );
-                            ui.add_space(4.0);
-
-                            let (mut l_min, mut l_max) = {
-                                let c = config.read();
-                                (c.linear_min * 100.0, c.linear_max * 100.0)
-                            };
-
-                            let mut changed = false;
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Stroke Floor (Min):").size(11.0));
-                                if ui.add(egui::Slider::new(&mut l_min, 0.0..=90.0).suffix("%")).changed() {
-                                    if l_min >= l_max {
-                                        l_max = (l_min + 5.0).min(100.0);
-                                    }
-                                    changed = true;
-                                }
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Stroke Ceiling (Max):").size(11.0));
-                                if ui.add(egui::Slider::new(&mut l_max, 10.0..=100.0).suffix("%")).changed() {
-                                    if l_max <= l_min {
-                                        l_min = (l_max - 5.0).max(0.0);
-                                    }
-                                    changed = true;
-                                }
-                            });
-
-                            if changed {
-                                let mut c = config.write();
-                                c.linear_min = (l_min / 100.0).clamp(0.0, 1.0);
-                                c.linear_max = (l_max / 100.0).clamp(0.0, 1.0);
-                                let _ = c.save();
-                            }
-
-                            // Live Stroke Position Gauge
-                            ui.add_space(4.0);
-                            let live_pos = metrics.edge_m1_power.clamp(0.0, 1.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("Live Stroke: {:.0}%", live_pos * 100.0)).size(10.5).color(Color32::from_rgb(0, 240, 255)));
-                                let bar_w = 140.0;
-                                let (gauge_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0), egui::Sense::hover());
-                                ui.painter().rect_filled(gauge_rect, 3.0, Color32::from_rgb(20, 28, 42));
-                                let fill_w = bar_w * live_pos;
-                                let fill_rect = Rect::from_min_max(gauge_rect.min, Pos2::new(gauge_rect.min.x + fill_w, gauge_rect.max.y));
-                                ui.painter().rect_filled(fill_rect, 3.0, Color32::from_rgb(0, 240, 255));
-                            });
-                        });
-
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-
-                        // 6. Motor Configurations
+                        // 5. Motor Configurations
                         let mut cfg = config.read().clone();
                         let mut changed = false;
 
@@ -436,64 +370,7 @@ impl CalibrationDrawer {
                         ui.separator();
                         ui.add_space(6.0);
 
-                        // 6. External Engine Settings
-                        ui.collapsing("⚙️ AI Funscript Engine & Storage Settings", |ui| {
-                            let cur_dir = config.read().ai_generator_dir.clone();
-                            let infer_exists = cur_dir.join("infer.py").exists();
-
-                            ui.label(RichText::new("Engine Location:").strong().size(11.0));
-                            ui.label(RichText::new(format!("{}", cur_dir.to_string_lossy())).size(10.5).color(Color32::GRAY));
-                            ui.horizontal(|ui| {
-                                if infer_exists {
-                                    ui.label(RichText::new("✅ infer.py found").size(11.0).color(Color32::from_rgb(52, 211, 153)));
-                                } else {
-                                    ui.label(RichText::new("⚠️ infer.py not found").size(11.0).color(Color32::from_rgb(245, 158, 11)));
-                                }
-
-                                if ui.button("📁 Choose...").clicked() {
-                                    if let Some(folder) = rfd::FileDialog::new().set_directory(&cur_dir).pick_folder() {
-                                        let mut c = config.write();
-                                        c.ai_generator_dir = folder;
-                                        let _ = c.save();
-                                    }
-                                }
-                                if ui.button("↺ Reset").clicked() {
-                                    let mut c = config.write();
-                                    c.ai_generator_dir = AppConfig::default().ai_generator_dir;
-                                    let _ = c.save();
-                                }
-                            });
-
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-
-                            let cur_scripts_dir = config.read().ai_scripts_dir.clone();
-                            ui.label(RichText::new("Central AI Scripts Storage:").strong().size(11.0));
-                            ui.label(RichText::new("Keeps video folders clean by storing AI funscripts centrally.").size(10.0).color(COLOR_TEXT_MUTED));
-                            ui.label(RichText::new(format!("{}", cur_scripts_dir.to_string_lossy())).size(10.5).color(Color32::from_rgb(0, 229, 255)));
-
-                            ui.horizontal(|ui| {
-                                if ui.button("📁 Choose Folder...").clicked() {
-                                    if let Some(folder) = rfd::FileDialog::new().set_directory(&cur_scripts_dir).pick_folder() {
-                                        let mut c = config.write();
-                                        c.ai_scripts_dir = folder;
-                                        let _ = c.save();
-                                    }
-                                }
-                                if ui.button("↺ Reset Default").clicked() {
-                                    let mut c = config.write();
-                                    c.ai_scripts_dir = crate::config::default_ai_scripts_dir();
-                                    let _ = c.save();
-                                }
-                            });
-                        });
-
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-
-                        // 7. Footer: Emergency Stop & Close
+                        // 6. Footer: Emergency Stop & Close
                         ui.horizontal(|ui| {
                             if ui
                                 .add(
@@ -524,6 +401,7 @@ impl CalibrationDrawer {
             is_open = false;
         }
         *open = is_open;
+        open_settings_page
     }
 
     fn render_shaders_tab(
@@ -711,135 +589,5 @@ impl CalibrationDrawer {
         }
 
         changed
-    }
-
-    fn render_settings_tab(
-        ui: &mut Ui,
-        ctx: &Context,
-        config: &Arc<RwLock<AppConfig>>,
-    ) {
-        ui.heading(RichText::new("Application & Engine Settings").size(14.0).strong());
-        ui.label(
-            RichText::new("Customize themes, key bindings, linear hardware limits, and AI storage.")
-                .size(11.0)
-                .color(Color32::from_rgb(148, 163, 184)),
-        );
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        let mut changed = false;
-        let mut cfg = config.read().clone();
-
-        // 1. Theme Preset Selector (F-28)
-        ui.label(RichText::new("🎨 Visual Theme Preset:").strong().size(12.0));
-        egui::ComboBox::from_id_salt("settings_theme_preset")
-            .selected_text(cfg.theme_preset.display_name())
-            .width(260.0)
-            .show_ui(ui, |ui| {
-                for preset in [
-                    ThemePreset::MidnightDark,
-                    ThemePreset::OledBlack,
-                    ThemePreset::HighContrast,
-                ] {
-                    if ui.selectable_value(&mut cfg.theme_preset, preset, preset.display_name()).clicked() {
-                        apply_theme(ctx, preset);
-                        changed = true;
-                    }
-                }
-            });
-        ui.add_space(8.0);
-
-        // 2. Keymap Preset Selector
-        ui.label(RichText::new("⌨️ Keymap Preset:").strong().size(12.0));
-        egui::ComboBox::from_id_salt("settings_keymap_preset")
-            .selected_text(cfg.keymap_preset.display_name())
-            .width(260.0)
-            .show_ui(ui, |ui| {
-                for preset in [
-                    KeymapPreset::Default,
-                    KeymapPreset::Mpv,
-                    KeymapPreset::Vlc,
-                ] {
-                    if ui.selectable_value(&mut cfg.keymap_preset, preset, preset.display_name()).clicked() {
-                        cfg.keybindings = preset.get_keybindings();
-                        changed = true;
-                    }
-                }
-            });
-        ui.add_space(8.0);
-
-        // 3. UI Scale Slider
-        ui.label(RichText::new("🔍 UI Display Scale:").strong().size(12.0));
-        let scale_resp = ui.add(egui::Slider::new(&mut cfg.ui_scale, 0.80..=2.00).step_by(0.05).custom_formatter(|n, _| format!("{:.2}x", n)));
-        if scale_resp.changed() {
-            ctx.set_pixels_per_point(cfg.ui_scale);
-            changed = true;
-        }
-        ui.add_space(8.0);
-
-        // 4. Global Hardware Offset
-        ui.label(RichText::new("⏱️ Global Hardware Offset:").strong().size(12.0));
-        ui.label(RichText::new("Shifts toy dispatch timing relative to video playhead (in milliseconds).").size(10.5).color(COLOR_TEXT_MUTED));
-        ui.horizontal(|ui| {
-            if ui.small_button("-50ms").clicked() { cfg.global_offset_ms -= 50; changed = true; }
-            if ui.small_button("-10ms").clicked() { cfg.global_offset_ms -= 10; changed = true; }
-            if ui.small_button("+10ms").clicked() { cfg.global_offset_ms += 10; changed = true; }
-            if ui.small_button("+50ms").clicked() { cfg.global_offset_ms += 50; changed = true; }
-            if ui.small_button("Reset").clicked() { cfg.global_offset_ms = 0; changed = true; }
-        });
-        changed |= ui.add(egui::Slider::new(&mut cfg.global_offset_ms, -500..=500).text("ms")).changed();
-        ui.add_space(8.0);
-
-        // 5. Linear Actuator Physical Limits
-        ui.label(RichText::new("📏 Linear Actuator Bounds (The Handy / OSR2 / SR6):").strong().size(12.0));
-        ui.label(RichText::new("Constrains stroke range to prevent physical overextension or device slamming.").size(10.5).color(COLOR_TEXT_MUTED));
-        let mut min_val = cfg.linear_min;
-        let mut max_val = cfg.linear_max;
-        let min_resp = ui.add(egui::Slider::new(&mut min_val, 0.0..=0.95).text("Floor (Min stroke)").custom_formatter(|n, _| format!("{:.0}%", n * 100.0)));
-        let max_resp = ui.add(egui::Slider::new(&mut max_val, 0.05..=1.0).text("Ceiling (Max stroke)").custom_formatter(|n, _| format!("{:.0}%", n * 100.0)));
-        if min_resp.changed() || max_resp.changed() {
-            cfg.linear_min = min_val.min(max_val - 0.05);
-            cfg.linear_max = max_val.max(min_val + 0.05);
-            changed = true;
-        }
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        // 6. Auto AI Funscript Generation
-        ui.label(RichText::new("✨ Auto AI Funscript Generation:").strong().size(12.0));
-        ui.label(RichText::new("When clicking on a video without a funscript, generate one in the background and hot-load it automatically once ready.").size(10.5).color(COLOR_TEXT_MUTED));
-        if ui.checkbox(&mut cfg.auto_ai_funscript, "Auto AI script generation on video click").changed() {
-            changed = true;
-        }
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        // 7. External Engine Directories
-        ui.label(RichText::new("📁 Storage & Directories:").strong().size(12.0));
-        let cur_scripts_dir = cfg.ai_scripts_dir.clone();
-        ui.label(RichText::new("Central AI Funscript Directory:").size(11.0));
-        ui.label(RichText::new(format!("{}", cur_scripts_dir.to_string_lossy())).size(10.5).color(Color32::from_rgb(0, 229, 255)));
-        ui.horizontal(|ui| {
-            if ui.button("📁 Choose Folder...").clicked() {
-                if let Some(folder) = rfd::FileDialog::new().set_directory(&cur_scripts_dir).pick_folder() {
-                    cfg.ai_scripts_dir = folder;
-                    changed = true;
-                }
-            }
-            if ui.button("↺ Reset Default").clicked() {
-                cfg.ai_scripts_dir = crate::config::default_ai_scripts_dir();
-                changed = true;
-            }
-        });
-
-        if changed {
-            *config.write() = cfg.clone();
-            let _ = cfg.save();
-        }
     }
 }

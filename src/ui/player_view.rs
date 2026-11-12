@@ -44,6 +44,7 @@ pub enum PlayerEvent {
     SetAudioTrack(i64),
     SetSubtitleTrack(i64),
     AdjustSubtitleDelay(f64),
+    OpenSettings,
 }
 
 pub struct PlayerView;
@@ -310,6 +311,10 @@ impl PlayerView {
                 events.push(PlayerEvent::TogglePicturePopover);
                 ui.close_menu();
             }
+            if ui.button("⚙ Application Settings...").clicked() {
+                events.push(PlayerEvent::OpenSettings);
+                ui.close_menu();
+            }
             ui.separator();
             if ui.button(RichText::new("⏹ EMERGENCY STOP [Shift+Esc / X]").color(Color32::from_rgb(239, 68, 68)).strong()).clicked() {
                 events.push(PlayerEvent::TogglePanic);
@@ -505,6 +510,20 @@ impl PlayerView {
 
                         ui.add_space(3.0);
                         ui.separator();
+                        ui.add_space(3.0);
+
+                        // Settings Page Button
+                        let settings_btn = egui::Button::new(
+                            RichText::new("⚙").color(Color32::from_rgb(180, 195, 215)).size(12.0).strong()
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
+                        .rounding(Rounding::same(8.0));
+
+                        if ui.add_sized([28.0, 26.0], settings_btn).on_hover_text("Open Application Settings").clicked() {
+                            events.push(PlayerEvent::OpenSettings);
+                        }
+
                         ui.add_space(3.0);
 
                         // In-Player Queue Drawer Button

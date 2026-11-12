@@ -1,5 +1,5 @@
 use crate::ai_generator::{AiGenerator, AiJobParams, AiJobResult, AiJobState, AiStylePreset};
-use crate::config::{AppConfig, KeymapPreset};
+use crate::config::{clamp_ui_scale, AppConfig, KeymapPreset};
 use crate::embedded_player::EmbeddedPlayer;
 use crate::intiface::IntifaceClient;
 use crate::library::{LibraryManager, MediaItem};
@@ -11,7 +11,8 @@ use crate::ui::debug_console::{log, DebugConsoleState, LogLevel, LogSubsystem};
 use crate::ui::library_view::{LibraryEvent, LibraryView, LibraryViewState};
 use crate::ui::osd::OsdController;
 use crate::ui::player_view::{PlayerEvent, PlayerView};
-use crate::ui::theme::{COLOR_CANVAS, COLOR_CYAN, COLOR_EMERALD};
+use crate::ui::settings_view::{SettingsEvent, SettingsView, SettingsViewState};
+use crate::ui::theme::{ThemeTokens, COLOR_CYAN, COLOR_EMERALD};
 use crate::ui::timeline::format_time;
 use eframe::egui::{self, Color32, Frame, RichText};
 use parking_lot::RwLock;
@@ -42,6 +43,7 @@ pub enum AiEvent {
 pub enum AppMode {
     Library,
     Player,
+    Settings,
 }
 
 pub struct FunsyncApp {
@@ -62,6 +64,7 @@ pub struct FunsyncApp {
     last_volume_hud: Option<(Instant, f64)>,
     is_fullscreen: bool,
     app_mode: AppMode,
+    previous_app_mode: AppMode,
     calibration_drawer_open: bool,
     picture_popover_open: bool,
     search_query: String,
@@ -70,6 +73,8 @@ pub struct FunsyncApp {
     selected_playlist: Option<String>,
     selected_collection: Option<String>,
     library_view_state: LibraryViewState,
+    settings_view_state: SettingsViewState,
+    last_volume_save: Instant,
     status_message: Option<(String, Instant)>,
     ai_generator: Arc<AiGenerator>,
     ai_dialog_open: bool,
@@ -126,7 +131,17 @@ impl FunsyncApp {
             None
         };
 
-        crate::ui::theme::apply_theme(&cc.egui_ctx, config.read().theme_preset);
+        let (initial_scale, initial_theme, initial_vol, initial_ai_preset) = {
+            let cfg = config.read();
+            (
+                clamp_ui_scale(cfg.ui_scale),
+                cfg.theme_preset,
+                cfg.volume.clamp(0.0, 100.0),
+                cfg.default_ai_preset,
+            )
+        };
+        crate::ui::theme::apply_theme(&cc.egui_ctx, initial_theme);
+        cc.egui_ctx.set_pixels_per_point(initial_scale);
 
         let (file_dialog_tx, file_dialog_rx) = std::sync::mpsc::channel();
         let (ai_event_tx, ai_event_rx) = std::sync::mpsc::channel();
@@ -147,11 +162,12 @@ impl FunsyncApp {
             pending_canvas_click: None,
             current_playlist: Vec::new(),
             current_playlist_index: 0,
-            volume: 100.0,
-            previous_volume: 50.0,
+            volume: initial_vol,
+            previous_volume: if initial_vol > 0.0 { initial_vol } else { 50.0 },
             last_volume_hud: None,
             is_fullscreen: false,
             app_mode: AppMode::Library,
+            previous_app_mode: AppMode::Library,
             calibration_drawer_open: false,
             picture_popover_open: false,
             search_query: String::new(),
@@ -160,12 +176,14 @@ impl FunsyncApp {
             selected_playlist: None,
             selected_collection: None,
             library_view_state: LibraryViewState::default(),
+            settings_view_state: SettingsViewState::default(),
+            last_volume_save: Instant::now(),
             status_message: None,
             ai_generator: Arc::new(AiGenerator::new()),
             ai_dialog_open: false,
             ai_dialog_video: None,
             ai_dialog_variant: "ai".to_string(),
-            ai_dialog_preset: AiStylePreset::Balanced,
+            ai_dialog_preset: initial_ai_preset,
             ai_dialog_params: AiJobParams::default(),
             file_dialog_tx,
             file_dialog_rx,
@@ -183,13 +201,26 @@ impl FunsyncApp {
         }
     }
 
+    pub fn open_settings(&mut self) {
+        if self.app_mode != AppMode::Settings {
+            self.previous_app_mode = self.app_mode;
+        }
+        self.calibration_drawer_open = false;
+        self.picture_popover_open = false;
+        self.show_queue_drawer = false;
+        self.app_mode = AppMode::Settings;
+    }
+
     pub fn open_ai_generator_dialog(&mut self, video_path: PathBuf) {
-        let scripts_dir = self.config.read().ai_scripts_dir.clone();
+        let (scripts_dir, preset) = {
+            let cfg = self.config.read();
+            (cfg.ai_scripts_dir.clone(), cfg.default_ai_preset)
+        };
         let mut params = AiJobParams::new_for_video(&video_path, &scripts_dir, "ai");
-        AiStylePreset::Balanced.apply_to_params(&mut params);
+        preset.apply_to_params(&mut params);
         self.ai_dialog_video = Some(video_path);
         self.ai_dialog_variant = "ai".to_string();
-        self.ai_dialog_preset = AiStylePreset::Balanced;
+        self.ai_dialog_preset = preset;
         self.ai_dialog_params = params;
         self.ai_dialog_open = true;
         if !self.ai_generator.is_running() {
@@ -252,22 +283,26 @@ impl FunsyncApp {
             return;
         }
 
-        let (ai_dir, scripts_dir) = {
+        let (ai_dir, scripts_dir, preset) = {
             let cfg = self.config.read();
-            (cfg.ai_generator_dir.clone(), cfg.ai_scripts_dir.clone())
+            (
+                cfg.ai_generator_dir.clone(),
+                cfg.ai_scripts_dir.clone(),
+                cfg.default_ai_preset,
+            )
         };
 
         if !ai_dir.join("infer.py").exists() {
             self.osd.show_toast(
                 "⚠️",
-                "AI infer.py not found. Configure in Settings drawer.",
+                "AI infer.py not found. Configure in Settings › AI Funscript.",
                 Color32::from_rgb(248, 113, 113),
             );
             return;
         }
 
         let mut params = AiJobParams::new_for_video(video_path, &scripts_dir, "ai");
-        self.ai_dialog_preset.apply_to_params(&mut params);
+        preset.apply_to_params(&mut params);
 
         let video_name = video_path.file_name().and_then(|s| s.to_str()).unwrap_or("video");
         log(
@@ -457,13 +492,17 @@ impl FunsyncApp {
 
                 resume_pos = {
                     let cfg = self.config.read();
-                    cfg.resume_history.get(&item.video_path).and_then(|entry| {
-                        if entry.position_secs > 5.0 && (entry.duration_secs <= 0.0 || entry.position_secs < entry.duration_secs - 10.0) {
-                            Some(entry.position_secs)
-                        } else {
-                            None
-                        }
-                    })
+                    if cfg.remember_playback_position {
+                        cfg.resume_history.get(&item.video_path).and_then(|entry| {
+                            if entry.position_secs > 5.0 && (entry.duration_secs <= 0.0 || entry.position_secs < entry.duration_secs - 10.0) {
+                                Some(entry.position_secs)
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    }
                 };
 
                 if let Some(pos) = resume_pos {
@@ -600,17 +639,19 @@ impl FunsyncApp {
 
             if let Some(ref path) = player.get_path() {
                 let mut cfg = self.config.write();
-                let now_ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                cfg.resume_history.insert(path.clone(), crate::config::PlaybackResumeEntry {
-                    path: path.clone(),
-                    position_secs: cur_pos,
-                    duration_secs: cur_dur,
-                    last_played_timestamp: now_ts as i64,
-                });
-                let _ = cfg.save();
+                if cfg.remember_playback_position {
+                    let now_ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    cfg.resume_history.insert(path.clone(), crate::config::PlaybackResumeEntry {
+                        path: path.clone(),
+                        position_secs: cur_pos,
+                        duration_secs: cur_dur,
+                        last_played_timestamp: now_ts as i64,
+                    });
+                    let _ = cfg.save();
+                }
             }
 
             self.mpv.update_from_embedded(
@@ -643,6 +684,14 @@ impl FunsyncApp {
         self.mpv.set_volume(self.volume as i64);
         if let Some(player) = &mut self.embedded_player {
             let _ = player.set_volume(self.volume);
+        }
+        {
+            let mut cfg = self.config.write();
+            cfg.volume = self.volume;
+            if self.last_volume_save.elapsed().as_millis() >= 400 {
+                let _ = cfg.save();
+                self.last_volume_save = Instant::now();
+            }
         }
         self.last_volume_hud = Some((Instant::now(), self.volume));
     }
@@ -851,6 +900,9 @@ impl FunsyncApp {
                     log(LogSubsystem::Mpv, LogLevel::Info, format!("Adjusted subtitle delay to {:+.2}s", new_delay));
                     self.osd.show_toast("💬", &format!("Sub Delay: {:+.2}s", new_delay), COLOR_CYAN);
                 }
+            }
+            PlayerEvent::OpenSettings => {
+                self.open_settings();
             }
         }
     }
@@ -1164,27 +1216,159 @@ impl FunsyncApp {
                     COLOR_CYAN,
                 );
             }
-            LibraryEvent::SetAutoAiFunscript(enabled) => {
+            LibraryEvent::OpenSettings => {
+                self.open_settings();
+            }
+        }
+    }
+
+    fn handle_settings_event(&mut self, ctx: &egui::Context, event: SettingsEvent) {
+        match event {
+            SettingsEvent::Back => {
+                if self.previous_app_mode == AppMode::Library {
+                    self.enter_library_mode();
+                } else {
+                    self.app_mode = self.previous_app_mode;
+                }
+            }
+            SettingsEvent::ReturnToPlayer => {
+                self.app_mode = AppMode::Player;
+            }
+            SettingsEvent::SetUiScale(scale) => {
+                let s = clamp_ui_scale(scale);
+                ctx.set_pixels_per_point(s);
+                self.osd.show_toast("🔍", &format!("UI Scale: {:.0}%", s * 100.0), COLOR_CYAN);
+            }
+            SettingsEvent::SetThemePreset(preset) => {
+                crate::ui::theme::apply_theme(ctx, preset);
+                self.osd.show_toast("🎨", preset.display_name(), COLOR_CYAN);
+            }
+            SettingsEvent::SetVolume(vol) => {
+                self.set_volume(vol);
+            }
+            SettingsEvent::ApplyPictureSettings => {
+                if let Some(player) = &mut self.embedded_player {
+                    let cfg = self.config.read();
+                    player.set_brightness(cfg.video_brightness);
+                    player.set_contrast(cfg.video_contrast);
+                    player.set_gamma(cfg.video_gamma);
+                    player.set_saturation(cfg.video_saturation);
+                    player.set_deband(cfg.video_deband);
+                }
+            }
+            SettingsEvent::ReconnectIntiface(url) => {
+                self.intiface.set_server_url(url);
+                self.osd.show_toast("🔌", "Reconnecting to Intiface...", COLOR_CYAN);
+            }
+            SettingsEvent::ScanIntiface => {
+                self.intiface.start_scanning();
+            }
+            SettingsEvent::ResetDisabledDevices => {
                 {
                     let mut cfg = self.config.write();
-                    cfg.auto_ai_funscript = enabled;
+                    cfg.disabled_devices.clear();
                     let _ = cfg.save();
                 }
-                self.osd.show_toast(
-                    "✨",
-                    if enabled {
-                        "Auto AI Funscript: ON"
-                    } else {
-                        "Auto AI Funscript: OFF"
-                    },
-                    COLOR_CYAN,
-                );
-                let status_msg = if enabled {
-                    "Auto AI Funscript enabled: Clicking unscripted videos will generate & play scripts in background"
-                } else {
-                    "Auto AI Funscript disabled"
-                };
-                self.status_message = Some((status_msg.to_string(), Instant::now()));
+                let devs = self.intiface.get_state().devices;
+                for dev in devs {
+                    self.intiface.set_device_enabled(dev.index, true);
+                }
+                self.osd.show_toast("✅", "Re-enabled all devices", COLOR_EMERALD);
+            }
+            SettingsEvent::ClearDeviceOffsets => {
+                {
+                    let mut cfg = self.config.write();
+                    cfg.device_offsets_ms.clear();
+                    let _ = cfg.save();
+                }
+                let devs = self.intiface.get_state().devices;
+                for dev in devs {
+                    self.intiface.set_device_latency_offset(dev.index, 0);
+                }
+                self.osd.show_toast("↺", "Cleared per-device latency offsets", COLOR_CYAN);
+            }
+            SettingsEvent::SetShowHidden(show) => {
+                self.library.set_show_hidden(show);
+                if self.selected_collection.is_some() {
+                    self.refresh_active_collection();
+                }
+            }
+            SettingsEvent::SetCentralScriptsDir(dir) => {
+                self.library.set_central_scripts_dir(dir);
+                self.library.rescan();
+                if self.selected_collection.is_some() {
+                    self.refresh_active_collection();
+                }
+            }
+            SettingsEvent::ClearResumeHistory => {
+                let mut cfg = self.config.write();
+                let count = cfg.resume_history.len();
+                cfg.resume_history.clear();
+                let _ = cfg.save();
+                self.osd.show_toast("🗑", &format!("Cleared {count} saved positions"), COLOR_CYAN);
+            }
+            SettingsEvent::ClearRecentFiles => {
+                let mut cfg = self.config.write();
+                let count = cfg.recent_files.len();
+                cfg.recent_files.clear();
+                let _ = cfg.save();
+                self.osd.show_toast("🗑", &format!("Cleared {count} recent items"), COLOR_CYAN);
+            }
+            SettingsEvent::ClearThumbnailCache => {
+                match self.thumbnails.clear_cache() {
+                    Ok(count) => {
+                        self.osd.show_toast("🗑", &format!("Cleared {count} cached thumbnails"), COLOR_CYAN);
+                    }
+                    Err(e) => {
+                        self.osd.show_toast("⚠", &format!("Cache clear failed: {e}"), Color32::from_rgb(248, 113, 113));
+                    }
+                }
+            }
+            SettingsEvent::OpenDebugConsole => {
+                self.show_debug_console = true;
+            }
+            SettingsEvent::RevealConfigFolder => {
+                let cfg_path = AppConfig::config_path();
+                let target = cfg_path.parent().unwrap_or(&cfg_path).to_path_buf();
+                #[cfg(target_os = "linux")]
+                let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+                #[cfg(target_os = "windows")]
+                let _ = std::process::Command::new("explorer").arg(target).spawn();
+                #[cfg(target_os = "macos")]
+                let _ = std::process::Command::new("open").arg(target).spawn();
+            }
+            SettingsEvent::ResetAllDefaults => {
+                let mut fresh = AppConfig::default();
+                {
+                    let old = self.config.read();
+                    fresh.favorites = old.favorites.clone();
+                    fresh.playlists = old.playlists.clone();
+                    fresh.monitored_collections = old.monitored_collections.clone();
+                    fresh.pinned_folders = old.pinned_folders.clone();
+                    fresh.current_dir = old.current_dir.clone();
+                    fresh.selected_scripts = old.selected_scripts.clone();
+                }
+                let _ = fresh.save();
+                *self.config.write() = fresh.clone();
+
+                ctx.set_pixels_per_point(fresh.ui_scale);
+                crate::ui::theme::apply_theme(ctx, fresh.theme_preset);
+                self.library.set_show_hidden(fresh.show_hidden_files);
+                self.library.set_central_scripts_dir(fresh.ai_scripts_dir.clone());
+                self.library.rescan();
+                if self.selected_collection.is_some() {
+                    self.refresh_active_collection();
+                }
+                self.intiface.set_server_url(fresh.intiface_url.clone());
+                self.set_volume(fresh.volume);
+                if let Some(player) = &mut self.embedded_player {
+                    player.set_brightness(fresh.video_brightness);
+                    player.set_contrast(fresh.video_contrast);
+                    player.set_gamma(fresh.video_gamma);
+                    player.set_saturation(fresh.video_saturation);
+                    player.set_deband(fresh.video_deband);
+                }
+                self.osd.show_toast("↺", "Settings reset to defaults", COLOR_EMERALD);
             }
         }
     }
@@ -1239,7 +1423,6 @@ impl FunsyncApp {
                                 });
 
                                 let cur_scripts_dir = self.config.read().ai_scripts_dir.clone();
-                                let mut dir_changed = false;
 
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Save Folder:").size(11.0).color(Color32::GRAY));
@@ -1248,24 +1431,9 @@ impl FunsyncApp {
                                             .size(11.0)
                                             .color(Color32::from_rgb(0, 229, 255)),
                                     );
-                                    if ui
-                                        .small_button("📂 Change...")
-                                        .on_hover_text("Choose another central folder for AI scripts")
-                                        .clicked()
-                                    {
-                                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                            {
-                                                let mut cfg = self.config.write();
-                                                cfg.ai_scripts_dir = folder.clone();
-                                                let _ = cfg.save();
-                                            }
-                                            self.library.set_central_scripts_dir(folder);
-                                            dir_changed = true;
-                                        }
-                                    }
                                 });
 
-                                if self.ai_dialog_variant != prev_variant || dir_changed {
+                                if self.ai_dialog_variant != prev_variant {
                                     let scripts_dir = self.config.read().ai_scripts_dir.clone();
                                     self.ai_dialog_params = AiJobParams::new_for_video(
                                         &video_path,
@@ -1346,7 +1514,7 @@ impl FunsyncApp {
                             let engine_ok = ai_dir.join("infer.py").exists();
 
                             if !engine_ok {
-                                ui.colored_label(Color32::from_rgb(255, 100, 100), format!("⚠️ Engine script not found at {}. Check Calibration drawer.", ai_dir.display()));
+                                ui.colored_label(Color32::from_rgb(255, 100, 100), format!("⚠️ Engine script not found at {}. Check Settings › AI Funscript.", ai_dir.display()));
                             }
 
                             ui.horizontal(|ui| {
@@ -1579,9 +1747,14 @@ impl eframe::App for FunsyncApp {
             }
         }
 
-        // Apply UI High-DPI Scaling
-        let current_scale = self.config.read().ui_scale;
+        // Apply UI High-DPI Scaling & OSD auto-hide timing
+        let (current_scale, current_theme, osd_hide_secs) = {
+            let cfg = self.config.read();
+            (clamp_ui_scale(cfg.ui_scale), cfg.theme_preset, cfg.osd_auto_hide_secs)
+        };
         ctx.set_pixels_per_point(current_scale);
+        self.osd.auto_hide_secs = osd_hide_secs;
+        let canvas_fill = ThemeTokens::for_preset(current_theme).canvas;
 
         // Sync embedded player state to mpv controller and worker
         if let Some(player) = &mut self.embedded_player {
@@ -1759,7 +1932,7 @@ impl eframe::App for FunsyncApp {
 
         // Render Central Panel based on AppMode
         egui::CentralPanel::default()
-            .frame(Frame::none().fill(COLOR_CANVAS))
+            .frame(Frame::none().fill(canvas_fill))
             .show(ctx, |ui| {
                 match self.app_mode {
                     AppMode::Player => {
@@ -1812,6 +1985,26 @@ impl eframe::App for FunsyncApp {
                             self.handle_library_event(event);
                         }
                     }
+                    AppMode::Settings => {
+                        let back_label = match self.previous_app_mode {
+                            AppMode::Player => "◀ Back to Player",
+                            _ => "◀ Back to Library",
+                        };
+                        let events = SettingsView::render(
+                            ctx,
+                            ui,
+                            &mut self.settings_view_state,
+                            &self.config,
+                            &intiface_stat,
+                            &self.thumbnails,
+                            &metrics,
+                            &mpv_stat,
+                            back_label,
+                        );
+                        for event in events {
+                            self.handle_settings_event(ctx, event);
+                        }
+                    }
                 }
             });
 
@@ -1856,6 +2049,35 @@ impl eframe::App for FunsyncApp {
                 self.open_file_dialog_async(ctx);
             }
 
+            // Ctrl + (= / Plus / - / 0): Quick UI Scale Zoom
+            if ctrl_down && ctx.input(|i| i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus)) {
+                let new_scale = {
+                    let mut cfg = self.config.write();
+                    cfg.ui_scale = clamp_ui_scale(((cfg.ui_scale + 0.10) * 20.0).round() / 20.0);
+                    let _ = cfg.save();
+                    cfg.ui_scale
+                };
+                ctx.set_pixels_per_point(new_scale);
+                self.osd.show_toast("🔍", &format!("UI Scale: {:.0}%", new_scale * 100.0), COLOR_CYAN);
+            } else if ctrl_down && ctx.input(|i| i.key_pressed(egui::Key::Minus)) {
+                let new_scale = {
+                    let mut cfg = self.config.write();
+                    cfg.ui_scale = clamp_ui_scale(((cfg.ui_scale - 0.10) * 20.0).round() / 20.0);
+                    let _ = cfg.save();
+                    cfg.ui_scale
+                };
+                ctx.set_pixels_per_point(new_scale);
+                self.osd.show_toast("🔍", &format!("UI Scale: {:.0}%", new_scale * 100.0), COLOR_CYAN);
+            } else if ctrl_down && ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
+                {
+                    let mut cfg = self.config.write();
+                    cfg.ui_scale = 1.0;
+                    let _ = cfg.save();
+                }
+                ctx.set_pixels_per_point(1.0);
+                self.osd.show_toast("🔍", "UI Scale: 100% (Reset)", COLOR_CYAN);
+            }
+
             // Space: Toggle Play/Pause
             if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
                 self.toggle_pause();
@@ -1882,6 +2104,12 @@ impl eframe::App for FunsyncApp {
                 } else if self.is_fullscreen {
                     self.toggle_fullscreen(ctx);
                     self.osd.show_toast("⛶", "Windowed", Color32::WHITE);
+                } else if self.app_mode == AppMode::Settings {
+                    if self.previous_app_mode == AppMode::Library {
+                        self.enter_library_mode();
+                    } else {
+                        self.app_mode = self.previous_app_mode;
+                    }
                 } else if self.app_mode == AppMode::Player {
                     self.enter_library_mode();
                 }
@@ -1918,22 +2146,25 @@ impl eframe::App for FunsyncApp {
             // L: Switch view between Player and Library
             if ctx.input(|i| i.key_pressed(egui::Key::L)) {
                 match self.app_mode {
-                    AppMode::Player => self.enter_library_mode(),
+                    AppMode::Player | AppMode::Settings => self.enter_library_mode(),
                     AppMode::Library => self.app_mode = AppMode::Player,
                 }
             }
 
             // Keymap Preset Seek & Volume Actions
-            let preset = self.config.read().keymap_preset;
+            let (preset, seek_step) = {
+                let cfg = self.config.read();
+                (cfg.keymap_preset, cfg.seek_step_secs.clamp(1.0, 60.0))
+            };
             match preset {
                 KeymapPreset::Default => {
                     if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-                        self.seek_relative(-5.0);
-                        self.osd.show_toast("⏪", "-5s Seek", Color32::from_rgb(56, 189, 248));
+                        self.seek_relative(-seek_step);
+                        self.osd.show_toast("⏪", &format!("-{:.0}s Seek", seek_step), Color32::from_rgb(56, 189, 248));
                     }
                     if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-                        self.seek_relative(5.0);
-                        self.osd.show_toast("⏩", "+5s Seek", Color32::from_rgb(56, 189, 248));
+                        self.seek_relative(seek_step);
+                        self.osd.show_toast("⏩", &format!("+{:.0}s Seek", seek_step), Color32::from_rgb(56, 189, 248));
                     }
                     if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
                         self.adjust_volume(5.0);
@@ -1954,12 +2185,12 @@ impl eframe::App for FunsyncApp {
                 }
                 KeymapPreset::Mpv => {
                     if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-                        self.seek_relative(-5.0);
-                        self.osd.show_toast("⏪", "-5s Seek", Color32::from_rgb(56, 189, 248));
+                        self.seek_relative(-seek_step);
+                        self.osd.show_toast("⏪", &format!("-{:.0}s Seek", seek_step), Color32::from_rgb(56, 189, 248));
                     }
                     if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-                        self.seek_relative(5.0);
-                        self.osd.show_toast("⏩", "+5s Seek", Color32::from_rgb(56, 189, 248));
+                        self.seek_relative(seek_step);
+                        self.osd.show_toast("⏩", &format!("+{:.0}s Seek", seek_step), Color32::from_rgb(56, 189, 248));
                     }
                     if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
                         self.seek_relative(60.0);
@@ -2073,7 +2304,7 @@ impl eframe::App for FunsyncApp {
         }
 
         // Overlays & Dialogs
-        CalibrationDrawer::render(
+        if CalibrationDrawer::render(
             ctx,
             &mut self.calibration_drawer_open,
             &mut self.right_drawer_tab,
@@ -2082,7 +2313,9 @@ impl eframe::App for FunsyncApp {
             &self.worker,
             &metrics,
             &mut self.embedded_player,
-        );
+        ) {
+            self.open_settings();
+        }
 
         self.render_queue_drawer(ctx);
 
