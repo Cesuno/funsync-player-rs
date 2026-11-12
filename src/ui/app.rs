@@ -391,6 +391,7 @@ impl FunsyncApp {
                 player.get_duration().unwrap_or(0.0),
                 paused,
                 player.get_speed(),
+                player.is_paused_for_cache(),
             );
             if paused {
                 self.worker.pause_sync();
@@ -975,7 +976,8 @@ impl eframe::App for FunsyncApp {
             let paused = player.is_paused();
             let spd = player.get_speed();
             let path = player.get_path();
-            self.mpv.update_from_embedded(path, cur_pos, dur, paused, spd);
+            let paused_for_cache = player.is_paused_for_cache();
+            self.mpv.update_from_embedded(path, cur_pos, dur, paused, spd, paused_for_cache);
 
             if player.eof_reached() && self.config.read().auto_next_on_eof {
                 self.play_next();

@@ -287,6 +287,20 @@ impl EmbeddedPlayer {
         Ok(())
     }
 
+    pub fn seek_keyframes(&mut self, seconds: f64) -> Result<()> {
+        let sec_str = format!("{seconds:.3}");
+        self.mpv.command("seek", &[&sec_str, "absolute+keyframes"])?;
+        self.last_known_pos.set(seconds);
+        Ok(())
+    }
+
+    pub fn seek_exact(&mut self, seconds: f64) -> Result<()> {
+        let sec_str = format!("{seconds:.3}");
+        self.mpv.command("seek", &[&sec_str, "absolute+exact"])?;
+        self.last_known_pos.set(seconds);
+        Ok(())
+    }
+
     pub fn set_volume(&mut self, volume: f64) -> Result<()> {
         self.mpv.set_property("volume", volume.clamp(0.0, 100.0))?;
         Ok(())
@@ -353,6 +367,10 @@ impl EmbeddedPlayer {
         } else {
             self.last_known_paused.get()
         }
+    }
+
+    pub fn is_paused_for_cache(&self) -> bool {
+        self.mpv.get_property::<bool>("paused-for-cache").unwrap_or(false)
     }
 
     pub fn get_speed(&self) -> f64 {
@@ -424,5 +442,158 @@ impl EmbeddedPlayer {
     #[allow(dead_code)]
     pub fn destroy(&mut self, gl: &glow::Context) {
         self.framebuffer.destroy(gl);
+    }
+
+    /// Returns all tracks parsed from libmpv's track-list property
+    pub fn get_track_list(&self) -> Vec<MediaTrack> {
+        let count = self.mpv.get_property::<i64>("track-list/count").unwrap_or(0);
+        let mut tracks = Vec::with_capacity(count as usize);
+
+        for i in 0..count {
+            let track_type = self
+                .mpv
+                .get_property::<String>(&format!("track-list/{}/type", i))
+                .unwrap_or_default();
+            let id = self
+                .mpv
+                .get_property::<i64>(&format!("track-list/{}/id", i))
+                .unwrap_or(0);
+            let title = self
+                .mpv
+                .get_property::<String>(&format!("track-list/{}/title", i))
+                .unwrap_or_default();
+            let lang = self
+                .mpv
+                .get_property::<String>(&format!("track-list/{}/lang", i))
+                .unwrap_or_default();
+            let is_selected = self
+                .mpv
+                .get_property::<bool>(&format!("track-list/{}/selected", i))
+                .unwrap_or(false);
+            let is_external = self
+                .mpv
+                .get_property::<bool>(&format!("track-list/{}/external", i))
+                .unwrap_or(false);
+
+            tracks.push(MediaTrack {
+                id,
+                track_type,
+                title,
+                lang,
+                is_selected,
+                is_external,
+            });
+        }
+
+        tracks
+    }
+
+    /// Gets audio tracks
+    pub fn get_audio_tracks(&self) -> Vec<MediaTrack> {
+        self.get_track_list()
+            .into_iter()
+            .filter(|t| t.track_type == "audio")
+            .collect()
+    }
+
+    /// Gets subtitle tracks
+    pub fn get_subtitle_tracks(&self) -> Vec<MediaTrack> {
+        self.get_track_list()
+            .into_iter()
+            .filter(|t| t.track_type == "sub")
+            .collect()
+    }
+
+    /// Sets the active audio track ID (or 0 for disable)
+    pub fn set_audio_track(&self, id: i64) -> Result<()> {
+        if id <= 0 {
+            self.mpv.set_property("aid", "no").context("Failed to disable audio track")
+        } else {
+            self.mpv.set_property("aid", id).context("Failed to set audio track")
+        }
+    }
+
+    /// Sets the active subtitle track ID (or 0 for disable)
+    pub fn set_subtitle_track(&self, id: i64) -> Result<()> {
+        if id <= 0 {
+            self.mpv.set_property("sid", "no").context("Failed to disable subtitle track")
+        } else {
+            self.mpv.set_property("sid", id).context("Failed to set subtitle track")
+        }
+    }
+
+    /// Gets the current subtitle delay in seconds
+    pub fn get_subtitle_delay(&self) -> f64 {
+        self.mpv.get_property::<f64>("sub-delay").unwrap_or(0.0)
+    }
+
+    /// Sets the subtitle delay in seconds (e.g. +0.100s or -0.100s)
+    pub fn set_subtitle_delay(&self, delay_sec: f64) -> Result<()> {
+        self.mpv.set_property("sub-delay", delay_sec).context("Failed to set subtitle delay")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaTrack {
+    pub id: i64,
+    pub track_type: String, // "audio", "sub", "video"
+    pub title: String,
+    pub lang: String,
+    pub is_selected: bool,
+    pub is_external: bool,
+}
+
+impl MediaTrack {
+    pub fn display_name(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.title.is_empty() {
+            parts.push(self.title.clone());
+        }
+        if !self.lang.is_empty() {
+            parts.push(format!("[{}]", self.lang.to_uppercase()));
+        }
+        if parts.is_empty() {
+            format!("Track #{}", self.id)
+        } else {
+            parts.join(" ")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_media_track_display_name() {
+        let t1 = MediaTrack {
+            id: 1,
+            track_type: "audio".into(),
+            title: "English 5.1".into(),
+            lang: "eng".into(),
+            is_selected: true,
+            is_external: false,
+        };
+        assert_eq!(t1.display_name(), "English 5.1 [ENG]");
+
+        let t2 = MediaTrack {
+            id: 2,
+            track_type: "sub".into(),
+            title: "".into(),
+            lang: "jpn".into(),
+            is_selected: false,
+            is_external: true,
+        };
+        assert_eq!(t2.display_name(), "[JPN]");
+
+        let t3 = MediaTrack {
+            id: 3,
+            track_type: "audio".into(),
+            title: "".into(),
+            lang: "".into(),
+            is_selected: false,
+            is_external: false,
+        };
+        assert_eq!(t3.display_name(), "Track #3");
     }
 }

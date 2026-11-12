@@ -16,6 +16,7 @@ pub struct MpvStatus {
     pub duration_secs: f64,
     pub paused: bool,
     pub speed: f64,
+    pub paused_for_cache: bool,
 }
 
 pub struct MpvController {
@@ -40,6 +41,7 @@ impl MpvController {
             duration_secs: 0.0,
             paused: false,
             speed: 1.0,
+            paused_for_cache: false,
         }));
 
         let eof_reached = Arc::new(AtomicBool::new(false));
@@ -85,6 +87,7 @@ impl MpvController {
                             json!({"command": ["observe_property", 4, "speed"]}).to_string() + "\n",
                             json!({"command": ["observe_property", 5, "eof-reached"]}).to_string() + "\n",
                             json!({"command": ["observe_property", 6, "path"]}).to_string() + "\n",
+                            json!({"command": ["observe_property", 7, "paused-for-cache"]}).to_string() + "\n",
                         ];
                         for cmd in &observe_cmds {
                             let _ = write_stream.write_all(cmd.as_bytes());
@@ -151,6 +154,11 @@ impl MpvController {
                                                             "pause" => {
                                                                 if let Some(p) = data.as_bool() {
                                                                     s.paused = p;
+                                                                }
+                                                            }
+                                                            "paused-for-cache" => {
+                                                                if let Some(p) = data.as_bool() {
+                                                                    s.paused_for_cache = p;
                                                                 }
                                                             }
                                                             "speed" => {
@@ -387,7 +395,15 @@ impl MpvController {
         self.file_changed.write().take()
     }
 
-    pub fn update_from_embedded(&self, file: Option<PathBuf>, pos: f64, dur: f64, paused: bool, speed: f64) {
+    pub fn update_from_embedded(
+        &self,
+        file: Option<PathBuf>,
+        pos: f64,
+        dur: f64,
+        paused: bool,
+        speed: f64,
+        paused_for_cache: bool,
+    ) {
         self.is_embedded.store(true, Ordering::Relaxed);
         let mut s = self.status.write();
         s.is_active = file.is_some();
@@ -396,6 +412,7 @@ impl MpvController {
         s.duration_secs = dur;
         s.paused = paused;
         s.speed = speed;
+        s.paused_for_cache = paused_for_cache;
     }
 
     pub fn stop_external(&self) {
