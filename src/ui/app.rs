@@ -7,6 +7,7 @@ use crate::mpv_controller::MpvController;
 use crate::sync_worker::SyncWorker;
 use crate::thumbnails::ThumbnailManager;
 use crate::ui::calibration_drawer::CalibrationDrawer;
+use crate::ui::debug_console::{log, DebugConsoleState, LogLevel, LogSubsystem};
 use crate::ui::library_view::{LibraryEvent, LibraryView, LibraryViewState};
 use crate::ui::osd::OsdController;
 use crate::ui::picture_popover::PicturePopover;
@@ -57,6 +58,8 @@ pub struct FunsyncApp {
     ai_dialog_preset: AiStylePreset,
     ai_dialog_params: AiJobParams,
     pub osd: OsdController,
+    pub show_debug_console: bool,
+    pub debug_console: DebugConsoleState,
 }
 
 impl FunsyncApp {
@@ -95,6 +98,8 @@ impl FunsyncApp {
 
         crate::ui::theme::setup_custom_theme(&cc.egui_ctx);
 
+        log(LogSubsystem::General, LogLevel::Info, "FunSync Player initialized.");
+
         Self {
             config,
             library,
@@ -127,6 +132,8 @@ impl FunsyncApp {
             ai_dialog_preset: AiStylePreset::Balanced,
             ai_dialog_params: AiJobParams::default(),
             osd: OsdController::new(),
+            show_debug_console: false,
+            debug_console: DebugConsoleState::new(),
         }
     }
 
@@ -1136,6 +1143,9 @@ impl eframe::App for FunsyncApp {
         }
 
         // Global Keyboard Shortcuts
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::F12)) {
+            self.show_debug_console = !self.show_debug_console;
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
             self.toggle_pause();
             let p = self.worker.get_metrics().is_playing;
@@ -1233,5 +1243,7 @@ impl eframe::App for FunsyncApp {
         );
 
         self.render_ai_generator_dialog(ctx);
+
+        self.debug_console.render(ctx, &mut self.show_debug_console);
     }
 }

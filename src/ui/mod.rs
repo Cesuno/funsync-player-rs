@@ -1,5 +1,6 @@
 pub mod app;
 pub mod calibration_drawer;
+pub mod debug_console;
 pub mod library_view;
 pub mod osd;
 pub mod picture_popover;
