@@ -1,7 +1,8 @@
 use crate::ai_generator::AiStylePreset;
 use crate::config::{
-    clamp_ui_scale, default_ai_scripts_dir, AppConfig, AspectRatioMode, KeymapPreset,
-    StartupDirMode, ThemePreset, MAX_UI_SCALE, MIN_UI_SCALE,
+    clamp_ui_scale, default_ai_scripts_dir, AiInferStyle, AppConfig, AspectRatioMode,
+    KeymapPreset, MpvQualityPreset, PlaybackRepeatMode, StartupDirMode, ThemePreset,
+    KEYBINDING_ACTIONS, MAX_UI_SCALE, MIN_UI_SCALE,
 };
 use crate::intiface::{ConnectionStatus, IntifaceState};
 use crate::mpv_controller::MpvStatus;
@@ -68,6 +69,9 @@ pub enum SettingsEvent {
     SetUiScale(f32),
     SetThemePreset(ThemePreset),
     SetVolume(f64),
+    SetMpvQuality(MpvQualityPreset),
+    SetKeybinding(String, String),
+    ResetKeybindings,
     ApplyPictureSettings,
     ReconnectIntiface(String),
     ScanIntiface,
@@ -90,6 +94,7 @@ pub struct SettingsViewState {
     pub intiface_url_buf: String,
     pub intiface_url_dirty: bool,
     pub confirm_reset_all: bool,
+    pub rebinding_action: Option<String>,
 }
 
 impl Default for SettingsViewState {
@@ -101,6 +106,7 @@ impl Default for SettingsViewState {
             intiface_url_buf: String::new(),
             intiface_url_dirty: false,
             confirm_reset_all: false,
+            rebinding_action: None,
         }
     }
 }
@@ -345,7 +351,7 @@ impl SettingsView {
                         }
 
                         if (!searching && state.category == SettingsCategory::Playback)
-                            || (searching && matches_query(&query, &["playback", "video", "auto", "next", "resume", "history", "volume", "seek", "step", "arrow", "aspect", "ratio", "picture", "brightness", "contrast", "gamma", "saturation", "deband", "shader"]))
+                            || (searching && matches_query(&query, &["playback", "video", "auto", "next", "resume", "history", "volume", "seek", "step", "arrow", "aspect", "ratio", "picture", "brightness", "contrast", "gamma", "saturation", "deband", "shader", "quality", "preset", "repeat", "mpv", "lanczos"]))
                         {
                             any_match = true;
                             render_playback_section(ui, &mut cfg, &mut cfg_changed, &tokens, &mut events);
@@ -359,17 +365,17 @@ impl SettingsView {
                         }
 
                         if (!searching && state.category == SettingsCategory::AiEngine)
-                            || (searching && matches_query(&query, &["ai", "funscript", "infer", "preset", "auto", "generate", "script", "engine", "storage", "directory", "folder"]))
+                            || (searching && matches_query(&query, &["ai", "funscript", "infer", "preset", "auto", "generate", "script", "engine", "storage", "directory", "folder", "kick", "dsp", "bounce", "style", "clench", "cock"]))
                         {
                             any_match = true;
                             render_ai_section(ui, &mut cfg, &mut cfg_changed, &tokens, &mut events);
                         }
 
                         if (!searching && state.category == SettingsCategory::Controls)
-                            || (searching && matches_query(&query, &["keymap", "shortcut", "hotkey", "keyboard", "mouse", "control", "mpv", "vlc", "binding"]))
+                            || (searching && matches_query(&query, &["keymap", "shortcut", "hotkey", "keyboard", "mouse", "control", "mpv", "vlc", "binding", "rebind", "key"]))
                         {
                             any_match = true;
-                            render_controls_section(ui, &mut cfg, &mut cfg_changed, &tokens);
+                            render_controls_section(ctx, ui, state, &mut cfg, &mut cfg_changed, &tokens, &mut events);
                         }
 
                         if (!searching && state.category == SettingsCategory::Library)
@@ -644,6 +650,22 @@ fn render_playback_section(
                 *cfg_changed = true;
             }
 
+            ui.add_space(6.0);
+            ui.label(RichText::new("Playlist Repeat Mode:").size(12.0).strong());
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for mode in [
+                    PlaybackRepeatMode::Off,
+                    PlaybackRepeatMode::RepeatAll,
+                    PlaybackRepeatMode::RepeatOne,
+                ] {
+                    if pill_button(ui, mode.display_name(), cfg.repeat_mode == mode, tokens.accent_primary).clicked() {
+                        cfg.repeat_mode = mode;
+                        *cfg_changed = true;
+                    }
+                }
+            });
+
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui
@@ -726,6 +748,28 @@ fn render_playback_section(
                     }
                 }
             });
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("Video Decoder & Scaling Quality Preset:").size(12.0).strong());
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for preset in [
+                    MpvQualityPreset::Performance,
+                    MpvQualityPreset::Balanced,
+                    MpvQualityPreset::HighQuality,
+                ] {
+                    if pill_button(ui, preset.display_name(), cfg.mpv_quality == preset, tokens.accent_primary).clicked() {
+                        cfg.mpv_quality = preset;
+                        *cfg_changed = true;
+                        events.push(SettingsEvent::SetMpvQuality(preset));
+                    }
+                }
+            });
+            ui.label(
+                RichText::new("Balances GPU shader scaling (bilinear vs ewa_lanczossharp) and deband processing.")
+                    .size(11.0)
+                    .color(tokens.text_muted),
+            );
         },
     );
 
@@ -985,6 +1029,83 @@ fn render_ai_section(
                     .size(11.0)
                     .color(tokens.text_muted),
             );
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(RichText::new("Inference Style Mode:").size(12.0).strong());
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for style in [AiInferStyle::Music, AiInferStyle::Clench, AiInferStyle::CockHero] {
+                    if pill_button(ui, style.display_name(), cfg.ai_infer_style == style, tokens.accent_primary).clicked() {
+                        cfg.ai_infer_style = style;
+                        *cfg_changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            *cfg_changed |= ui
+                .add(
+                    egui::Slider::new(&mut cfg.ai_kick_sensitivity, 0.2..=2.5)
+                        .step_by(0.05)
+                        .text("Kick Sensitivity"),
+                )
+                .changed();
+            *cfg_changed |= ui
+                .add(
+                    egui::Slider::new(&mut cfg.ai_kick_boost, 0.5..=2.5)
+                        .step_by(0.05)
+                        .text("Kick Accent Boost"),
+                )
+                .changed();
+            *cfg_changed |= ui
+                .add(
+                    egui::Slider::new(&mut cfg.ai_window_sec, 5.0..=60.0)
+                        .step_by(1.0)
+                        .suffix(" s")
+                        .text("Analysis Window Length"),
+                )
+                .changed();
+            *cfg_changed |= ui
+                .add(
+                    egui::Slider::new(&mut cfg.ai_latency_ms, -250.0..=250.0)
+                        .step_by(5.0)
+                        .suffix(" ms")
+                        .text("AI Beat Alignment Offset"),
+                )
+                .changed();
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(&mut cfg.ai_dsp_only, "DSP-Only Mode (Skip Neural Model)")
+                    .on_hover_text("Fast acoustic beat detection without GPU/PyTorch neural inference.")
+                    .changed()
+                {
+                    *cfg_changed = true;
+                }
+                if ui
+                    .checkbox(&mut cfg.ai_no_bounce, "No-Bounce Mode")
+                    .on_hover_text("Hold peaks cleanly without synthetic intermediate bounce strokes.")
+                    .changed()
+                {
+                    *cfg_changed = true;
+                }
+            });
+
+            ui.add_space(6.0);
+            if ui.small_button("↺ Reset AI Tuning Defaults").clicked() {
+                let d = AppConfig::default();
+                cfg.ai_infer_style = d.ai_infer_style;
+                cfg.ai_kick_sensitivity = d.ai_kick_sensitivity;
+                cfg.ai_kick_boost = d.ai_kick_boost;
+                cfg.ai_dsp_only = d.ai_dsp_only;
+                cfg.ai_no_bounce = d.ai_no_bounce;
+                cfg.ai_window_sec = d.ai_window_sec;
+                cfg.ai_latency_ms = d.ai_latency_ms;
+                *cfg_changed = true;
+            }
         },
     );
 
@@ -1063,12 +1184,128 @@ fn render_ai_section(
     );
 }
 
+fn format_captured_shortcut(key: egui::Key, mods: egui::Modifiers) -> Option<String> {
+    let key_name: &str = match key {
+        egui::Key::Space => "Space",
+        egui::Key::Enter => "Enter",
+        egui::Key::Tab => "Tab",
+        egui::Key::Backspace => "Backspace",
+        egui::Key::Escape => "Escape",
+        egui::Key::ArrowLeft => "Left",
+        egui::Key::ArrowRight => "Right",
+        egui::Key::ArrowUp => "Up",
+        egui::Key::ArrowDown => "Down",
+        egui::Key::OpenBracket => "[",
+        egui::Key::CloseBracket => "]",
+        egui::Key::Backslash => "\\",
+        egui::Key::Comma => ",",
+        egui::Key::Period => ".",
+        egui::Key::Minus => "-",
+        egui::Key::Plus => "+",
+        egui::Key::Equals => "=",
+        egui::Key::Slash => "/",
+        egui::Key::F1 => "F1",
+        egui::Key::F2 => "F2",
+        egui::Key::F3 => "F3",
+        egui::Key::F4 => "F4",
+        egui::Key::F5 => "F5",
+        egui::Key::F6 => "F6",
+        egui::Key::F7 => "F7",
+        egui::Key::F8 => "F8",
+        egui::Key::F9 => "F9",
+        egui::Key::F10 => "F10",
+        egui::Key::F11 => "F11",
+        egui::Key::F12 => "F12",
+        egui::Key::A => "A",
+        egui::Key::B => "B",
+        egui::Key::C => "C",
+        egui::Key::D => "D",
+        egui::Key::E => "E",
+        egui::Key::F => "F",
+        egui::Key::G => "G",
+        egui::Key::H => "H",
+        egui::Key::I => "I",
+        egui::Key::J => "J",
+        egui::Key::K => "K",
+        egui::Key::L => "L",
+        egui::Key::M => "M",
+        egui::Key::N => "N",
+        egui::Key::O => "O",
+        egui::Key::P => "P",
+        egui::Key::Q => "Q",
+        egui::Key::R => "R",
+        egui::Key::S => "S",
+        egui::Key::T => "T",
+        egui::Key::U => "U",
+        egui::Key::V => "V",
+        egui::Key::W => "W",
+        egui::Key::X => "X",
+        egui::Key::Y => "Y",
+        egui::Key::Z => "Z",
+        egui::Key::Num0 => "0",
+        egui::Key::Num1 => "1",
+        egui::Key::Num2 => "2",
+        egui::Key::Num3 => "3",
+        egui::Key::Num4 => "4",
+        egui::Key::Num5 => "5",
+        egui::Key::Num6 => "6",
+        egui::Key::Num7 => "7",
+        egui::Key::Num8 => "8",
+        egui::Key::Num9 => "9",
+        _ => return None,
+    };
+
+    let mut parts = Vec::new();
+    if mods.ctrl || mods.command {
+        parts.push("Ctrl");
+    }
+    if mods.alt {
+        parts.push("Alt");
+    }
+    if mods.shift {
+        parts.push("Shift");
+    }
+    parts.push(key_name);
+    Some(parts.join("+"))
+}
+
 fn render_controls_section(
+    ctx: &Context,
     ui: &mut Ui,
+    state: &mut SettingsViewState,
     cfg: &mut AppConfig,
     cfg_changed: &mut bool,
     tokens: &ThemeTokens,
+    events: &mut Vec<SettingsEvent>,
 ) {
+    // Capture keypress when waiting for interactive rebind
+    if let Some(action_id) = state.rebinding_action.clone() {
+        let captured = ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    return Some((*key, *modifiers));
+                }
+            }
+            None
+        });
+        if let Some((key, mods)) = captured {
+            if key == egui::Key::Escape && !mods.ctrl && !mods.alt && !mods.shift && !mods.command {
+                state.rebinding_action = None;
+            } else if let Some(formatted) = format_captured_shortcut(key, mods) {
+                cfg.keybindings.insert(action_id.clone(), formatted.clone());
+                *cfg_changed = true;
+                events.push(SettingsEvent::SetKeybinding(action_id, formatted));
+                state.rebinding_action = None;
+            }
+        }
+    }
+
     setting_card(
         ui,
         tokens,
@@ -1080,7 +1317,9 @@ fn render_controls_section(
                     if pill_button(ui, preset.display_name(), cfg.keymap_preset == preset, tokens.accent_primary).clicked() {
                         cfg.keymap_preset = preset;
                         cfg.keybindings = preset.get_keybindings();
+                        state.rebinding_action = None;
                         *cfg_changed = true;
+                        events.push(SettingsEvent::ResetKeybindings);
                     }
                 }
             });
@@ -1090,14 +1329,87 @@ fn render_controls_section(
     setting_card(
         ui,
         tokens,
-        "📋 Active Shortcuts Reference",
+        "⌨ Custom Keybinding Editor",
+        Some("Click any action's binding button and press the desired key combination (Esc cancels)."),
+        |ui| {
+            ui.horizontal(|ui| {
+                if ui.small_button("↺ Reset Preset Defaults").clicked() {
+                    cfg.keybindings = cfg.keymap_preset.get_keybindings();
+                    state.rebinding_action = None;
+                    *cfg_changed = true;
+                    events.push(SettingsEvent::ResetKeybindings);
+                }
+                if state.rebinding_action.is_some() {
+                    ui.label(
+                        RichText::new("Listening for keypress... press Esc to cancel.")
+                            .size(11.5)
+                            .color(COLOR_AMBER)
+                            .strong(),
+                    );
+                }
+            });
+            ui.add_space(6.0);
+
+            let effective = cfg.effective_keybindings();
+            let preset_defaults = cfg.keymap_preset.get_keybindings();
+            egui::Grid::new("settings_custom_keybindings_grid")
+                .num_columns(3)
+                .spacing([18.0, 6.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    for &(action_id, action_label) in KEYBINDING_ACTIONS {
+                        ui.label(RichText::new(action_label).size(11.5).color(tokens.text_primary));
+
+                        let is_listening = state.rebinding_action.as_deref() == Some(action_id);
+                        let current_binding = effective
+                            .get(action_id)
+                            .map(|s| s.as_str())
+                            .unwrap_or("Unbound");
+                        let btn_text = if is_listening {
+                            "Press key... [Esc]"
+                        } else {
+                            current_binding
+                        };
+                        if pill_button(ui, btn_text, is_listening, tokens.accent_primary).clicked() {
+                            state.rebinding_action = if is_listening {
+                                None
+                            } else {
+                                Some(action_id.to_string())
+                            };
+                        }
+
+                        let default_val = preset_defaults
+                            .get(action_id)
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        if current_binding != default_val {
+                            if ui.small_button("↺").on_hover_text("Restore preset default").clicked() {
+                                cfg.keybindings.insert(action_id.to_string(), default_val.to_string());
+                                *cfg_changed = true;
+                                events.push(SettingsEvent::SetKeybinding(
+                                    action_id.to_string(),
+                                    default_val.to_string(),
+                                ));
+                            }
+                        } else {
+                            ui.label("");
+                        }
+                        ui.end_row();
+                    }
+                });
+        },
+    );
+
+    setting_card(
+        ui,
+        tokens,
+        "📋 Additional Mouse & System Shortcuts",
         Some("Global keyboard and mouse controls available in Library and Cinema Player."),
         |ui| {
             let seek_txt = format!("±{:.0}s", cfg.seek_step_secs);
             let shortcuts: Vec<(&str, String)> = vec![
-                ("Space / Left-Click Video", "Play / Pause".to_string()),
-                ("F / F11 / Double-Click", "Toggle Fullscreen".to_string()),
-                ("Shift + Esc  or  X", "Emergency Stop All Toys".to_string()),
+                ("Left-Click Video / Middle-Click", "Play / Pause (respects click-pause setting)".to_string()),
+                ("F11 / Double-Click Video", "Toggle Fullscreen".to_string()),
                 ("Ctrl + + / Ctrl + - / Ctrl + 0", "Zoom UI Scale In / Out / Reset".to_string()),
                 ("Left / Right Arrows", match cfg.keymap_preset {
                     KeymapPreset::Default | KeymapPreset::Mpv => format!("Seek {seek_txt}"),
@@ -1109,21 +1421,10 @@ fn render_controls_section(
                     KeymapPreset::Vlc => "Volume ±5%".to_string(),
                 }),
                 ("Mouse Wheel on Video", "Adjust Volume".to_string()),
-                ("M", "Mute / Unmute".to_string()),
-                ("N / P", "Next / Previous Video".to_string()),
-                ("S", "Toggle Shuffle".to_string()),
-                ("A", "Cycle Aspect Ratio".to_string()),
-                ("Q", "Toggle Playback Queue Drawer".to_string()),
-                ("L", "Switch between Library & Player".to_string()),
-                ("[ / ]", match cfg.keymap_preset {
-                    KeymapPreset::Mpv => "Playback Speed -0.1x / +0.1x".to_string(),
-                    _ => "Nudge Sync Offset -10ms / +10ms (or A-B Loop in menu)".to_string(),
-                }),
-                ("\\", "Clear A-B Loop".to_string()),
-                ("Ctrl + H (Library)", "Toggle Hidden Files".to_string()),
-                ("Ctrl + F (Library)", "Focus Search Bar".to_string()),
+                ("Alt + Left / Right / Up", "Library Folder History Back / Forward / Parent".to_string()),
+                ("Ctrl + H / Ctrl + F / Ctrl + L", "Toggle Hidden / Search / Edit Path Bar (Library)".to_string()),
+                ("F5", "Refresh Current Library Folder".to_string()),
                 ("F12", "Toggle Diagnostics Log Console".to_string()),
-                ("Ctrl + O", "Open Video File Picker".to_string()),
             ];
 
             egui::Grid::new("settings_shortcuts_grid")

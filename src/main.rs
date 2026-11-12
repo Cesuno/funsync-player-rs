@@ -17,6 +17,7 @@ use intiface::IntifaceClient;
 use library::LibraryManager;
 use mpv_controller::MpvController;
 use parking_lot::RwLock;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use sync_worker::SyncWorker;
 use thumbnails::ThumbnailManager;
@@ -40,8 +41,23 @@ fn main() -> eframe::Result {
     };
     intiface.set_config(config.clone());
 
-    // 4. Initialize Library Manager with initial directory and hidden file setting
-    let initial_dir = config.read().get_initial_dir();
+    // 4. Resolve optional CLI file/folder argument, then initialize Library Manager
+    let cli_arg = std::env::args_os().nth(1).map(PathBuf::from);
+    let (initial_dir, initial_media) = if let Some(arg_path) = cli_arg.filter(|p| p.exists()) {
+        if arg_path.is_dir() {
+            (arg_path, None)
+        } else if library::is_media_file(&arg_path) {
+            let parent = arg_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| config.read().get_initial_dir());
+            (parent, Some(arg_path))
+        } else {
+            (config.read().get_initial_dir(), None)
+        }
+    } else {
+        (config.read().get_initial_dir(), None)
+    };
     let show_hidden = config.read().show_hidden_files;
     let central_scripts = config.read().ai_scripts_dir.clone();
     let library = LibraryManager::new(initial_dir, show_hidden, Some(central_scripts));
@@ -90,6 +106,7 @@ fn main() -> eframe::Result {
                 intiface,
                 worker,
                 thumbnails,
+                initial_media,
             )))
         }),
     )

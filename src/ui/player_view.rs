@@ -1,11 +1,11 @@
-use crate::config::AspectRatioMode;
+use crate::config::{AspectRatioMode, PlaybackRepeatMode};
 use crate::embedded_player::EmbeddedPlayer;
 use crate::intiface::{ConnectionStatus, IntifaceState};
 use crate::mpv_controller::MpvStatus;
 use crate::sync_worker::LivePlaybackMetrics;
 use crate::thumbnails::ThumbnailManager;
 use crate::ui::osd::OsdController;
-use crate::ui::theme::{badge_pill, COLOR_AMBER, COLOR_CYAN, COLOR_ROSE};
+use crate::ui::theme::{COLOR_AMBER, COLOR_CYAN, COLOR_ROSE};
 use crate::ui::timeline::{format_time, TimelineWidget};
 use egui::{Color32, Context, Pos2, Rect, RichText, Rounding, Stroke, Ui, Vec2};
 use std::path::PathBuf;
@@ -28,9 +28,10 @@ pub enum PlayerEvent {
     PlayNext,
     PlayPrev,
     ToggleShuffle,
+    CycleRepeatMode,
     SetSpeed(f64),
     ToggleToysDrawer,
-    TogglePicturePopover,
+    ToggleShadersDrawer,
     OpenAiDialog(PathBuf),
     TogglePanic,
     SwitchScript(PathBuf),
@@ -42,9 +43,106 @@ pub enum PlayerEvent {
     SetLoopB(f64),
     ClearLoop,
     SetAudioTrack(i64),
+    AdjustAudioDelay(f64),
     SetSubtitleTrack(i64),
     AdjustSubtitleDelay(f64),
+    PickExternalSubtitle,
+    PickExternalFunscript,
+    FrameStepForward,
+    FrameStepBack,
+    TakeScreenshot,
     OpenSettings,
+}
+
+fn render_audio_menu_contents(
+    ui: &mut Ui,
+    player: &EmbeddedPlayer,
+    events: &mut Vec<PlayerEvent>,
+    close_on_pick: bool,
+) {
+    let audio_tracks = player.get_audio_tracks();
+    if audio_tracks.is_empty() {
+        ui.label(RichText::new("No selectable audio streams").size(11.0).color(Color32::GRAY));
+    } else {
+        for track in audio_tracks {
+            if ui.selectable_label(track.is_selected, track.display_name()).clicked() {
+                events.push(PlayerEvent::SetAudioTrack(track.id));
+                if close_on_pick {
+                    ui.close_menu();
+                }
+            }
+        }
+    }
+    ui.separator();
+    let cur_audio_delay = player.get_audio_delay();
+    ui.label(
+        RichText::new(format!("Audio Delay: {:+.2}s", cur_audio_delay))
+            .size(11.0)
+            .color(Color32::from_rgb(148, 163, 184)),
+    );
+    ui.horizontal(|ui| {
+        if ui.small_button("-100ms").clicked() {
+            events.push(PlayerEvent::AdjustAudioDelay(-0.100));
+        }
+        if ui.small_button("+100ms").clicked() {
+            events.push(PlayerEvent::AdjustAudioDelay(0.100));
+        }
+        if cur_audio_delay.abs() > 0.001 && ui.small_button("Reset").clicked() {
+            events.push(PlayerEvent::AdjustAudioDelay(-cur_audio_delay));
+        }
+    });
+}
+
+fn render_subtitle_menu_contents(
+    ui: &mut Ui,
+    player: &EmbeddedPlayer,
+    events: &mut Vec<PlayerEvent>,
+    close_on_pick: bool,
+) {
+    let sub_tracks = player.get_subtitle_tracks();
+    let has_selected_sub = sub_tracks.iter().any(|t| t.is_selected);
+    if ui.selectable_label(!has_selected_sub, "Disable Subtitles").clicked() {
+        events.push(PlayerEvent::SetSubtitleTrack(0));
+        if close_on_pick {
+            ui.close_menu();
+        }
+    }
+    if !sub_tracks.is_empty() {
+        ui.separator();
+        for track in sub_tracks {
+            if ui.selectable_label(track.is_selected, track.display_name()).clicked() {
+                events.push(PlayerEvent::SetSubtitleTrack(track.id));
+                if close_on_pick {
+                    ui.close_menu();
+                }
+            }
+        }
+    }
+    ui.separator();
+    if ui.button("📂 Load Subtitle...").clicked() {
+        events.push(PlayerEvent::PickExternalSubtitle);
+        if close_on_pick {
+            ui.close_menu();
+        }
+    }
+    ui.separator();
+    let cur_sub_delay = player.get_subtitle_delay();
+    ui.label(
+        RichText::new(format!("Sub Delay: {:+.2}s", cur_sub_delay))
+            .size(11.0)
+            .color(Color32::from_rgb(148, 163, 184)),
+    );
+    ui.horizontal(|ui| {
+        if ui.small_button("-100ms").clicked() {
+            events.push(PlayerEvent::AdjustSubtitleDelay(-0.100));
+        }
+        if ui.small_button("+100ms").clicked() {
+            events.push(PlayerEvent::AdjustSubtitleDelay(0.100));
+        }
+        if cur_sub_delay.abs() > 0.001 && ui.small_button("Reset").clicked() {
+            events.push(PlayerEvent::AdjustSubtitleDelay(-cur_sub_delay));
+        }
+    });
 }
 
 pub struct PlayerView;
@@ -84,6 +182,7 @@ fn top_bar_dropdown_button(
 }
 
 impl PlayerView {
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         ctx: &Context,
         ui: &mut Ui,
@@ -101,8 +200,8 @@ impl PlayerView {
         intiface_stat: &IntifaceState,
         is_panic: bool,
         shuffle_mode: bool,
+        repeat_mode: PlaybackRepeatMode,
         calibration_drawer_open: bool,
-        picture_popover_open: bool,
         osd: &mut OsdController,
         thumbnails: &Arc<ThumbnailManager>,
         ai_generating_video: Option<&PathBuf>,
@@ -184,10 +283,10 @@ impl PlayerView {
             Vec2::new(bot_w, bot_h),
         );
 
-        // Keep OSD visible if drawer or picture popover is open, OR if mouse is hovering top or bottom bar
+        // Keep OSD visible if calibration drawer is open, OR if mouse is hovering top or bottom bar
         let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
         let hovering_bars = pointer_pos.map_or(false, |p| top_rect.contains(p) || bot_rect.contains(p));
-        let is_interacting = calibration_drawer_open || picture_popover_open || hovering_bars;
+        let is_interacting = calibration_drawer_open || hovering_bars;
         osd.is_interacting = is_interacting;
         let osd_alpha = osd.update(ctx, metrics.is_playing, is_fullscreen, pointer_pos.is_some());
 
@@ -207,15 +306,27 @@ impl PlayerView {
 
         // Right-Click Context Menu on Video Canvas
         response.context_menu(|ui| {
-            ui.set_min_width(200.0);
+            ui.set_min_width(210.0);
             let pause_label = if mpv_stat.paused { "▶ Play [Space]" } else { "⏸ Pause [Space]" };
             if ui.button(pause_label).clicked() {
                 events.push(PlayerEvent::TogglePause);
                 ui.close_menu();
             }
+            if ui.button("◀| Step Back [,]").clicked() {
+                events.push(PlayerEvent::FrameStepBack);
+                ui.close_menu();
+            }
+            if ui.button("|▶ Step Forward [.]").clicked() {
+                events.push(PlayerEvent::FrameStepForward);
+                ui.close_menu();
+            }
             let fs_label = if is_fullscreen { "⛶ Exit Fullscreen [F]" } else { "⛶ Fullscreen [F]" };
             if ui.button(fs_label).clicked() {
                 events.push(PlayerEvent::ToggleFullscreen);
+                ui.close_menu();
+            }
+            if ui.button("🖥 Save Screenshot [S]").clicked() {
+                events.push(PlayerEvent::TakeScreenshot);
                 ui.close_menu();
             }
             ui.separator();
@@ -239,59 +350,30 @@ impl PlayerView {
                 }
             });
 
-            // Audio Track Selection
-            if let Some(player) = embedded_player.as_ref() {
-                let audio_tracks = player.get_audio_tracks();
-                if !audio_tracks.is_empty() {
-                    ui.menu_button("🔊 Audio Stream", |ui| {
-                        for track in audio_tracks {
-                            let label = track.display_name();
-                            if ui.selectable_label(track.is_selected, label).clicked() {
-                                events.push(PlayerEvent::SetAudioTrack(track.id));
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                }
+            if ui.button("📂 Load Funscript...").clicked() {
+                events.push(PlayerEvent::PickExternalFunscript);
+                ui.close_menu();
+            }
 
-                // Subtitle Track Selection & Sync Delay
-                let sub_tracks = player.get_subtitle_tracks();
+            // Audio Track Selection & Delay
+            if let Some(player) = embedded_player.as_ref() {
+                ui.menu_button("🔊 Audio Stream", |ui| {
+                    render_audio_menu_contents(ui, player, &mut events, true);
+                });
+
+                // Subtitle Track Selection, External Load & Sync Delay
                 ui.menu_button("💬 Subtitles", |ui| {
-                    let has_selected_sub = sub_tracks.iter().any(|t| t.is_selected);
-                    if ui.selectable_label(!has_selected_sub, "Disable Subtitles").clicked() {
-                        events.push(PlayerEvent::SetSubtitleTrack(0));
-                        ui.close_menu();
-                    }
-                    if !sub_tracks.is_empty() {
-                        ui.separator();
-                        for track in sub_tracks {
-                            let label = track.display_name();
-                            if ui.selectable_label(track.is_selected, label).clicked() {
-                                events.push(PlayerEvent::SetSubtitleTrack(track.id));
-                                ui.close_menu();
-                            }
-                        }
-                    }
-                    ui.separator();
-                    let cur_sub_delay = player.get_subtitle_delay();
-                    ui.label(RichText::new(format!("Sync Delay: {:+.2}s", cur_sub_delay)).size(11.0).color(Color32::from_rgb(148, 163, 184)));
-                    ui.horizontal(|ui| {
-                        if ui.small_button("-100ms").clicked() {
-                            events.push(PlayerEvent::AdjustSubtitleDelay(-0.100));
-                        }
-                        if ui.small_button("+100ms").clicked() {
-                            events.push(PlayerEvent::AdjustSubtitleDelay(0.100));
-                        }
-                        if ui.small_button("Reset").clicked() {
-                            events.push(PlayerEvent::AdjustSubtitleDelay(-cur_sub_delay));
-                        }
-                    });
+                    render_subtitle_menu_contents(ui, player, &mut events, true);
                 });
             }
 
             ui.separator();
             if ui.button(format!("📐 Aspect: {} [A]", aspect_mode.display_name())).clicked() {
                 events.push(PlayerEvent::CycleAspectRatio);
+                ui.close_menu();
+            }
+            if ui.button(format!("🔁 Repeat: {} [R]", repeat_mode.display_name())).clicked() {
+                events.push(PlayerEvent::CycleRepeatMode);
                 ui.close_menu();
             }
             ui.menu_button("⏱ Playback Speed", |ui| {
@@ -308,7 +390,7 @@ impl PlayerView {
                 ui.close_menu();
             }
             if ui.button("🎨 Video Shaders").clicked() {
-                events.push(PlayerEvent::TogglePicturePopover);
+                events.push(PlayerEvent::ToggleShadersDrawer);
                 ui.close_menu();
             }
             if ui.button("⚙ Application Settings...").clicked() {
@@ -352,7 +434,7 @@ impl PlayerView {
         // Mouse wheel volume control on video canvas (playing or paused)
         // Active whenever hovering the video, excluding floating top/bottom bars when visible and open popovers/drawers
         let is_over_bars = osd_alpha > 0.05 && pointer_pos.map_or(false, |p| top_rect.contains(p) || bot_rect.contains(p));
-        let is_over_drawers = (calibration_drawer_open || picture_popover_open)
+        let is_over_drawers = calibration_drawer_open
             && pointer_pos.map_or(false, |p| p.x > screen_rect.max.x - 560.0 && p.y < screen_rect.min.y + 800.0);
         let in_screen = pointer_pos.map_or(false, |p| screen_rect.contains(p));
         if (response.hovered() || in_screen) && !is_over_bars && !is_over_drawers {
@@ -407,9 +489,9 @@ impl PlayerView {
                     ui.add_space(6.0);
 
                     // Video Title
-                    let is_compact = screen_rect.width() < 950.0;
+                    let is_compact = screen_rect.width() < 960.0;
                     let title_reserved = if is_compact { 380.0 } else { 520.0 };
-                    let avail_title_w = (ui.available_width() - title_reserved).clamp(80.0, 320.0);
+                    let avail_title_w = (ui.available_width() - title_reserved).clamp(60.0, 320.0);
                     ui.allocate_ui_with_layout(
                         Vec2::new(avail_title_w, ui.available_height()),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -427,20 +509,22 @@ impl PlayerView {
                         ui.add_space(6.0);
                     }
 
-                    // Script Selector / Badge
-                    if metrics.available_scripts.len() > 1 {
-                        let cur_name = metrics.current_primary_script_path
+                    // Script Selector / Badge (also allows loading external funscript)
+                    if !metrics.available_scripts.is_empty() || metrics.has_primary_script {
+                        let cur_name = metrics
+                            .current_primary_script_path
                             .as_ref()
                             .and_then(|p| p.file_name())
                             .and_then(|s| s.to_str())
                             .unwrap_or("Script");
 
                         let mut switch_to = None;
+                        let mut pick_ext = false;
                         top_bar_dropdown_button(
                             ui,
                             "player_top_script_dropdown",
                             &format!("⚡ {}", cur_name),
-                            "Switch active funscript",
+                            "Switch or load funscript",
                             |ui| {
                                 for script in &metrics.available_scripts {
                                     let s_name = script.file_name().and_then(|s| s.to_str()).unwrap_or("script.funscript");
@@ -458,34 +542,45 @@ impl PlayerView {
                                         switch_to = Some(script.clone());
                                     }
                                 }
+                                ui.separator();
+                                if ui.button("📂 Load Funscript...").clicked() {
+                                    pick_ext = true;
+                                }
                             },
                         );
 
                         if let Some(new_s) = switch_to {
                             events.push(PlayerEvent::SwitchScript(new_s));
                         }
-                    } else if metrics.has_primary_script {
-                        let s_name = metrics.current_primary_script_path
-                            .as_ref()
-                            .and_then(|p| p.file_name())
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Funscript Active");
-                        badge_pill(ui, &format!("⚡ {}", s_name), Color32::from_rgba_unmultiplied(52, 211, 153, 25), Color32::from_rgb(52, 211, 153))
-                            .on_hover_text(s_name);
+                        if pick_ext {
+                            events.push(PlayerEvent::PickExternalFunscript);
+                        }
+                    } else if !is_compact {
+                        let script_btn = egui::Button::new(
+                            RichText::new("📂 Script").color(Color32::from_rgb(180, 195, 215)).size(11.0).strong(),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
+                        .rounding(Rounding::same(8.0));
+                        if ui.add_sized([0.0, 26.0], script_btn).on_hover_text("Load an external .funscript file").clicked() {
+                            events.push(PlayerEvent::PickExternalFunscript);
+                        }
                     }
 
-                    // Active Multi-Axis Live Telemetry Badges (F-21)
-                    for (axis_name, &pos_pct) in &metrics.axis_positions {
-                        let pct_100 = (pos_pct * 100.0).round() as u8;
-                        let badge_txt = format!("{}: {}%", axis_name.to_uppercase(), pct_100);
-                        let badge_col = match axis_name.as_str() {
-                            "roll" => Color32::from_rgb(0, 240, 255),
-                            "pitch" => Color32::from_rgb(245, 158, 11),
-                            "surge" => Color32::from_rgb(168, 85, 247),
-                            "sway" => Color32::from_rgb(52, 211, 153),
-                            _ => Color32::from_rgb(244, 63, 94),
-                        };
-                        ui.label(RichText::new(badge_txt).size(10.5).color(badge_col).strong());
+                    // Active Multi-Axis Live Telemetry Badges (F-21, hidden on compact displays)
+                    if !is_compact {
+                        for (axis_name, &pos_pct) in &metrics.axis_positions {
+                            let pct_100 = (pos_pct * 100.0).round() as u8;
+                            let badge_txt = format!("{}: {}%", axis_name.to_uppercase(), pct_100);
+                            let badge_col = match axis_name.as_str() {
+                                "roll" => Color32::from_rgb(0, 240, 255),
+                                "pitch" => Color32::from_rgb(245, 158, 11),
+                                "surge" => Color32::from_rgb(168, 85, 247),
+                                "sway" => Color32::from_rgb(52, 211, 153),
+                                _ => Color32::from_rgb(244, 63, 94),
+                            };
+                            ui.label(RichText::new(badge_txt).size(10.5).color(badge_col).strong());
+                        }
                     }
 
                     // Right Actions
@@ -526,109 +621,128 @@ impl PlayerView {
 
                         ui.add_space(3.0);
 
-                        // In-Player Queue Drawer Button
-                        let q_btn = egui::Button::new(
-                            RichText::new("📑 Queue").color(Color32::from_rgb(180, 195, 215)).size(11.0).strong()
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
-                        .rounding(Rounding::same(8.0));
-
-                        if ui.add_sized([0.0, 26.0], q_btn).on_hover_text("Open In-Player Queue Drawer [Q]").clicked() {
-                            events.push(PlayerEvent::ToggleQueueDrawer);
-                        }
-
-                        ui.add_space(3.0);
-
-                        // Subtitle & Audio Selectors in Top Bar
-                        if let Some(player) = embedded_player.as_ref() {
-                            let sub_tracks = player.get_subtitle_tracks();
-                            let sel_sub = sub_tracks.iter().find(|t| t.is_selected);
-                            let sub_title = sel_sub.map(|s| s.display_name()).unwrap_or_else(|| "Off".to_string());
-
-                            let mut sub_action = None;
+                        if is_compact {
+                            // Responsive compact collapse menu for smaller viewports (< 960px)
+                            let mut compact_events: Vec<PlayerEvent> = Vec::new();
                             top_bar_dropdown_button(
                                 ui,
-                                "top_osd_sub_dropdown",
-                                &format!("💬 Subs: {}", sub_title),
-                                "Select subtitle stream",
+                                "player_top_more_dropdown",
+                                "» More",
+                                "Queue, Subtitles, Audio, Shaders, Aspect Ratio, Screenshot & Script tools",
                                 |ui| {
-                                    if ui.selectable_label(sel_sub.is_none(), "Disable Subtitles").clicked() {
-                                        sub_action = Some(0);
+                                    if ui.button("📑 Queue [Q]").clicked() {
+                                        compact_events.push(PlayerEvent::ToggleQueueDrawer);
                                     }
-                                    if !sub_tracks.is_empty() {
+                                    if ui.button("🎨 Video Shaders").clicked() {
+                                        compact_events.push(PlayerEvent::ToggleShadersDrawer);
+                                    }
+                                    if ui.button(format!("📐 Aspect: {} [A]", aspect_mode.display_name())).clicked() {
+                                        compact_events.push(PlayerEvent::CycleAspectRatio);
+                                    }
+                                    if ui.button(format!("🔁 Repeat: {} [R]", repeat_mode.display_name())).clicked() {
+                                        compact_events.push(PlayerEvent::CycleRepeatMode);
+                                    }
+                                    if ui.button("🖥 Save Screenshot [S]").clicked() {
+                                        compact_events.push(PlayerEvent::TakeScreenshot);
+                                    }
+                                    if ui.button("📂 Load Funscript...").clicked() {
+                                        compact_events.push(PlayerEvent::PickExternalFunscript);
+                                    }
+                                    if let Some(player) = embedded_player.as_ref() {
                                         ui.separator();
-                                        for t in &sub_tracks {
-                                            if ui.selectable_label(t.is_selected, t.display_name()).clicked() {
-                                                sub_action = Some(t.id);
-                                            }
-                                        }
+                                        ui.menu_button("💬 Subtitles", |ui| {
+                                            render_subtitle_menu_contents(ui, player, &mut compact_events, true);
+                                        });
+                                        ui.menu_button("🔊 Audio Stream", |ui| {
+                                            render_audio_menu_contents(ui, player, &mut compact_events, true);
+                                        });
                                     }
                                 },
                             );
+                            events.extend(compact_events);
+                            ui.add_space(3.0);
+                        } else {
+                            // In-Player Queue Drawer Button
+                            let q_btn = egui::Button::new(
+                                RichText::new("📑 Queue").color(Color32::from_rgb(180, 195, 215)).size(11.0).strong()
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
+                            .rounding(Rounding::same(8.0));
 
-                            if let Some(track_id) = sub_action {
-                                events.push(PlayerEvent::SetSubtitleTrack(track_id));
+                            if ui.add_sized([0.0, 26.0], q_btn).on_hover_text("Open In-Player Queue Drawer [Q]").clicked() {
+                                events.push(PlayerEvent::ToggleQueueDrawer);
                             }
 
                             ui.add_space(3.0);
 
-                            let audio_tracks = player.get_audio_tracks();
-                            if audio_tracks.len() > 1 {
+                            // Subtitle & Audio Selectors in Top Bar
+                            if let Some(player) = embedded_player.as_ref() {
+                                let sub_tracks = player.get_subtitle_tracks();
+                                let sel_sub = sub_tracks.iter().find(|t| t.is_selected);
+                                let sub_title = sel_sub.map(|s| s.display_name()).unwrap_or_else(|| "Off".to_string());
+
+                                let mut sub_events: Vec<PlayerEvent> = Vec::new();
+                                top_bar_dropdown_button(
+                                    ui,
+                                    "top_osd_sub_dropdown",
+                                    &format!("💬 Subs: {}", sub_title),
+                                    "Subtitles, external load & sync delay",
+                                    |ui| {
+                                        render_subtitle_menu_contents(ui, player, &mut sub_events, false);
+                                    },
+                                );
+                                events.extend(sub_events);
+
+                                ui.add_space(3.0);
+
+                                let audio_tracks = player.get_audio_tracks();
                                 let sel_audio = audio_tracks.iter().find(|t| t.is_selected);
                                 let audio_title = sel_audio.map(|a| a.display_name()).unwrap_or_else(|| "Default".to_string());
 
-                                let mut audio_action = None;
+                                let mut audio_events: Vec<PlayerEvent> = Vec::new();
                                 top_bar_dropdown_button(
                                     ui,
                                     "top_osd_audio_dropdown",
                                     &format!("🔊 Audio: {}", audio_title),
-                                    "Select audio stream",
+                                    "Audio stream & sync delay",
                                     |ui| {
-                                        for t in &audio_tracks {
-                                            if ui.selectable_label(t.is_selected, t.display_name()).clicked() {
-                                                audio_action = Some(t.id);
-                                            }
-                                        }
+                                        render_audio_menu_contents(ui, player, &mut audio_events, false);
                                     },
                                 );
-
-                                if let Some(track_id) = audio_action {
-                                    events.push(PlayerEvent::SetAudioTrack(track_id));
-                                }
+                                events.extend(audio_events);
 
                                 ui.add_space(3.0);
                             }
+
+                            // Aspect Ratio Toggle Button
+                            let ar_btn = egui::Button::new(
+                                RichText::new(format!("📐 {}", aspect_mode.display_name())).color(Color32::from_rgb(180, 195, 215)).size(11.0).strong()
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
+                            .rounding(Rounding::same(8.0));
+
+                            if ui.add_sized([0.0, 26.0], ar_btn).on_hover_text("Cycle Aspect Ratio Mode [A]").clicked() {
+                                events.push(PlayerEvent::CycleAspectRatio);
+                            }
+
+                            ui.add_space(3.0);
+
+                            // Shaders Tab Toggle Button inside Live Tuning Drawer
+                            let shaders_btn = egui::Button::new(
+                                RichText::new("🎨 Shaders").color(Color32::from_rgb(180, 195, 215)).size(11.5).strong()
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
+                            .rounding(Rounding::same(8.0));
+
+                            if ui.add_sized([0.0, 26.0], shaders_btn).on_hover_text("Open video picture & shader controls").clicked() {
+                                events.push(PlayerEvent::ToggleShadersDrawer);
+                            }
+
+                            ui.add_space(3.0);
                         }
-
-                        // Aspect Ratio Toggle Button
-                        let ar_btn = egui::Button::new(
-                            RichText::new(format!("📐 {}", aspect_mode.display_name())).color(Color32::from_rgb(180, 195, 215)).size(11.0).strong()
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
-                        .rounding(Rounding::same(8.0));
-
-                        if ui.add_sized([0.0, 26.0], ar_btn).on_hover_text("Cycle Aspect Ratio Mode [A]").clicked() {
-                            events.push(PlayerEvent::CycleAspectRatio);
-                        }
-
-                        ui.add_space(3.0);
-
-                        // Picture Popover Toggle Button
-                        let pic_color = if picture_popover_open { Color32::from_rgb(0, 240, 255) } else { Color32::from_rgb(180, 195, 215) };
-                        let pic_btn = egui::Button::new(
-                            RichText::new("🎨 Picture").color(pic_color).size(11.5).strong()
-                        )
-                        .fill(if picture_popover_open { Color32::from_rgba_unmultiplied(0, 240, 255, 30) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 12) })
-                        .stroke(Stroke::new(1.0_f32, if picture_popover_open { Color32::from_rgb(0, 240, 255) } else { Color32::from_white_alpha(25) }))
-                        .rounding(Rounding::same(8.0));
-
-                        if ui.add_sized([0.0, 26.0], pic_btn).on_hover_text("Tune video brightness, contrast, and filters").clicked() {
-                            events.push(PlayerEvent::TogglePicturePopover);
-                        }
-
-                        ui.add_space(3.0);
 
                         // Toy Calibration Drawer Toggle Button
                         let dev_badge = format!("⚡ Toys ({})", intiface_stat.devices.len());
@@ -681,7 +795,7 @@ impl PlayerView {
                                 let pulse = ((time * 4.0).sin() * 0.5 + 0.5) as f32;
                                 let a = (40.0 + 50.0 * pulse) as u8;
                                 (
-                                    "⏳ Generating AI...",
+                                    "⏱ Generating AI...",
                                     Color32::from_rgba_unmultiplied(0, 240, 255, a),
                                     Color32::from_rgb(0, 240, 255),
                                     "AI funscript generation in progress in background... Click to view details",
@@ -761,6 +875,9 @@ impl PlayerView {
                     if ui.add_sized([28.0, 28.0], nav_btn("⏮")).on_hover_text("Previous video [P]").clicked() {
                         events.push(PlayerEvent::PlayPrev);
                     }
+                    if ui.add_sized([28.0, 28.0], nav_btn("◀|")).on_hover_text("Step backward 1 frame [,]").clicked() {
+                        events.push(PlayerEvent::FrameStepBack);
+                    }
 
                     // Primary Play/Pause Button with glowing accent
                     let (play_icon, play_bg, play_border) = if mpv_stat.paused {
@@ -780,6 +897,9 @@ impl PlayerView {
                         events.push(PlayerEvent::TogglePause);
                     }
 
+                    if ui.add_sized([28.0, 28.0], nav_btn("|▶")).on_hover_text("Step forward 1 frame [.]").clicked() {
+                        events.push(PlayerEvent::FrameStepForward);
+                    }
                     if ui.add_sized([28.0, 28.0], nav_btn("⏭")).on_hover_text("Next video [N]").clicked() {
                         events.push(PlayerEvent::PlayNext);
                     }
@@ -797,7 +917,7 @@ impl PlayerView {
                     ui.separator();
                     ui.add_space(6.0);
 
-                    let is_compact = screen_rect.width() < 950.0;
+                    let is_compact = screen_rect.width() < 960.0;
 
                     // Volume slider & speaker mute toggle with hover scroll wheel support
                     let vol_ui_response = ui.horizontal(|ui| {
@@ -909,6 +1029,20 @@ impl PlayerView {
 
                         ui.add_space(4.0);
 
+                        // Screenshot button (non-compact bar; also available in » More & Context Menu)
+                        if !is_compact {
+                            let shot_btn = egui::Button::new(
+                                RichText::new("🖥").size(12.0).color(Color32::from_rgb(220, 230, 245)),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
+                            .rounding(Rounding::same(8.0));
+                            if ui.add_sized([28.0, 28.0], shot_btn).on_hover_text("Save Screenshot [S]").clicked() {
+                                events.push(PlayerEvent::TakeScreenshot);
+                            }
+                            ui.add_space(4.0);
+                        }
+
                         // Speed slider (0.25x to 2.50x in 0.05 steps)
                         let mut spd = mpv_stat.speed;
                         let spd_slider = egui::Slider::new(&mut spd, 0.25..=2.50)
@@ -922,6 +1056,36 @@ impl PlayerView {
                         }
                         if spd_resp.secondary_clicked() {
                             events.push(PlayerEvent::SetSpeed(1.0));
+                        }
+
+                        ui.add_space(4.0);
+
+                        // Repeat mode toggle (Off -> All -> 1)
+                        let rep_active = repeat_mode != PlaybackRepeatMode::Off;
+                        let (rep_bg, rep_stroke, rep_col) = if rep_active {
+                            (
+                                Color32::from_rgba_unmultiplied(0, 240, 255, 30),
+                                Stroke::new(1.0_f32, Color32::from_rgb(0, 240, 255)),
+                                Color32::from_rgb(0, 240, 255),
+                            )
+                        } else {
+                            (
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+                                Stroke::new(1.0_f32, Color32::from_white_alpha(25)),
+                                Color32::from_rgb(148, 163, 184),
+                            )
+                        };
+                        let rep_label = format!("🔁 {}", repeat_mode.short_label());
+                        let rep_btn = egui::Button::new(RichText::new(rep_label).color(rep_col).size(11.0).strong())
+                            .fill(rep_bg)
+                            .stroke(rep_stroke)
+                            .rounding(Rounding::same(8.0));
+                        if ui
+                            .add_sized([0.0, 28.0], rep_btn)
+                            .on_hover_text(format!("Repeat mode: {} [R]", repeat_mode.display_name()))
+                            .clicked()
+                        {
+                            events.push(PlayerEvent::CycleRepeatMode);
                         }
 
                         ui.add_space(4.0);
@@ -944,7 +1108,7 @@ impl PlayerView {
                             .fill(shuf_bg)
                             .stroke(shuf_stroke)
                             .rounding(Rounding::same(8.0));
-                        if ui.add_sized([28.0, 28.0], shuf_btn).on_hover_text("Toggle shuffle mode [S]").clicked() {
+                        if ui.add_sized([28.0, 28.0], shuf_btn).on_hover_text("Toggle shuffle mode").clicked() {
                             events.push(PlayerEvent::ToggleShuffle);
                         }
 
@@ -1062,7 +1226,7 @@ mod tests {
                     &intiface_stat,
                     false,
                     false,
-                    false,
+                    PlaybackRepeatMode::Off,
                     false,
                     &mut osd,
                     &thumbs,
