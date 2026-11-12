@@ -1,5 +1,7 @@
+use crate::config::MpvQualityPreset;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use glow::HasContext;
 use libmpv2::render::{OpenGLInitParams, RenderContext, RenderParam, RenderParamApiType};
@@ -167,9 +169,58 @@ pub struct EmbeddedPlayer {
     last_known_pos: std::cell::Cell<f64>,
     last_known_paused: std::cell::Cell<bool>,
     last_known_duration: std::cell::Cell<f64>,
+    cached_tracks: std::cell::RefCell<Option<(Vec<MediaTrack>, Instant)>>,
+    track_cache_dirty: std::cell::Cell<bool>,
 }
 
 impl EmbeddedPlayer {
+    pub fn configure_mpv_quality(mpv: &Mpv, preset: MpvQualityPreset) {
+        match preset {
+            MpvQualityPreset::Performance => {
+                let _ = mpv.set_property("profile", "fast");
+                let _ = mpv.set_property("scale", "bilinear");
+                let _ = mpv.set_property("cscale", "bilinear");
+                let _ = mpv.set_property("dscale", "bilinear");
+                let _ = mpv.set_property("deband", "no");
+                let _ = mpv.set_property("sigmoid-upscaling", "no");
+                let _ = mpv.set_property("linear-downscaling", "no");
+                let _ = mpv.set_property("correct-downscaling", "no");
+                let _ = mpv.set_property("hdr-compute-peak", "no");
+            }
+            MpvQualityPreset::Balanced => {
+                let _ = mpv.set_property("profile", "default");
+                let _ = mpv.set_property("scale", "spline36");
+                let _ = mpv.set_property("cscale", "bilinear");
+                let _ = mpv.set_property("dscale", "mitchell");
+                let _ = mpv.set_property("deband", "yes");
+                let _ = mpv.set_property("deband-iterations", 2);
+                let _ = mpv.set_property("sigmoid-upscaling", "no");
+                let _ = mpv.set_property("linear-downscaling", "yes");
+                let _ = mpv.set_property("correct-downscaling", "yes");
+                let _ = mpv.set_property("hdr-compute-peak", "no");
+            }
+            MpvQualityPreset::HighQuality => {
+                let _ = mpv.set_property("profile", "high-quality");
+                let _ = mpv.set_property("scale", "ewa_lanczossharp");
+                let _ = mpv.set_property("cscale", "ewa_lanczossharp");
+                let _ = mpv.set_property("dscale", "mitchell");
+                let _ = mpv.set_property("deband", "yes");
+                let _ = mpv.set_property("deband-iterations", 4);
+                let _ = mpv.set_property("deband-threshold", 48);
+                let _ = mpv.set_property("deband-range", 16);
+                let _ = mpv.set_property("deband-grain", 32);
+                let _ = mpv.set_property("sigmoid-upscaling", "yes");
+                let _ = mpv.set_property("linear-downscaling", "yes");
+                let _ = mpv.set_property("correct-downscaling", "yes");
+                let _ = mpv.set_property("hdr-compute-peak", "yes");
+            }
+        }
+    }
+
+    pub fn apply_quality_preset(&self, preset: MpvQualityPreset) {
+        Self::configure_mpv_quality(&self.mpv, preset);
+    }
+
     pub fn new(gl: &glow::Context, initial_width: u32, initial_height: u32) -> Result<Self> {
         let width = initial_width.max(128);
         let height = initial_height.max(128);
@@ -177,27 +228,14 @@ impl EmbeddedPlayer {
         // 1. Initialize MPV instance with hardware acceleration options
         let mpv = Box::new(Mpv::new().context("Failed to initialize libmpv")?);
 
-        // Configure options before/during playback for maximum visual fidelity & pristine color reproduction
         let _ = mpv.set_property("vo", "libmpv");
         let _ = mpv.set_property("hwdec", "auto-safe");
-        let _ = mpv.set_property("profile", "high-quality");
         let _ = mpv.set_property("video-output-levels", "full");
         let _ = mpv.set_property("target-trc", "srgb");
-        let _ = mpv.set_property("deband", "yes");
-        let _ = mpv.set_property("deband-iterations", 4);
-        let _ = mpv.set_property("deband-threshold", 48);
-        let _ = mpv.set_property("deband-range", 16);
-        let _ = mpv.set_property("deband-grain", 32);
-        let _ = mpv.set_property("scale", "ewa_lanczossharp");
-        let _ = mpv.set_property("cscale", "ewa_lanczossharp");
-        let _ = mpv.set_property("dscale", "mitchell");
         let _ = mpv.set_property("dither-depth", 8);
         let _ = mpv.set_property("dither", "fruit");
-        let _ = mpv.set_property("sigmoid-upscaling", "yes");
-        let _ = mpv.set_property("linear-downscaling", "yes");
-        let _ = mpv.set_property("correct-downscaling", "yes");
         let _ = mpv.set_property("tone-mapping", "bt.2390");
-        let _ = mpv.set_property("hdr-compute-peak", "yes");
+        Self::configure_mpv_quality(&mpv, MpvQualityPreset::Balanced);
         let _ = mpv.set_property("keep-open", "yes");
         let _ = mpv.set_property("terminal", "no");
         let _ = mpv.set_property("msg-level", "all=warn,ffmpeg=error");
@@ -235,6 +273,8 @@ impl EmbeddedPlayer {
             last_known_pos: std::cell::Cell::new(0.0),
             last_known_paused: std::cell::Cell::new(false),
             last_known_duration: std::cell::Cell::new(0.0),
+            cached_tracks: std::cell::RefCell::new(None),
+            track_cache_dirty: std::cell::Cell::new(true),
         })
     }
 
@@ -255,6 +295,7 @@ impl EmbeddedPlayer {
         self.last_known_paused.set(false);
         self.last_known_pos.set(0.0);
         self.current_path = Some(path.to_path_buf());
+        self.invalidate_track_cache();
         Ok(())
     }
 
@@ -444,8 +485,26 @@ impl EmbeddedPlayer {
         self.framebuffer.destroy(gl);
     }
 
-    /// Returns all tracks parsed from libmpv's track-list property
+    pub fn invalidate_track_cache(&self) {
+        self.track_cache_dirty.set(true);
+    }
+
+    /// Returns all tracks parsed from libmpv's track-list property, cached for up to 1s
+    /// to avoid per-frame FFI queries across every track.
     pub fn get_track_list(&self) -> Vec<MediaTrack> {
+        if !self.track_cache_dirty.get() {
+            if let Some((ref tracks, fetched_at)) = *self.cached_tracks.borrow() {
+                let ttl = if tracks.is_empty() {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(1)
+                };
+                if fetched_at.elapsed() < ttl {
+                    return tracks.clone();
+                }
+            }
+        }
+
         let count = self.mpv.get_property::<i64>("track-list/count").unwrap_or(0);
         let mut tracks = Vec::with_capacity(count as usize);
 
@@ -485,6 +544,8 @@ impl EmbeddedPlayer {
             });
         }
 
+        self.track_cache_dirty.set(false);
+        *self.cached_tracks.borrow_mut() = Some((tracks.clone(), Instant::now()));
         tracks
     }
 
@@ -506,6 +567,7 @@ impl EmbeddedPlayer {
 
     /// Sets the active audio track ID (or 0 for disable)
     pub fn set_audio_track(&self, id: i64) -> Result<()> {
+        self.invalidate_track_cache();
         if id <= 0 {
             self.mpv.set_property("aid", "no").context("Failed to disable audio track")
         } else {
@@ -515,6 +577,7 @@ impl EmbeddedPlayer {
 
     /// Sets the active subtitle track ID (or 0 for disable)
     pub fn set_subtitle_track(&self, id: i64) -> Result<()> {
+        self.invalidate_track_cache();
         if id <= 0 {
             self.mpv.set_property("sid", "no").context("Failed to disable subtitle track")
         } else {
@@ -530,6 +593,55 @@ impl EmbeddedPlayer {
     /// Sets the subtitle delay in seconds (e.g. +0.100s or -0.100s)
     pub fn set_subtitle_delay(&self, delay_sec: f64) -> Result<()> {
         self.mpv.set_property("sub-delay", delay_sec).context("Failed to set subtitle delay")
+    }
+
+    /// Gets the current audio delay in seconds
+    pub fn get_audio_delay(&self) -> f64 {
+        self.mpv.get_property::<f64>("audio-delay").unwrap_or(0.0)
+    }
+
+    /// Sets the audio delay in seconds
+    pub fn set_audio_delay(&self, delay_sec: f64) -> Result<()> {
+        self.mpv.set_property("audio-delay", delay_sec).context("Failed to set audio delay")
+    }
+
+    /// Loads an external subtitle file and selects it immediately.
+    pub fn add_external_subtitle(&self, path: &Path) -> Result<()> {
+        let path_str = path.to_str().context("Invalid UTF-8 subtitle path")?;
+        self.mpv
+            .command("sub-add", &[path_str, "select"])
+            .context("Failed to load external subtitle")?;
+        self.invalidate_track_cache();
+        Ok(())
+    }
+
+    /// Pauses and advances forward by 1 frame.
+    pub fn frame_step_forward(&self) -> Result<()> {
+        self.mpv
+            .command("frame-step", &[])
+            .context("Failed to step forward one frame")?;
+        self.last_known_paused.set(true);
+        Ok(())
+    }
+
+    /// Pauses and steps backward by 1 frame.
+    pub fn frame_step_back(&self) -> Result<()> {
+        self.mpv
+            .command("frame-back-step", &[])
+            .context("Failed to step backward one frame")?;
+        self.last_known_paused.set(true);
+        Ok(())
+    }
+
+    /// Captures the current video frame (with subtitles) to an image file.
+    pub fn screenshot_to_file(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let path_str = path.to_str().context("Invalid UTF-8 screenshot path")?;
+        self.mpv
+            .command("screenshot-to-file", &[path_str, "subtitles"])
+            .context("Failed to capture screenshot")
     }
 }
 
