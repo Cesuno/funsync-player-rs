@@ -1,9 +1,11 @@
+use crate::config::AiInferStyle;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +95,13 @@ pub struct AiJobParams {
     pub max_speed: f32,
     pub min_interval_ms: u32,
     pub allow_bounce: bool,
+    pub infer_style: AiInferStyle,
+    pub kick_sensitivity: f32,
+    pub kick_boost: f32,
+    pub dsp_only: bool,
+    pub bpm_hint: Option<f32>,
+    pub window_sec: f32,
+    pub latency_ms: f32,
 }
 
 impl Default for AiJobParams {
@@ -107,6 +116,13 @@ impl Default for AiJobParams {
             max_speed: 450.0,
             min_interval_ms: 130,
             allow_bounce: true,
+            infer_style: AiInferStyle::Music,
+            kick_sensitivity: 1.0,
+            kick_boost: 1.35,
+            dsp_only: false,
+            bpm_hint: None,
+            window_sec: 15.0,
+            latency_ms: 0.0,
         }
     }
 }
@@ -155,9 +171,12 @@ pub struct AiJobResult {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum AiJobState {
     Idle,
+    Queued {
+        video_path: PathBuf,
+        output_path: PathBuf,
+    },
     Running {
         video_path: PathBuf,
         output_path: PathBuf,
@@ -183,8 +202,118 @@ impl Default for AiJobState {
     }
 }
 
+type AiCompletionCallback = Arc<dyn Fn(Result<AiJobResult, (PathBuf, String)>) + Send + Sync>;
+
+#[derive(Clone)]
+struct QueuedAiJob {
+    params: AiJobParams,
+    ai_dir: PathBuf,
+    on_complete: AiCompletionCallback,
+}
+
+fn detect_direct_python() -> Option<&'static str> {
+    static PYTHON_BIN: OnceLock<Option<&'static str>> = OnceLock::new();
+    *PYTHON_BIN.get_or_init(|| {
+        ["python3", "python"]
+            .iter()
+            .find(|cmd_name| {
+                Command::new(cmd_name)
+                    .arg("-c")
+                    .arg("import numpy, librosa")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            })
+            .copied()
+    })
+}
+
+pub fn build_infer_args(params: &AiJobParams) -> Vec<String> {
+    let mut args = vec![
+        "--style".to_string(),
+        params.infer_style.cli_arg().to_string(),
+        "--silence_thresh".to_string(),
+        params.silence_thresh.to_string(),
+        "--min_stroke".to_string(),
+        params.min_stroke.to_string(),
+        "--curve_power".to_string(),
+        params.curve_power.to_string(),
+        "--max_speed".to_string(),
+        params.max_speed.to_string(),
+        "--min_interval".to_string(),
+        params.min_interval_ms.to_string(),
+        "--kick_sensitivity".to_string(),
+        params.kick_sensitivity.to_string(),
+        "--kick_boost".to_string(),
+        params.kick_boost.to_string(),
+        "--window_sec".to_string(),
+        params.window_sec.to_string(),
+        "--latency_ms".to_string(),
+        params.latency_ms.to_string(),
+    ];
+    if !params.allow_bounce {
+        args.push("--no_bounce".to_string());
+    }
+    if params.dsp_only {
+        args.push("--dsp_only".to_string());
+    }
+    if let Some(bpm) = params.bpm_hint.filter(|&b| b > 0.0) {
+        args.push("--bpm".to_string());
+        args.push(format!("{:.1}", bpm));
+    }
+    args
+}
+
+fn build_infer_command(params: &AiJobParams, ai_dir: &Path, tmp_output_path: &Path) -> Command {
+    let infer_py = ai_dir.join("infer.py");
+    let shell_nix = ai_dir.join("shell.nix");
+    let extra_args = build_infer_args(params);
+
+    let mut cmd = if let Some(py_bin) = detect_direct_python() {
+        let mut c = Command::new(py_bin);
+        c.arg(&infer_py);
+        c.arg("--input");
+        c.arg(&params.video_path);
+        c.arg("--output");
+        c.arg(tmp_output_path);
+        c.args(&extra_args);
+        c
+    } else {
+        let mut c = Command::new("nix-shell");
+        if shell_nix.exists() {
+            c.arg(&shell_nix);
+        }
+        c.arg("--run");
+        c.env("FS_INFER", &infer_py);
+        c.env("FS_INPUT", &params.video_path);
+        c.env("FS_OUTPUT", tmp_output_path);
+        let run_str = format!(
+            "python3 \"$FS_INFER\" --input \"$FS_INPUT\" --output \"$FS_OUTPUT\" {}",
+            extra_args.join(" ")
+        );
+        c.arg(run_str);
+        c
+    };
+
+    cmd.current_dir(ai_dir);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd
+}
+
 pub struct AiGenerator {
     state: Arc<RwLock<AiJobState>>,
+    per_video_states: Arc<RwLock<HashMap<PathBuf, AiJobState>>>,
+    queue: Arc<Mutex<VecDeque<QueuedAiJob>>>,
     job_counter: Arc<AtomicU64>,
     active_pgid: Arc<Mutex<Option<i32>>>,
 }
@@ -193,6 +322,8 @@ impl AiGenerator {
     pub fn new() -> Self {
         Self {
             state: Arc::new(RwLock::new(AiJobState::Idle)),
+            per_video_states: Arc::new(RwLock::new(HashMap::new())),
+            queue: Arc::new(Mutex::new(VecDeque::new())),
             job_counter: Arc::new(AtomicU64::new(0)),
             active_pgid: Arc::new(Mutex::new(None)),
         }
@@ -200,6 +331,28 @@ impl AiGenerator {
 
     pub fn get_state(&self) -> AiJobState {
         self.state.read().clone()
+    }
+
+    pub fn get_state_for(&self, video_path: &Path) -> AiJobState {
+        if let Some(st) = self.per_video_states.read().get(video_path) {
+            return st.clone();
+        }
+        let global = self.state.read();
+        match &*global {
+            AiJobState::Running { video_path: p, .. }
+            | AiJobState::Success { video_path: p, .. }
+            | AiJobState::Error { video_path: p, .. }
+            | AiJobState::Queued { video_path: p, .. }
+                if p == video_path =>
+            {
+                global.clone()
+            }
+            _ => AiJobState::Idle,
+        }
+    }
+
+    pub fn queue_len(&self) -> usize {
+        self.queue.lock().len()
     }
 
     pub fn is_running(&self) -> bool {
@@ -219,13 +372,47 @@ impl AiGenerator {
             .map_or(false, |p| p == video_path)
     }
 
+    pub fn is_busy_or_queued_for(&self, video_path: &Path) -> bool {
+        if self.is_running_for(video_path) {
+            return true;
+        }
+        self.queue
+            .lock()
+            .iter()
+            .any(|j| j.params.video_path == video_path)
+    }
+
     pub fn reset_state(&self) {
         *self.state.write() = AiJobState::Idle;
     }
 
-    /// Cancels any active AI generation job and terminates its subprocess group.
+    pub fn reset_state_for(&self, video_path: &Path) {
+        self.per_video_states.write().remove(video_path);
+        let mut st = self.state.write();
+        match &*st {
+            AiJobState::Success { video_path: p, .. } | AiJobState::Error { video_path: p, .. }
+                if p == video_path =>
+            {
+                *st = AiJobState::Idle;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn clear_queue(&self) {
+        let mut q = self.queue.lock();
+        let mut pvs = self.per_video_states.write();
+        for job in q.drain(..) {
+            if matches!(pvs.get(&job.params.video_path), Some(AiJobState::Queued { .. })) {
+                pvs.remove(&job.params.video_path);
+            }
+        }
+    }
+
+    /// Cancels the active AI generation job (and leaves queued items only if not cleared).
     pub fn cancel_current(&self) {
         self.job_counter.fetch_add(1, Ordering::SeqCst);
+        let cancelled_vid = self.get_running_video();
         if let Some(pgid) = self.active_pgid.lock().take() {
             #[cfg(unix)]
             unsafe {
@@ -234,6 +421,129 @@ impl AiGenerator {
             }
         }
         *self.state.write() = AiJobState::Idle;
+        if let Some(v) = cancelled_vid {
+            self.per_video_states.write().remove(&v);
+        }
+        // Advance queue if any remaining jobs are waiting
+        Self::try_start_next(
+            self.state.clone(),
+            self.per_video_states.clone(),
+            self.queue.clone(),
+            self.job_counter.clone(),
+            self.active_pgid.clone(),
+        );
+    }
+
+    /// Enqueues a video for AI script generation without killing an active background job.
+    /// Returns `Ok(true)` if started/queued, `Ok(false)` if already active or queued.
+    pub fn enqueue_generation<F>(
+        &self,
+        params: AiJobParams,
+        ai_dir: PathBuf,
+        prioritize: bool,
+        on_complete: F,
+    ) -> Result<bool, String>
+    where
+        F: Fn(Result<AiJobResult, (PathBuf, String)>) + Send + Sync + 'static,
+    {
+        let infer_py = ai_dir.join("infer.py");
+        if !infer_py.exists() {
+            return Err(format!(
+                "AI generator script infer.py not found at {}",
+                infer_py.display()
+            ));
+        }
+
+        if self.is_busy_or_queued_for(&params.video_path) {
+            return Ok(false);
+        }
+
+        let job = QueuedAiJob {
+            params,
+            ai_dir,
+            on_complete: Arc::new(on_complete),
+        };
+        {
+            self.per_video_states.write().insert(
+                job.params.video_path.clone(),
+                AiJobState::Queued {
+                    video_path: job.params.video_path.clone(),
+                    output_path: job.params.output_path.clone(),
+                },
+            );
+            let mut q = self.queue.lock();
+            if prioritize {
+                q.push_front(job);
+            } else {
+                q.push_back(job);
+            }
+        }
+
+        if !self.is_running() {
+            Self::try_start_next(
+                self.state.clone(),
+                self.per_video_states.clone(),
+                self.queue.clone(),
+                self.job_counter.clone(),
+                self.active_pgid.clone(),
+            );
+        }
+        Ok(true)
+    }
+
+    /// Enqueues multiple AI generation jobs (FIFO), skipping items already active/queued.
+    pub fn enqueue_batch<F>(
+        &self,
+        jobs: Vec<AiJobParams>,
+        ai_dir: PathBuf,
+        on_complete: F,
+    ) -> Result<usize, String>
+    where
+        F: Fn(Result<AiJobResult, (PathBuf, String)>) + Send + Sync + 'static,
+    {
+        let infer_py = ai_dir.join("infer.py");
+        if !infer_py.exists() {
+            return Err(format!(
+                "AI generator script infer.py not found at {}",
+                infer_py.display()
+            ));
+        }
+        let cb: AiCompletionCallback = Arc::new(on_complete);
+        let mut added = 0usize;
+        {
+            let mut q = self.queue.lock();
+            let mut pvs = self.per_video_states.write();
+            for params in jobs {
+                let is_active = self.is_running_for(&params.video_path)
+                    || q.iter().any(|j| j.params.video_path == params.video_path);
+                if is_active {
+                    continue;
+                }
+                pvs.insert(
+                    params.video_path.clone(),
+                    AiJobState::Queued {
+                        video_path: params.video_path.clone(),
+                        output_path: params.output_path.clone(),
+                    },
+                );
+                q.push_back(QueuedAiJob {
+                    params,
+                    ai_dir: ai_dir.clone(),
+                    on_complete: cb.clone(),
+                });
+                added += 1;
+            }
+        }
+        if added > 0 && !self.is_running() {
+            Self::try_start_next(
+                self.state.clone(),
+                self.per_video_states.clone(),
+                self.queue.clone(),
+                self.job_counter.clone(),
+                self.active_pgid.clone(),
+            );
+        }
+        Ok(added)
     }
 
     pub fn start_generation<F>(
@@ -262,11 +572,57 @@ impl AiGenerator {
             ));
         }
 
-        let shell_nix = ai_dir.join("shell.nix");
-        let state_clone = self.state.clone();
-        let job_counter_clone = self.job_counter.clone();
-        let active_pgid_clone = self.active_pgid.clone();
-        let my_job_id = self.job_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let job = QueuedAiJob {
+            params,
+            ai_dir,
+            on_complete: Arc::new(on_complete),
+        };
+        Self::spawn_job(
+            job,
+            self.state.clone(),
+            self.per_video_states.clone(),
+            self.queue.clone(),
+            self.job_counter.clone(),
+            self.active_pgid.clone(),
+        );
+        Ok(())
+    }
+
+    fn try_start_next(
+        state: Arc<RwLock<AiJobState>>,
+        per_video_states: Arc<RwLock<HashMap<PathBuf, AiJobState>>>,
+        queue: Arc<Mutex<VecDeque<QueuedAiJob>>>,
+        job_counter: Arc<AtomicU64>,
+        active_pgid: Arc<Mutex<Option<i32>>>,
+    ) {
+        if matches!(*state.read(), AiJobState::Running { .. }) {
+            return;
+        }
+        let next_job = queue.lock().pop_front();
+        if let Some(job) = next_job {
+            Self::spawn_job(
+                job,
+                state,
+                per_video_states,
+                queue,
+                job_counter,
+                active_pgid,
+            );
+        }
+    }
+
+    fn spawn_job(
+        job: QueuedAiJob,
+        state_clone: Arc<RwLock<AiJobState>>,
+        per_video_states: Arc<RwLock<HashMap<PathBuf, AiJobState>>>,
+        queue_clone: Arc<Mutex<VecDeque<QueuedAiJob>>>,
+        job_counter_clone: Arc<AtomicU64>,
+        active_pgid_clone: Arc<Mutex<Option<i32>>>,
+    ) {
+        let my_job_id = job_counter_clone.fetch_add(1, Ordering::SeqCst) + 1;
+        let params = job.params;
+        let ai_dir = job.ai_dir;
+        let on_complete = job.on_complete;
         let video_path = params.video_path.clone();
         let output_path = params.output_path.clone();
         let tmp_output_path = PathBuf::from(format!("{}.tmp", output_path.to_string_lossy()));
@@ -275,100 +631,26 @@ impl AiGenerator {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        *self.state.write() = AiJobState::Running {
+        let running_state = AiJobState::Running {
             video_path: video_path.clone(),
             output_path: output_path.clone(),
             started_at: Instant::now(),
             status_msg: "Extracting audio track & tracking beat onsets...".to_string(),
         };
+        *state_clone.write() = running_state.clone();
+        per_video_states
+            .write()
+            .insert(video_path.clone(), running_state);
 
         std::thread::spawn(move || {
             let start = Instant::now();
-
-            // Detect if direct python3 or python already has required libraries (avoids nix-shell overhead if available)
-            let direct_python = ["python3", "python"]
-                .iter()
-                .find(|cmd_name| {
-                    Command::new(cmd_name)
-                        .arg("-c")
-                        .arg("import numpy, librosa")
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false)
-                })
-                .copied();
-
-            let mut cmd = if let Some(py_bin) = direct_python {
-                let mut c = Command::new(py_bin);
-                c.arg(&infer_py);
-                c.arg("--input");
-                c.arg(&video_path);
-                c.arg("--output");
-                c.arg(&tmp_output_path);
-                c.arg("--silence_thresh");
-                c.arg(params.silence_thresh.to_string());
-                c.arg("--min_stroke");
-                c.arg(params.min_stroke.to_string());
-                c.arg("--curve_power");
-                c.arg(params.curve_power.to_string());
-                c.arg("--max_speed");
-                c.arg(params.max_speed.to_string());
-                c.arg("--min_interval");
-                c.arg(params.min_interval_ms.to_string());
-                if !params.allow_bounce {
-                    c.arg("--no_bounce");
-                }
-                c
-            } else {
-                let mut c = Command::new("nix-shell");
-                if shell_nix.exists() {
-                    c.arg(&shell_nix);
-                }
-                c.arg("--run");
-
-                // Pass file paths via environment variables to avoid shell quoting/escaping issues
-                c.env("FS_INFER", &infer_py);
-                c.env("FS_INPUT", &video_path);
-                c.env("FS_OUTPUT", &tmp_output_path);
-
-                let mut run_str = format!(
-                    "python3 \"$FS_INFER\" --input \"$FS_INPUT\" --output \"$FS_OUTPUT\" --silence_thresh {} --min_stroke {} --curve_power {} --max_speed {} --min_interval {}",
-                    params.silence_thresh,
-                    params.min_stroke,
-                    params.curve_power,
-                    params.max_speed,
-                    params.min_interval_ms,
-                );
-
-                if !params.allow_bounce {
-                    run_str.push_str(" --no_bounce");
-                }
-
-                c.arg(&run_str);
-                c
-            };
-
-            cmd.current_dir(&ai_dir);
-            cmd.stdin(Stdio::null());
-            cmd.stdout(Stdio::piped());
-            cmd.stderr(Stdio::piped());
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0);
-            }
-
+            let mut cmd = build_infer_command(&params, &ai_dir, &tmp_output_path);
             println!("🚀 [AiGenerator] Executing: {:?}", cmd);
 
             let spawn_res = cmd.spawn();
             let output_res = match spawn_res {
                 Ok(child) => {
                     let pid = child.id() as i32;
-                    // If already cancelled before storing pid, kill immediately
                     if job_counter_clone.load(Ordering::SeqCst) != my_job_id {
                         #[cfg(unix)]
                         unsafe {
@@ -387,7 +669,6 @@ impl AiGenerator {
                 Err(e) => Err(e),
             };
 
-            // Abort silently if this job was cancelled/superseded
             if job_counter_clone.load(Ordering::SeqCst) != my_job_id {
                 let _ = std::fs::remove_file(&tmp_output_path);
                 return;
@@ -407,21 +688,24 @@ impl AiGenerator {
                         };
                         eprintln!("❌ [AiGenerator] Failed: {}", err_text);
                         let err_msg = format!("Process returned error code {}: {}", output.status, err_text);
-                        *state_clone.write() = AiJobState::Error {
+                        let err_state = AiJobState::Error {
                             video_path: video_path.clone(),
                             message: err_msg.clone(),
                         };
+                        *state_clone.write() = err_state.clone();
+                        per_video_states.write().insert(video_path.clone(), err_state);
                         on_complete(Err((video_path, err_msg)));
                     } else if let Err(rename_err) = std::fs::rename(&tmp_output_path, &output_path) {
                         let _ = std::fs::remove_file(&tmp_output_path);
                         let err_msg = format!("Failed to finalize output funscript: {}", rename_err);
-                        *state_clone.write() = AiJobState::Error {
+                        let err_state = AiJobState::Error {
                             video_path: video_path.clone(),
                             message: err_msg.clone(),
                         };
+                        *state_clone.write() = err_state.clone();
+                        per_video_states.write().insert(video_path.clone(), err_state);
                         on_complete(Err((video_path, err_msg)));
                     } else {
-                        // Parse output metrics
                         let mut bpm = 0.0f32;
                         let mut keyframes = 0usize;
 
@@ -459,31 +743,40 @@ impl AiGenerator {
                             elapsed_secs: elapsed,
                         };
 
-                        *state_clone.write() = AiJobState::Success {
-                            video_path,
+                        let ok_state = AiJobState::Success {
+                            video_path: video_path.clone(),
                             output_path,
                             bpm,
                             keyframes,
                             elapsed_secs: elapsed,
                         };
-
+                        *state_clone.write() = ok_state.clone();
+                        per_video_states.write().insert(video_path, ok_state);
                         on_complete(Ok(res));
                     }
                 }
                 Err(err) => {
                     let _ = std::fs::remove_file(&tmp_output_path);
                     eprintln!("❌ [AiGenerator] Failed to spawn nix-shell: {}", err);
-                    let err_msg = format!("Failed to spawn nix-shell process: {}", err);
-                    *state_clone.write() = AiJobState::Error {
+                    let err_msg = format!("Failed to spawn process: {}", err);
+                    let err_state = AiJobState::Error {
                         video_path: video_path.clone(),
                         message: err_msg.clone(),
                     };
+                    *state_clone.write() = err_state.clone();
+                    per_video_states.write().insert(video_path.clone(), err_state);
                     on_complete(Err((video_path, err_msg)));
                 }
             }
-        });
 
-        Ok(())
+            Self::try_start_next(
+                state_clone,
+                per_video_states,
+                queue_clone,
+                job_counter_clone,
+                active_pgid_clone,
+            );
+        });
     }
 }
 
@@ -524,10 +817,32 @@ mod tests {
         let expected_custom = central_dir.join(format!("dance_party_{}.soft.funscript", hash));
         assert_eq!(params_custom.output_path, expected_custom);
 
-        // Test that different paths with same filename produce distinct hashes
         let video_alt = Path::new("/other/dance_party.mp4");
         let hash_alt = canonical_video_hash(video_alt);
         assert_ne!(hash, hash_alt);
+    }
+
+    #[test]
+    fn test_build_infer_args_includes_advanced_flags() {
+        let mut params = AiJobParams::default();
+        params.infer_style = AiInferStyle::CockHero;
+        params.kick_sensitivity = 1.75;
+        params.kick_boost = 1.9;
+        params.dsp_only = true;
+        params.bpm_hint = Some(128.0);
+        params.allow_bounce = false;
+        params.window_sec = 20.0;
+        params.latency_ms = 35.0;
+
+        let args = build_infer_args(&params);
+        assert!(args.windows(2).any(|w| w == ["--style", "cock_hero"]));
+        assert!(args.windows(2).any(|w| w == ["--kick_sensitivity", "1.75"]));
+        assert!(args.windows(2).any(|w| w == ["--kick_boost", "1.9"]));
+        assert!(args.windows(2).any(|w| w == ["--bpm", "128.0"]));
+        assert!(args.windows(2).any(|w| w == ["--window_sec", "20"]));
+        assert!(args.windows(2).any(|w| w == ["--latency_ms", "35"]));
+        assert!(args.contains(&"--dsp_only".to_string()));
+        assert!(args.contains(&"--no_bounce".to_string()));
     }
 
     #[test]
@@ -551,11 +866,45 @@ mod tests {
         assert!(gen.is_running_for(&vid_a));
         assert!(!gen.is_running_for(&vid_b));
         assert_eq!(gen.get_running_video(), Some(vid_a));
+        assert!(matches!(gen.get_state_for(&vid_b), AiJobState::Idle));
 
         gen.cancel_current();
         assert!(!gen.is_running());
         assert_eq!(gen.get_running_video(), None);
         assert!(matches!(gen.get_state(), AiJobState::Idle));
+    }
+
+    #[test]
+    fn test_enqueue_generation_while_busy_queues_without_killing() {
+        let gen = AiGenerator::new();
+        let temp_dir = std::env::temp_dir().join(format!("funsync_ai_queue_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        std::fs::write(temp_dir.join("infer.py"), b"# stub").unwrap();
+
+        let vid_a = PathBuf::from("/videos/a.mp4");
+        let vid_b = PathBuf::from("/videos/b.mp4");
+        *gen.state.write() = AiJobState::Running {
+            video_path: vid_a.clone(),
+            output_path: temp_dir.join("a.ai.funscript"),
+            started_at: Instant::now(),
+            status_msg: "Running".to_string(),
+        };
+
+        let params_b = AiJobParams::new_for_video(&vid_b, &temp_dir, "ai");
+        let enqueued = gen.enqueue_generation(params_b, temp_dir.clone(), false, |_| {}).unwrap();
+        assert!(enqueued);
+        assert_eq!(gen.queue_len(), 1);
+        assert!(gen.is_busy_or_queued_for(&vid_b));
+        assert!(matches!(gen.get_state_for(&vid_b), AiJobState::Queued { .. }));
+
+        // Duplicate enqueue for vid_b is deduplicated
+        let params_b2 = AiJobParams::new_for_video(&vid_b, &temp_dir, "ai");
+        assert!(!gen.enqueue_generation(params_b2, temp_dir.clone(), false, |_| {}).unwrap());
+        assert_eq!(gen.queue_len(), 1);
+
+        gen.clear_queue();
+        assert_eq!(gen.queue_len(), 0);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
