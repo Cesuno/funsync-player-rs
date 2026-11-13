@@ -14,10 +14,9 @@ pub struct MpvStatus {
     pub paused_for_cache: bool,
 }
 
-/// Thread-safe bridge relaying embedded player telemetry and loop seek requests to `SyncWorker`.
+/// Thread-safe bridge relaying embedded player telemetry to `SyncWorker`.
 pub struct MpvController {
     status: Arc<RwLock<MpvStatus>>,
-    pending_seek: Arc<RwLock<Option<f64>>>,
 }
 
 impl MpvController {
@@ -27,20 +26,7 @@ impl MpvController {
                 speed: 1.0,
                 ..Default::default()
             })),
-            pending_seek: Arc::new(RwLock::new(None)),
         })
-    }
-
-    /// Queues an absolute seek (in seconds) requested by [`crate::sync_worker::SyncWorker`]
-    /// (for example on A-B loop wrap) to be applied by the embedded player on the UI thread.
-    pub fn seek(&self, target_secs: f64) -> anyhow::Result<()> {
-        *self.pending_seek.write() = Some(target_secs.max(0.0));
-        Ok(())
-    }
-
-    /// Consumes and returns any pending absolute seek requested by background sync workers.
-    pub fn take_pending_seek(&self) -> Option<f64> {
-        self.pending_seek.write().take()
     }
 
     pub fn set_volume(&self, _volume: i64) {

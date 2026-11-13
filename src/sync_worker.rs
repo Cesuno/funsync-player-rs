@@ -119,7 +119,6 @@ pub struct LivePlaybackMetrics {
     pub current_primary_script_path: Option<PathBuf>,
     pub available_scripts: Vec<PathBuf>,
     pub is_scrubbing: bool,
-    pub a_b_loop: Option<(f64, f64)>,
     pub playback_speed: f64,
     pub axis_positions: HashMap<String, f32>,
 }
@@ -135,7 +134,6 @@ pub struct SyncWorker {
     emergency_panic: Arc<AtomicBool>,
     is_running: Arc<AtomicBool>,
     is_scrubbing: Arc<AtomicBool>,
-    a_b_loop: Arc<RwLock<Option<(f64, f64)>>>,
 }
 
 impl Drop for SyncWorker {
@@ -293,11 +291,7 @@ impl SyncWorker {
         mpv: Arc<MpvController>,
         intiface: Arc<IntifaceClient>,
     ) -> Arc<Self> {
-        let saved_loop = config.read().a_b_loop;
-        let init_metrics = LivePlaybackMetrics {
-            a_b_loop: saved_loop,
-            ..Default::default()
-        };
+        let init_metrics = LivePlaybackMetrics::default();
         let metrics = Arc::new(RwLock::new(init_metrics));
         let primary_script = Arc::new(RwLock::new(None));
         let edge_script = Arc::new(RwLock::new(None));
@@ -306,7 +300,6 @@ impl SyncWorker {
         let emergency_panic = Arc::new(AtomicBool::new(false));
         let is_running = Arc::new(AtomicBool::new(true));
         let is_scrubbing = Arc::new(AtomicBool::new(false));
-        let a_b_loop = Arc::new(RwLock::new(saved_loop));
         let worker = Arc::new(Self {
             metrics: metrics.clone(),
             config: config.clone(),
@@ -318,7 +311,6 @@ impl SyncWorker {
             emergency_panic: emergency_panic.clone(),
             is_running: is_running.clone(),
             is_scrubbing: is_scrubbing.clone(),
-            a_b_loop: a_b_loop.clone(),
         });
 
         // 50Hz background synchronization loop
@@ -332,7 +324,6 @@ impl SyncWorker {
             let mut last_edge_send = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
             let mut last_gush_send = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
             let mut last_extrema_locked = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
-            let mut last_ab_seek = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
             let mut last_linear_targets: HashMap<u32, (u64, u32, u32)> = HashMap::new();
             let mut last_aux_axis_send = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
             let mut last_rotate_val: HashMap<u32, f32> = HashMap::new();
@@ -651,17 +642,6 @@ impl SyncWorker {
                         }
                     }
 
-                    // A/B loop enforcement with 200ms seek hysteresis cooldown (H4)
-                    if let Some((start_sec, end_sec)) = *a_b_loop.read() {
-                        if mpv_stat.position_secs >= end_sec
-                            && end_sec > start_sec
-                            && last_ab_seek.elapsed() >= Duration::from_millis(200)
-                        {
-                            let _ = mpv.seek(start_sec);
-                            last_ab_seek = now;
-                        }
-                    }
-
                     // Update UI metrics
                     {
                         let mut m = metrics.write();
@@ -673,7 +653,6 @@ impl SyncWorker {
                         m.gush_m1_power = gush_smooth;
                         m.extrema_locked = last_extrema_locked.elapsed().as_millis() <= 120;
                         m.playback_speed = mpv_stat.speed;
-                        m.a_b_loop = *a_b_loop.read();
                         m.axis_positions = evaluated_axes;
                     }
                 } else {
@@ -890,49 +869,6 @@ impl SyncWorker {
             self.intiface.emergency_stop_all();
         }
     }
-
-    fn apply_a_b_loop(&self, new_loop: Option<(f64, f64)>) {
-        *self.a_b_loop.write() = new_loop;
-        self.metrics.write().a_b_loop = new_loop;
-        let mut cfg = self.config.write();
-        cfg.a_b_loop = new_loop;
-        let _ = cfg.save();
-    }
-
-    pub fn set_loop_a(&self, pos_sec: f64) {
-        let new_loop = match *self.a_b_loop.read() {
-            Some((_, b)) if b > pos_sec => Some((pos_sec, b)),
-            _ => Some((pos_sec, pos_sec + 10.0)),
-        };
-        self.apply_a_b_loop(new_loop);
-    }
-
-    pub fn set_loop_b(&self, pos_sec: f64) {
-        let new_loop = match *self.a_b_loop.read() {
-            Some((a, _)) if pos_sec > a => Some((a, pos_sec)),
-            _ => Some((0.0, pos_sec)),
-        };
-        self.apply_a_b_loop(new_loop);
-    }
-
-    pub fn clear_loop(&self) {
-        self.apply_a_b_loop(None);
-    }
-
-    #[allow(dead_code)]
-    pub fn toggle_loop_at(&self, pos_sec: f64) {
-        let next = match *self.a_b_loop.read() {
-            None => Some((pos_sec, pos_sec + 10.0)),
-            Some((a, _)) if pos_sec > a => Some((a, pos_sec)),
-            _ => None,
-        };
-        self.apply_a_b_loop(next);
-    }
-
-    #[allow(dead_code)]
-    pub fn get_a_b_loop(&self) -> Option<(f64, f64)> {
-        *self.a_b_loop.read()
-    }
 }
 
 #[cfg(test)]
@@ -1042,30 +978,6 @@ mod tests {
         assert!(metrics.heatmap.iter().any(|&v| v > 0.0));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[tokio::test]
-    async fn test_a_b_loop_persists_to_config_and_restores() {
-        let cfg = AppConfig {
-            a_b_loop: Some((12.0, 24.0)),
-            ..Default::default()
-        };
-        let config = Arc::new(RwLock::new(cfg));
-        let mpv = MpvController::new();
-        let (intiface, _jh) = IntifaceClient::new("ws://127.0.0.1:12345".to_string());
-        let worker = SyncWorker::new(config.clone(), mpv, intiface);
-
-        assert_eq!(worker.get_a_b_loop(), Some((12.0, 24.0)));
-        assert_eq!(worker.get_metrics().a_b_loop, Some((12.0, 24.0)));
-
-        worker.set_loop_a(5.0);
-        assert_eq!(config.read().a_b_loop, Some((5.0, 24.0)));
-
-        worker.set_loop_b(15.0);
-        assert_eq!(config.read().a_b_loop, Some((5.0, 15.0)));
-
-        worker.clear_loop();
-        assert_eq!(config.read().a_b_loop, None);
     }
 
     #[tokio::test]

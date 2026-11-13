@@ -292,8 +292,6 @@ pub struct AppConfig {
     #[serde(default = "default_keybindings")]
     pub keybindings: HashMap<String, String>,
     #[serde(default)]
-    pub a_b_loop: Option<(f64, f64)>,
-    #[serde(default)]
     pub show_hidden_files: bool,
     #[serde(default)]
     pub aspect_ratio: AspectRatioMode,
@@ -479,9 +477,6 @@ pub const KEYBINDING_ACTIONS: &[(&str, &str)] = &[
     ("SeekBackward", "Seek Backward"),
     ("VolumeUp", "Volume Up"),
     ("VolumeDown", "Volume Down"),
-    ("SetLoopA", "Set A-B Loop Start (A)"),
-    ("SetLoopB", "Set A-B Loop End (B)"),
-    ("ClearLoop", "Clear A-B Loop"),
     ("SyncOffsetMinus", "Sync Offset -10ms"),
     ("SyncOffsetPlus", "Sync Offset +10ms"),
     ("FrameStepBack", "Previous Frame"),
@@ -537,9 +532,6 @@ pub fn default_keybindings() -> HashMap<String, String> {
     map.insert("SeekBackward".to_string(), "Left".to_string());
     map.insert("VolumeUp".to_string(), "Up".to_string());
     map.insert("VolumeDown".to_string(), "Down".to_string());
-    map.insert("SetLoopA".to_string(), "[".to_string());
-    map.insert("SetLoopB".to_string(), "]".to_string());
-    map.insert("ClearLoop".to_string(), "\\".to_string());
     map.insert("SyncOffsetMinus".to_string(), "Z".to_string());
     map.insert("SyncOffsetPlus".to_string(), "C".to_string());
     map.insert("FrameStepBack".to_string(), ",".to_string());
@@ -605,7 +597,6 @@ impl Default for AppConfig {
             recent_files: Vec::new(),
             volume: 100.0,
             keybindings: default_keybindings(),
-            a_b_loop: None,
             show_hidden_files: false,
             aspect_ratio: AspectRatioMode::default(),
             resume_history: HashMap::new(),
@@ -976,8 +967,6 @@ mod tests {
                 action
             );
         }
-        assert_ne!(bindings.get("SetLoopA"), bindings.get("SyncOffsetMinus"));
-        assert_ne!(bindings.get("SetLoopB"), bindings.get("SyncOffsetPlus"));
         assert_eq!(bindings.get("EditPath"), Some(&"Ctrl+L".to_string()));
     }
 
