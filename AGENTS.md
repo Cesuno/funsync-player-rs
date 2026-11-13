@@ -5,27 +5,25 @@
 - `cargo` and `rustc` are provided via Nix; run build/test commands inside `nix-shell`:
   - `nix-shell --run "cargo test"`
   - `nix-shell --run "cargo build"`
+  - `nix-shell --run "cargo clippy --all-targets"`
   - `nix-shell --run "cargo build --release"` (launched by `./run.sh`)
+- `shell.nix` and `flake.nix` provide GTK4 (`gtk4`), `libadwaita`, `libepoxy`, `librsvg` SVG GdkPixbuf loader cache (`GDK_PIXBUF_MODULE_FILE`), `adwaita-icon-theme`, `mpv`, and `ffmpeg`.
 
-## UI Icons, Unicode & Font Constraints (CRITICAL)
+## UI Architecture & GTK4 / `libadwaita` Guidelines
 
-`eframe` / `egui` `0.29` uses `epaint` + `ab_glyph` with bundled fonts (`Ubuntu-Light`, `NotoEmoji-Regular`, `emoji-icon-font`, `Hack-Regular`). Unsupported characters render as missing-glyph tofu boxes (`□`). Follow these rules strictly whenever adding or modifying UI strings, buttons, tabs, badges, tooltips, or log/toast icons:
+1. **Pure Modern Adwaita Cinema (`adw::ColorScheme::ForceDark`)**
+   - Always use native `gtk4` / `libadwaita` widgets (`AdwNavigationSplitView`, `AdwOverlaySplitView`, `AdwPreferencesDialog`, `AdwAlertDialog`, `AdwActionRow`, `AdwExpanderRow`, `AdwComboRow`, `AdwSpinRow`, `AdwSwitchRow`, `AdwToastOverlay`) rather than custom-drawn chrome.
+   - Keep central video stage pure `#000000` (`.video-stage`), rendered directly into `GtkGLArea` via `libmpv2` OpenGL FBO rendering (`EmbeddedPlayer::render_into_current_fbo`).
+   - Reserve bright semantic colors exclusively for haptic telemetry (`#f66151` Edge Rose, `#33d17a` Gush Mint, `#f5c211` Loop Amber, `#e01b24` Emergency Stop Red).
 
-1. **NEVER use Variation Selectors (`U+FE0F`, `U+FE0E`) or ZWJ (`U+200D`)**
-   - `epaint`'s `invisible_char()` list does **not** include `U+FE0E`/`U+FE0F`, so emojis like `⚙️`, `⚠️`, `ℹ️`, `⌨️`, `🛠️`, `⏱️`, `🖥️`, `🎛️`, `▶️`, `◀️` render a `□` box right next to the symbol.
-   - Always strip the variation selector (use plain `⚙`, `⚠`, `ℹ`, `⌨`, `🛠`, `⏱`, `🖥`).
-   - ZWJ sequences do not combine in `epaint` and render as separate glyphs.
+2. **Icons, Styling & Unicode Safety**
+   - Use standard `adwaita-icon-theme` `-symbolic` icon names or the custom embedded 16x16 SVGs under `assets/icons/hicolor/scalable/actions/` registered via `ui::theme::install_custom_icons`.
+   - Prefer GTK CSS classes (`.osd-capsule`, `.osd-top-bar`, `.library-card`, `.thumb-frame`, `.numeric-tabular`, `.shortcut-kbd`) in `ui::theme` with `@define-color` overrides for `ThemePreset` (`MidnightDark`, `OledBlack`, `HighContrast`) and `ui_scale` typography scaling.
+   - Do not use `use eframe` / `egui` — UI state changes via callbacks, `sync_guard` flags, and diff-gated updates.
 
-2. **Only use glyphs supported by BOTH `Proportional` and `Monospace` default fonts**
-   - Do **not** use newer Unicode emojis or symbols missing from `egui`'s bundled fonts (known broken ones in `Proportional`: `→`, `➔`, `▾`, `▼`, `●`, `✓`, `✎`, `🎛`, `🛑`, `🟢`, `🟡`, `🟠`, `🧠`, `🧹`, `🤖`, `🎚`, `✕`).
-   - Do **not** rely on color emoji glyphs (`🟢`, `🟡`, `🟠`, `🔴`) to convey color: `ab_glyph` rasterizes monochrome outlines in the text's foreground color. Use `•` (or `ui.painter()` vector shapes) with explicit `Color32` instead.
+3. **OpenGL & HiDPI Lifecycle**
+   - Initialize `EmbeddedPlayer::new()` independently of GL; attach/detach `RenderContext` strictly inside `GtkGLArea::connect_realize` (`init_gl`) and `connect_unrealize` (`deinit_gl`).
+   - Always scale `GtkGLArea` viewport/render dimensions with `connect_resize` pixel dimensions (or `width * scale_factor`) so 4K/HiDPI screens render cleanly.
 
-3. **Verified Safe Symbols (`Proportional` & `Monospace`)**
-   - Settings / Tools: `⚙`, `🔧`, `🛠`, `⌨`, `⏱`, `🖥`, `🎨`, `✨`, `⚡`, `🔌`
-   - Status / Alerts: `•`, `⚠`, `ℹ`, `✅`, `✔`, `❌`, `⛔`
-   - Playback / Controls: `▶`, `◀`, `⏸`, `⏹`, `⏭`, `⏮`, `⏩`, `⏪`, `🔁`, `🔀`, `⛶`, `🔊`, `🔉`, `🔇`
-   - Navigation / Actions: `🔍`, `📁`, `📂`, `🏠`, `🎬`, `📋`, `📌`, `🔒`, `🗑`, `✏`, `↺`, `➕`, `⬆`, `⬇`, `🔻`, `➡`, `›`, `»`, `↗`, `×`, `±`
-
-4. **Mandatory Verification**
-   - `ui::theme::tests::test_audit_all_source_non_ascii_glyphs` scans all non-comment lines in `src/**/*.rs` against `egui::epaint::text::Fonts` with `FontDefinitions::default()`.
-   - Run `nix-shell --run "cargo test"` after any UI string or icon change and verify that all tests pass without failures.
+4. **Verification**
+   - Always run `nix-shell --run "cargo test"`, `nix-shell --run "cargo clippy --all-targets"`, and `nix-shell --run "cargo build --release"` after UI or backend modifications.
