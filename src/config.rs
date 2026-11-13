@@ -313,6 +313,8 @@ pub struct AppConfig {
     pub osd_auto_hide_secs: f32,
     #[serde(default = "default_seek_step_secs")]
     pub seek_step_secs: f64,
+    #[serde(default)]
+    pub fast_seek: bool,
     #[serde(default = "default_true")]
     pub remember_playback_position: bool,
     #[serde(default)]
@@ -614,6 +616,7 @@ impl Default for AppConfig {
             auto_ai_funscript: false,
             osd_auto_hide_secs: default_osd_auto_hide_secs(),
             seek_step_secs: default_seek_step_secs(),
+            fast_seek: false,
             remember_playback_position: true,
             default_ai_preset: AiStylePreset::Balanced,
             startup_dir_mode: StartupDirMode::LastVisited,
@@ -948,6 +951,17 @@ mod tests {
         assert_eq!(parsed.ai_infer_style, AiInferStyle::CockHero);
         assert!(parsed.ai_dsp_only);
         assert!((parsed.ai_kick_sensitivity - 1.6).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_fast_seek_default_and_roundtrip() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.fast_seek);
+
+        cfg.fast_seek = true;
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert!(parsed.fast_seek);
     }
 
     #[test]
