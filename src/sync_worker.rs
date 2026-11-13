@@ -805,6 +805,29 @@ impl SyncWorker {
         m.extrema_locked = false;
     }
 
+    /// Stops hardware output and clears loaded scripts and active media telemetry.
+    pub fn clear_active_media(&self) {
+        self.pause_sync();
+        *self.primary_script.write() = None;
+        *self.edge_script.write() = None;
+        *self.gush_script.write() = None;
+        self.axis_scripts.write().clear();
+
+        let mut m = self.metrics.write();
+        m.playhead_ms = 0;
+        m.duration_ms = 0;
+        m.current_title.clear();
+        m.current_video_path = None;
+        m.has_primary_script = false;
+        m.has_edge_script = false;
+        m.has_gush_script = false;
+        m.heatmap = Arc::new(Vec::new());
+        m.curve_points = Arc::new(Vec::new());
+        m.current_primary_script_path = None;
+        m.available_scripts.clear();
+        m.axis_positions.clear();
+    }
+
     pub fn toggle_panic(&self) {
         let current = self.emergency_panic.load(Ordering::Relaxed);
         self.emergency_panic.store(!current, Ordering::Relaxed);

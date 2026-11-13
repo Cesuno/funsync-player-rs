@@ -1,297 +1,485 @@
-#![allow(dead_code)]
+use crate::config::{clamp_ui_scale, ThemePreset};
+use crate::thumbnails::{DecodedImage, NormalizedRect};
+use directories::ProjectDirs;
+use gtk4::gdk;
+use gtk4::glib;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
-use crate::config::ThemePreset;
-use egui::{epaint::Shadow, Color32, Frame, Margin, RichText, Rounding, Stroke, Ui, Response};
+const ICON_HAPTIC: &[u8] =
+    include_bytes!("../../assets/icons/hicolor/scalable/actions/funsync-haptic-symbolic.svg");
+const ICON_AI: &[u8] =
+    include_bytes!("../../assets/icons/hicolor/scalable/actions/funsync-ai-symbolic.svg");
+const ICON_PANIC: &[u8] =
+    include_bytes!("../../assets/icons/hicolor/scalable/actions/funsync-panic-symbolic.svg");
+const ICON_SCRIPT: &[u8] =
+    include_bytes!("../../assets/icons/hicolor/scalable/actions/funsync-script-symbolic.svg");
 
-pub const COLOR_CANVAS: Color32 = Color32::from_rgb(8, 11, 18);
-pub const COLOR_PANEL: Color32 = Color32::from_rgb(13, 17, 28);
-pub const COLOR_PANEL_TRANSLUCENT: Color32 = Color32::from_rgba_premultiplied(12, 16, 26, 200);
-pub const COLOR_PANEL_OSD: Color32 = Color32::from_rgba_premultiplied(10, 14, 23, 220);
-pub const COLOR_BORDER: Color32 = Color32::from_rgb(30, 41, 59);
-pub const COLOR_CARD: Color32 = Color32::from_rgb(20, 27, 42);
-pub const COLOR_CYAN: Color32 = Color32::from_rgb(0, 240, 255);
-pub const COLOR_VIOLET: Color32 = Color32::from_rgb(168, 85, 247);
-pub const COLOR_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
-pub const COLOR_ROSE: Color32 = Color32::from_rgb(244, 63, 94);
-pub const COLOR_EMERALD: Color32 = Color32::from_rgb(52, 211, 153);
-pub const COLOR_TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
-pub const COLOR_TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+pub const EMBEDDED_SYMBOLIC_ICONS: &[(&str, &[u8])] = &[
+    ("funsync-haptic-symbolic", ICON_HAPTIC),
+    ("funsync-ai-symbolic", ICON_AI),
+    ("funsync-panic-symbolic", ICON_PANIC),
+    ("funsync-script-symbolic", ICON_SCRIPT),
+];
 
-#[derive(Debug, Clone)]
-pub struct ThemeTokens {
-    pub canvas: Color32,
-    pub panel: Color32,
-    pub card: Color32,
-    pub border: Color32,
-    pub accent_primary: Color32,
-    pub accent_secondary: Color32,
-    pub text_primary: Color32,
-    pub text_muted: Color32,
-    pub border_width: f32,
+/// Semantic RGB/RGBA color palette for Cairo custom drawing (`TimelineWidget` & meters).
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub struct CinemaPalette {
+    pub bg_canvas: (f64, f64, f64),
+    pub accent_blue: (f64, f64, f64),
+    pub edge_rose: (f64, f64, f64),
+    pub gush_mint: (f64, f64, f64),
+    pub panic_red: (f64, f64, f64),
+    pub track_base: (f64, f64, f64, f64),
+    pub text_muted: (f64, f64, f64),
 }
 
-impl ThemeTokens {
+impl CinemaPalette {
     pub fn for_preset(preset: ThemePreset) -> Self {
         match preset {
-            ThemePreset::MidnightDark => Self {
-                canvas: COLOR_CANVAS,
-                panel: COLOR_PANEL,
-                card: COLOR_CARD,
-                border: COLOR_BORDER,
-                accent_primary: COLOR_CYAN,
-                accent_secondary: COLOR_VIOLET,
-                text_primary: COLOR_TEXT_PRIMARY,
-                text_muted: COLOR_TEXT_MUTED,
-                border_width: 1.0,
-            },
-            ThemePreset::OledBlack => Self {
-                canvas: Color32::from_rgb(0, 0, 0),
-                panel: Color32::from_rgb(4, 4, 4),
-                card: Color32::from_rgb(12, 12, 12),
-                border: Color32::from_rgb(32, 32, 32),
-                accent_primary: Color32::from_rgb(0, 255, 200),
-                accent_secondary: Color32::from_rgb(192, 132, 252),
-                text_primary: Color32::WHITE,
-                text_muted: Color32::from_rgb(160, 160, 160),
-                border_width: 1.0,
+            ThemePreset::MidnightDark | ThemePreset::OledBlack => Self {
+                bg_canvas: (0.0, 0.0, 0.0),
+                accent_blue: (53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0), // #3584e4 Adwaita blue
+                edge_rose: (246.0 / 255.0, 97.0 / 255.0, 81.0 / 255.0),    // #f66151 Adwaita coral/rose
+                gush_mint: (51.0 / 255.0, 209.0 / 255.0, 122.0 / 255.0),   // #33d17a Adwaita emerald
+                panic_red: (224.0 / 255.0, 27.0 / 255.0, 36.0 / 255.0),    // #e01b24 Adwaita red
+                track_base: (1.0, 1.0, 1.0, 0.14),
+                text_muted: (0.72, 0.74, 0.78),
             },
             ThemePreset::HighContrast => Self {
-                canvas: Color32::from_rgb(0, 0, 0),
-                panel: Color32::from_rgb(8, 8, 8),
-                card: Color32::from_rgb(22, 22, 22),
-                border: Color32::from_rgb(148, 163, 184),
-                accent_primary: Color32::from_rgb(250, 204, 21),
-                accent_secondary: Color32::from_rgb(56, 189, 248),
-                text_primary: Color32::WHITE,
-                text_muted: Color32::from_rgb(226, 232, 240),
-                border_width: 1.8,
+                bg_canvas: (0.0, 0.0, 0.0),
+                accent_blue: (0.384, 0.659, 1.0),
+                edge_rose: (1.0, 0.482, 0.420),
+                gush_mint: (0.341, 0.910, 0.576),
+                panic_red: (1.0, 0.247, 0.247),
+                track_base: (1.0, 1.0, 1.0, 0.26),
+                text_muted: (0.88, 0.90, 0.94),
             },
         }
     }
 }
 
-/// Returns a glassmorphic floating OSD panel frame with smooth alpha.
-pub fn osd_frame(alpha: f32) -> Frame {
-    let bg_a = (215.0 * alpha) as u8;
-    let stroke_a = (55.0 * alpha) as u8;
-    Frame::none()
-        .fill(Color32::from_rgba_unmultiplied(10, 14, 24, bg_a))
-        .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(stroke_a)))
-        .rounding(Rounding::same(14.0))
-        .inner_margin(Margin::symmetric(14.0, 10.0))
+const BASE_CSS: &str = r#"
+.video-stage {
+    background-color: #000000;
 }
 
-/// Helper for rendering modern rounded pill buttons.
-pub fn pill_button(ui: &mut Ui, text: &str, active: bool, accent: Color32) -> Response {
-    let text_col = if active { Color32::WHITE } else { Color32::from_rgb(180, 195, 215) };
-    let bg_col = if active { accent.gamma_multiply(0.25) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 12) };
-    let stroke_col = if active { accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 25) };
-
-    let btn = egui::Button::new(RichText::new(text).color(text_col).strong().size(11.5))
-        .fill(bg_col)
-        .stroke(Stroke::new(1.0_f32, stroke_col))
-        .rounding(Rounding::same(13.0));
-    ui.add_sized([0.0, 26.0], btn)
+.osd-top-bar {
+    background: linear-gradient(to bottom, rgba(0, 0, 0, 0.82) 0%, rgba(0, 0, 0, 0.35) 65%, rgba(0, 0, 0, 0.0) 100%);
+    color: #ffffff;
+    padding: 12px 16px 26px 16px;
 }
 
-pub const COLOR_SURFACE_HOVER: Color32 = Color32::from_rgb(28, 38, 58);
-pub const COLOR_CARD_HOVER_BORDER: Color32 = Color32::from_rgb(0, 200, 240);
-
-/// Helper for rendering sleek capability badges / pills.
-pub fn badge_pill(ui: &mut Ui, text: &str, bg_col: Color32, text_col: Color32) -> egui::Response {
-    Frame::none()
-        .fill(bg_col)
-        .rounding(Rounding::same(4.0))
-        .inner_margin(Margin::symmetric(6.0, 2.5))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(text_col).strong().size(10.0))
-        })
-        .response
+.osd-top-bar button {
+    color: #ffffff;
 }
 
-/// Helper for rendering segmented control items.
-pub fn segmented_button(ui: &mut Ui, text: &str, selected: bool) -> Response {
-    let (bg, text_color, stroke) = if selected {
-        (
-            Color32::from_rgb(2, 132, 199),
-            Color32::WHITE,
-            Stroke::new(1.0_f32, COLOR_CYAN),
-        )
-    } else {
-        (
-            Color32::from_rgba_unmultiplied(255, 255, 255, 12),
-            Color32::from_rgb(148, 163, 184),
-            Stroke::NONE,
-        )
+.osd-capsule {
+    background-color: rgba(20, 20, 24, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 16px;
+    padding: 10px 16px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.62);
+    color: #ffffff;
+}
+
+.osd-capsule label {
+    color: #ffffff;
+}
+
+.osd-hud-pill {
+    background-color: rgba(16, 16, 20, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 999px;
+    padding: 8px 20px;
+    color: #ffffff;
+    font-weight: 700;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
+}
+
+.library-card {
+    border-radius: 12px;
+    padding: 6px;
+    transition: background-color 140ms ease;
+}
+
+.library-card:hover {
+    background-color: rgba(255, 255, 255, 0.07);
+}
+
+.library-card-selected {
+    background-color: alpha(@accent_bg_color, 0.18);
+    border: 1px solid alpha(@accent_bg_color, 0.45);
+}
+
+.thumb-frame {
+    border-radius: 10px;
+    background-color: #101014;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.thumb-placeholder-icon {
+    opacity: 0.32;
+}
+
+.badge-pill {
+    border-radius: 999px;
+    padding: 2px 7px;
+    font-size: 0.78em;
+    font-weight: 700;
+}
+
+.badge-duration {
+    background-color: rgba(0, 0, 0, 0.78);
+    color: #ffffff;
+}
+
+.badge-script {
+    background-color: rgba(51, 209, 122, 0.90);
+    color: #06180e;
+}
+
+.badge-ai {
+    background-color: rgba(53, 132, 228, 0.92);
+    color: #ffffff;
+}
+
+.badge-favorite {
+    background-color: rgba(246, 97, 81, 0.90);
+    color: #ffffff;
+}
+
+.mini-player-pill {
+    background-color: @mini_pill_bg;
+    border: 1px solid @mini_pill_border;
+    border-radius: 16px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.58);
+}
+
+.mini-player-pill-body {
+    padding: 8px 12px;
+}
+
+progressbar.mini-player-progress {
+    min-height: 3px;
+}
+
+progressbar.mini-player-progress trough {
+    min-height: 3px;
+    border-radius: 0;
+    border: none;
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+progressbar.mini-player-progress progress {
+    min-height: 3px;
+    border-radius: 0;
+    background-color: @accent_bg_color;
+}
+
+.mini-play-btn {
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.mini-play-btn:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+}
+
+.mini-cinema-btn {
+    border-radius: 999px;
+    padding: 6px 14px;
+    font-weight: 600;
+}
+
+.inspector-sidebar {
+    background-color: #1c1c21;
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.panic-stop-button {
+    background-color: #c01c28;
+    color: #ffffff;
+    font-weight: 700;
+    border-radius: 10px;
+    padding: 10px 14px;
+}
+
+.panic-stop-button:hover {
+    background-color: #e01b24;
+}
+
+.panic-active-button {
+    background-color: #ed333b;
+    color: #ffffff;
+    font-weight: 800;
+    border: 2px solid #ffffff;
+    border-radius: 10px;
+    padding: 10px 14px;
+}
+
+.meter-edge trough block.filled {
+    background-color: #f66151;
+}
+
+.meter-gush trough block.filled {
+    background-color: #33d17a;
+}
+
+.meter-rhythm trough block.filled {
+    background-color: #3584e4;
+}
+
+.haptic-edge-label {
+    color: #f66151;
+    font-weight: 700;
+}
+
+.haptic-gush-label {
+    color: #33d17a;
+    font-weight: 700;
+}
+
+.drop-overlay {
+    background-color: rgba(16, 22, 34, 0.80);
+    border: 3px dashed #3584e4;
+    border-radius: 20px;
+    margin: 20px;
+    color: #ffffff;
+}
+
+.shortcut-kbd {
+    font-family: monospace;
+    font-weight: 600;
+    background-color: rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 6px;
+    padding: 2px 8px;
+}
+
+.numeric-tabular {
+    font-variant-numeric: tabular-nums;
+}
+
+.timeline-preview-popover contents {
+    background-color: #121216;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 10px;
+    padding: 5px;
+}
+
+.dim-caption {
+    opacity: 0.72;
+    font-size: 0.88em;
+}
+"#;
+
+/// Builds complete application CSS for the requested `ThemePreset` and `ui_scale`.
+pub fn build_app_css(preset: ThemePreset, ui_scale: f32) -> String {
+    let scale = clamp_ui_scale(ui_scale);
+    let font_px = (13.5 * scale).round();
+
+    let preset_overrides = match preset {
+        ThemePreset::MidnightDark => {
+            r#"
+@define-color window_bg_color #1c1c20;
+@define-color view_bg_color #16161a;
+@define-color headerbar_bg_color #202025;
+@define-color sidebar_bg_color #1e1e23;
+@define-color card_bg_color rgba(255, 255, 255, 0.055);
+@define-color accent_bg_color #3584e4;
+@define-color accent_color #62a0ea;
+@define-color mini_pill_bg rgba(26, 26, 33, 0.92);
+@define-color mini_pill_border rgba(255, 255, 255, 0.14);
+"#
+        }
+        ThemePreset::OledBlack => {
+            r#"
+@define-color window_bg_color #000000;
+@define-color view_bg_color #000000;
+@define-color headerbar_bg_color #0a0a0d;
+@define-color sidebar_bg_color #0c0c10;
+@define-color card_bg_color #121216;
+@define-color accent_bg_color #3584e4;
+@define-color accent_color #62a0ea;
+@define-color mini_pill_bg rgba(10, 10, 14, 0.95);
+@define-color mini_pill_border rgba(255, 255, 255, 0.14);
+.inspector-sidebar {
+    background-color: #08080b;
+}
+"#
+        }
+        ThemePreset::HighContrast => {
+            r#"
+@define-color window_bg_color #09090c;
+@define-color view_bg_color #000000;
+@define-color headerbar_bg_color #111116;
+@define-color sidebar_bg_color #111116;
+@define-color card_bg_color #1a1a20;
+@define-color accent_bg_color #62a0ea;
+@define-color accent_color #99c1f1;
+@define-color mini_pill_bg rgba(18, 18, 24, 0.96);
+@define-color mini_pill_border rgba(255, 255, 255, 0.30);
+.library-card, .thumb-frame, .osd-capsule {
+    border-color: rgba(255, 255, 255, 0.28);
+}
+"#
+        }
     };
 
-    let btn = egui::Button::new(RichText::new(text).color(text_color).strong().size(11.5))
-        .fill(bg)
-        .stroke(stroke)
-        .rounding(Rounding::same(6.0));
-    ui.add_sized([55.0, 26.0], btn)
+    format!(
+        "{preset_overrides}\nwindow {{ font-size: {font_px:.0}px; }}\n{BASE_CSS}"
+    )
 }
 
-/// Sets up default theme for backward compatibility.
-pub fn setup_custom_theme(ctx: &egui::Context) {
-    apply_theme(ctx, ThemePreset::MidnightDark);
+/// Installs embedded custom symbolic SVG icons into a runtime hicolor directory and registers it
+/// with GTK's `IconTheme` so `icon-name` works regardless of working directory.
+pub fn install_custom_icons(display: &gdk::Display) {
+    static INSTALLED_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let root = INSTALLED_DIR.get_or_init(|| {
+        let base = ProjectDirs::from("com", "funsync", "funsync-player-rs")
+            .map(|d| d.cache_dir().join("icons"))
+            .unwrap_or_else(|| std::env::temp_dir().join("funsync-icons"));
+        let actions_dir = base.join("hicolor/scalable/actions");
+        if fs::create_dir_all(&actions_dir).is_err() {
+            return None;
+        }
+        for (name, bytes) in EMBEDDED_SYMBOLIC_ICONS {
+            let dest = actions_dir.join(format!("{name}.svg"));
+            let _ = fs::write(&dest, bytes);
+        }
+        Some(base)
+    });
+
+    if let Some(dir) = root {
+        let theme = gtk4::IconTheme::for_display(display);
+        theme.add_search_path(dir);
+    }
 }
 
-/// Applies theme tokens to egui visuals based on the selected ThemePreset (F-28).
-pub fn apply_theme(ctx: &egui::Context, preset: ThemePreset) {
-    let tokens = ThemeTokens::for_preset(preset);
-    let mut visuals = egui::Visuals::dark();
+/// Applies pure dark Adwaita color scheme and dynamic CSS provider updates.
+pub fn apply_theme(provider: &gtk4::CssProvider, preset: ThemePreset, ui_scale: f32) {
+    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    let css = build_app_css(preset, ui_scale);
+    provider.load_from_string(&css);
+}
 
-    visuals.panel_fill = tokens.panel;
-    visuals.window_fill = tokens.panel;
-    visuals.extreme_bg_color = tokens.canvas;
+struct SharedRgbaBytes(std::sync::Arc<Vec<u8>>);
 
-    // Non-interactive widgets
-    visuals.widgets.noninteractive.bg_fill = tokens.card;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(tokens.border_width, tokens.border);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, tokens.text_primary);
-    visuals.widgets.noninteractive.rounding = Rounding::same(8.0);
+impl AsRef<[u8]> for SharedRgbaBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
 
-    // Inactive interactive widgets
-    visuals.widgets.inactive.bg_fill = tokens.border;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(tokens.border_width, tokens.border);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, tokens.text_primary);
-    visuals.widgets.inactive.rounding = Rounding::same(8.0);
+/// Converts a full decoded RGBA8 image into a GPU-ready `gdk::MemoryTexture` without copying.
+pub fn texture_from_decoded_image(img: &DecodedImage) -> gdk::MemoryTexture {
+    let bytes = glib::Bytes::from_owned(SharedRgbaBytes(std::sync::Arc::clone(&img.rgba)));
+    gdk::MemoryTexture::new(
+        img.width as i32,
+        img.height as i32,
+        gdk::MemoryFormat::R8g8b8a8,
+        &bytes,
+        (img.width as usize) * 4,
+    )
+}
 
-    // Hovered widgets
-    visuals.widgets.hovered.bg_fill = tokens.card;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(tokens.border_width + 0.3, tokens.accent_primary);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.hovered.rounding = Rounding::same(8.0);
+/// Extracts and uploads a cropped UV slice (e.g. a single storyboard tile) into a `gdk::MemoryTexture`.
+pub fn cropped_texture_from_decoded_image(
+    img: &DecodedImage,
+    uv: NormalizedRect,
+) -> gdk::MemoryTexture {
+    if img.width == 0 || img.height == 0 {
+        return gdk::MemoryTexture::new(
+            1,
+            1,
+            gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_static(&[0, 0, 0, 0]),
+            4,
+        );
+    }
+    if (uv.min_x - 0.0).abs() < 1e-4
+        && (uv.min_y - 0.0).abs() < 1e-4
+        && (uv.max_x - 1.0).abs() < 1e-4
+        && (uv.max_y - 1.0).abs() < 1e-4
+    {
+        return texture_from_decoded_image(img);
+    }
 
-    // Active (pressed) widgets
-    visuals.widgets.active.bg_fill = tokens.accent_primary.gamma_multiply(0.4);
-    visuals.widgets.active.bg_stroke = Stroke::new(tokens.border_width + 0.5, tokens.accent_primary);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.active.rounding = Rounding::same(8.0);
+    let x0 = ((uv.min_x * img.width as f32).floor() as u32).min(img.width - 1);
+    let y0 = ((uv.min_y * img.height as f32).floor() as u32).min(img.height - 1);
+    let x1 = ((uv.max_x * img.width as f32).round() as u32).clamp(x0 + 1, img.width);
+    let y1 = ((uv.max_y * img.height as f32).round() as u32).clamp(y0 + 1, img.height);
+    let crop_w = x1 - x0;
+    let crop_h = y1 - y0;
 
-    // Open menus / dropdowns
-    visuals.widgets.open.bg_fill = tokens.card;
-    visuals.widgets.open.rounding = Rounding::same(8.0);
-
-    // Selections
-    visuals.selection.bg_fill = tokens.accent_primary.gamma_multiply(0.35);
-    visuals.selection.stroke = Stroke::new(1.0_f32, tokens.accent_primary);
-
-    // Shadows
-    visuals.window_shadow = Shadow {
-        offset: egui::vec2(0.0, 6.0),
-        blur: 24.0,
-        spread: 0.0,
-        color: Color32::from_black_alpha(150),
-    };
-    visuals.popup_shadow = Shadow {
-        offset: egui::vec2(0.0, 3.0),
-        blur: 14.0,
-        spread: 0.0,
-        color: Color32::from_black_alpha(110),
-    };
-
-    ctx.set_visuals(visuals);
-
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(12.0, 7.0);
-    style.spacing.menu_margin = egui::Margin::same(8.0);
-    style.spacing.window_margin = egui::Margin::same(12.0);
-    ctx.set_style(style);
+    let src_stride = (img.width as usize) * 4;
+    let dst_stride = (crop_w as usize) * 4;
+    let mut cropped = Vec::with_capacity(dst_stride * (crop_h as usize));
+    for row in y0..y1 {
+        let start = (row as usize) * src_stride + (x0 as usize) * 4;
+        let end = start + dst_stride;
+        if end <= img.rgba.len() {
+            cropped.extend_from_slice(&img.rgba[start..end]);
+        }
+    }
+    let bytes = glib::Bytes::from_owned(cropped);
+    gdk::MemoryTexture::new(
+        crop_w as i32,
+        crop_h as i32,
+        gdk::MemoryFormat::R8g8b8a8,
+        &bytes,
+        dst_stride,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gtk4::prelude::TextureExt;
 
     #[test]
-    fn test_theme_tokens_presets() {
-        let midnight = ThemeTokens::for_preset(ThemePreset::MidnightDark);
-        assert_eq!(midnight.canvas, Color32::from_rgb(8, 11, 18));
-        assert_eq!(midnight.border_width, 1.0);
-
-        let oled = ThemeTokens::for_preset(ThemePreset::OledBlack);
-        assert_eq!(oled.canvas, Color32::from_rgb(0, 0, 0));
-        assert_eq!(oled.panel, Color32::from_rgb(4, 4, 4));
-
-        let hi_con = ThemeTokens::for_preset(ThemePreset::HighContrast);
-        assert_eq!(hi_con.canvas, Color32::from_rgb(0, 0, 0));
-        assert_eq!(hi_con.border_width, 1.8);
-        assert_eq!(hi_con.text_primary, Color32::WHITE);
+    fn test_embedded_svg_icons_are_valid() {
+        for (name, bytes) in EMBEDDED_SYMBOLIC_ICONS {
+            let text = std::str::from_utf8(bytes).expect("utf8 svg");
+            assert!(
+                text.trim_start().starts_with("<svg"),
+                "Icon {name} must start with <svg"
+            );
+            assert!(text.contains("</svg>"), "Icon {name} must close </svg>");
+        }
     }
 
-    /// Regression guard: every non-ASCII character used in Rust source strings
-    /// must exist in `egui`'s bundled default fonts (both Proportional and Monospace)
-    /// and must never include variation selectors (`U+FE0E`/`U+FE0F`) or ZWJ (`U+200D`),
-    /// which `epaint` renders as tofu boxes (`□`) or uncombined pairs.
     #[test]
-    fn test_audit_all_source_non_ascii_glyphs() {
-        let fonts = egui::epaint::text::Fonts::new(
-            1.0,
-            2048,
-            egui::FontDefinitions::default(),
-        );
-        let prop = egui::FontId::proportional(14.0);
-        let mono = egui::FontId::monospace(14.0);
+    fn test_theme_css_presets_generate() {
+        for preset in [
+            ThemePreset::MidnightDark,
+            ThemePreset::OledBlack,
+            ThemePreset::HighContrast,
+        ] {
+            let css = build_app_css(preset, 1.25);
+            assert!(css.contains(".video-stage"));
+            assert!(css.contains(".osd-capsule"));
+            assert!(css.contains(".mini-player-pill"));
+            assert!(css.contains("font-size: 17px;"));
+            let _ = CinemaPalette::for_preset(preset);
+        }
+    }
 
-        let mut missing = Vec::new();
-        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut stack = vec![src_dir];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                    let content = std::fs::read_to_string(&path).unwrap();
-                    for (line_idx, line) in content.lines().enumerate() {
-                        if line.trim_start().starts_with("//") {
-                            continue;
-                        }
-                        for ch in line.chars() {
-                            if !ch.is_ascii() {
-                                let forbidden_combiner =
-                                    matches!(ch, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}');
-                                let ok_p = !forbidden_combiner && fonts.has_glyph(&prop, ch);
-                                let ok_m = !forbidden_combiner && fonts.has_glyph(&mono, ch);
-                                if !ok_p || !ok_m {
-                                    missing.push((
-                                        ch,
-                                        ch as u32,
-                                        ok_p,
-                                        ok_m,
-                                        format!("{}:{}", path.display(), line_idx + 1),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !missing.is_empty() {
-            let mut by_char: std::collections::BTreeMap<u32, (char, bool, bool, Vec<String>)> =
-                std::collections::BTreeMap::new();
-            for (ch, code, ok_p, ok_m, loc) in &missing {
-                by_char
-                    .entry(*code)
-                    .or_insert_with(|| (*ch, *ok_p, *ok_m, Vec::new()))
-                    .3
-                    .push(loc.clone());
-            }
-            for (code, (ch, ok_p, ok_m, locs)) in &by_char {
-                eprintln!(
-                    "MISSING U+{:04X} ({:?}) prop={} mono={} count={} first={}",
-                    code, ch, ok_p, ok_m, locs.len(), locs[0]
-                );
-            }
-        }
-        assert!(
-            missing.is_empty(),
-            "Found {} unsupported non-ASCII glyph occurrences in src/",
-            missing.len()
+    #[test]
+    fn test_cropped_texture_tile_dimensions() {
+        let img = DecodedImage {
+            width: 100,
+            height: 20,
+            rgba: std::sync::Arc::new(vec![128; 100 * 20 * 4]),
+        };
+        let tex = cropped_texture_from_decoded_image(
+            &img,
+            NormalizedRect::from_min_max(0.2, 0.0, 0.3, 1.0),
         );
+        assert_eq!(tex.width(), 10);
+        assert_eq!(tex.height(), 20);
     }
 }

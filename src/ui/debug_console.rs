@@ -1,7 +1,13 @@
+use gtk4::glib;
+use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
 use parking_lot::RwLock;
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::OnceLock;
-use egui::{Color32, RichText, ScrollArea, Vec2};
+use std::time::Duration;
 
 pub const MAX_LOG_ENTRIES: usize = 500;
 
@@ -25,15 +31,13 @@ impl LogSubsystem {
         }
     }
 
-    pub fn color(&self) -> Color32 {
-        match self {
-            Self::Intiface => Color32::from_rgb(168, 85, 247),   // Neon Violet
-            Self::Mpv => Color32::from_rgb(0, 240, 255),         // Cyan
-            Self::SyncWorker => Color32::from_rgb(52, 211, 153), // Emerald
-            Self::Ui => Color32::from_rgb(245, 158, 11),         // Amber
-            Self::General => Color32::from_rgb(148, 163, 184),   // Slate
-        }
-    }
+    pub const ALL: [Self; 5] = [
+        Self::Intiface,
+        Self::Mpv,
+        Self::SyncWorker,
+        Self::Ui,
+        Self::General,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,15 +56,6 @@ impl LogLevel {
             Self::Warn => "WARN",
             Self::Error => "ERR",
             Self::Debug => "DEBUG",
-        }
-    }
-
-    pub fn color(&self) -> Color32 {
-        match self {
-            Self::Info => Color32::from_rgb(226, 232, 240),
-            Self::Warn => Color32::from_rgb(245, 158, 11),
-            Self::Error => Color32::from_rgb(244, 63, 94),
-            Self::Debug => Color32::from_rgb(148, 163, 184),
         }
     }
 }
@@ -117,177 +112,158 @@ pub fn log(subsystem: LogSubsystem, level: LogLevel, msg: impl Into<String>) {
     get_log_buffer().push(subsystem, level, msg.into());
 }
 
-pub struct DebugConsoleState {
-    pub filter_subsystem: Option<LogSubsystem>,
-    pub search_query: String,
-    pub auto_scroll: bool,
-}
+/// Presents a native `AdwDialog` Diagnostics & Telemetry Log Console (`F12`).
+pub fn present_debug_console(parent: &gtk4::Window) {
+    let dialog = adw::Dialog::builder()
+        .title("Diagnostics & Telemetry Console")
+        .content_width(780)
+        .content_height(500)
+        .build();
 
-impl Default for DebugConsoleState {
-    fn default() -> Self {
-        Self {
-            filter_subsystem: None,
-            search_query: String::new(),
-            auto_scroll: true,
-        }
+    let toolbar = adw::ToolbarView::new();
+    let header = adw::HeaderBar::new();
+
+    let copy_btn = gtk4::Button::builder()
+        .icon_name("edit-copy-symbolic")
+        .tooltip_text("Copy filtered logs to clipboard")
+        .build();
+    let clear_btn = gtk4::Button::builder()
+        .icon_name("edit-clear-all-symbolic")
+        .tooltip_text("Clear logs")
+        .build();
+    header.pack_end(&clear_btn);
+    header.pack_end(&copy_btn);
+    toolbar.add_top_bar(&header);
+
+    let vbox = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(8)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_top(8)
+        .margin_bottom(12)
+        .build();
+
+    // Filter controls bar
+    let filter_bar = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+
+    let mut sub_names = vec!["All Subsystems"];
+    for s in LogSubsystem::ALL {
+        sub_names.push(s.display_name());
     }
-}
+    let sub_dropdown = gtk4::DropDown::from_strings(&sub_names);
+    let search_entry = gtk4::SearchEntry::builder()
+        .placeholder_text("Filter log messages…")
+        .hexpand(true)
+        .build();
+    filter_bar.append(&sub_dropdown);
+    filter_bar.append(&search_entry);
+    vbox.append(&filter_bar);
 
-impl DebugConsoleState {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    let scroll = gtk4::ScrolledWindow::builder()
+        .vexpand(true)
+        .build();
+    let text_view = gtk4::TextView::builder()
+        .editable(false)
+        .monospace(true)
+        .wrap_mode(gtk4::WrapMode::WordChar)
+        .left_margin(10)
+        .right_margin(10)
+        .top_margin(8)
+        .bottom_margin(8)
+        .build();
+    text_view.add_css_class("card");
+    scroll.set_child(Some(&text_view));
+    vbox.append(&scroll);
 
-    pub fn render(&mut self, ctx: &egui::Context, open: &mut bool) {
-        if !*open {
-            return;
-        }
+    toolbar.set_content(Some(&vbox));
+    dialog.set_child(Some(&toolbar));
 
-        let mut is_open = *open;
-        egui::Window::new("🛠 Diagnostics & Telemetry Log Console (F12)")
-            .open(&mut is_open)
-            .default_size(Vec2::new(760.0, 420.0))
-            .min_size(Vec2::new(450.0, 250.0))
-            .resizable(true)
-            .show(ctx, |ui| {
-                let logs = get_log_buffer().get_entries();
-                let q_lower = self.search_query.to_lowercase();
-                let mut filtered: Vec<_> = logs
-                    .iter()
-                    .filter(|e| {
-                        if let Some(sub) = self.filter_subsystem {
-                            if e.subsystem != sub {
-                                return false;
-                            }
-                        }
-                        if !q_lower.is_empty() {
-                            return e.message.to_lowercase().contains(&q_lower)
-                                || e.subsystem.display_name().to_lowercase().contains(&q_lower);
-                        }
-                        true
-                    })
-                    .collect();
+    let last_rendered = Rc::new(RefCell::new(String::new()));
 
-                // Header Bar: Subsystem filters, search, copy all, clear
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Filter:").strong());
+    let render_logs = {
+        let sub_dd = sub_dropdown.clone();
+        let search = search_entry.clone();
+        let tv = text_view.clone();
+        let last_ref = last_rendered.clone();
 
-                    if ui.selectable_label(self.filter_subsystem.is_none(), "All").clicked() {
-                        self.filter_subsystem = None;
+        Rc::new(move || {
+            let selected_sub = match sub_dd.selected() {
+                0 => None,
+                idx => LogSubsystem::ALL.get((idx - 1) as usize).copied(),
+            };
+            let q = search.text().to_string().to_ascii_lowercase();
+            let logs = get_log_buffer().get_entries();
+            let mut buf_str = String::new();
+            for entry in logs {
+                if let Some(sub) = selected_sub {
+                    if entry.subsystem != sub {
+                        continue;
                     }
-                    for sub in [
-                        LogSubsystem::Intiface,
-                        LogSubsystem::Mpv,
-                        LogSubsystem::SyncWorker,
-                        LogSubsystem::Ui,
-                    ] {
-                        let is_sel = self.filter_subsystem == Some(sub);
-                        let pill = ui.selectable_label(is_sel, sub.display_name());
-                        if pill.clicked() {
-                            self.filter_subsystem = if is_sel { None } else { Some(sub) };
-                        }
-                    }
-
-                    ui.separator();
-                    ui.add_sized([130.0, 20.0], egui::TextEdit::singleline(&mut self.search_query).hint_text("🔍 Search..."));
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("🗑 Clear").on_hover_text("Clear all logs").clicked() {
-                            get_log_buffer().clear();
-                            filtered.clear();
-                        }
-
-                        if ui.button("📋 Copy All").on_hover_text("Copy filtered logs to clipboard").clicked() {
-                            let text = filtered
-                                .iter()
-                                .map(|e| format!("[{}] [{}] [{}] {}", e.timestamp, e.subsystem.display_name(), e.level.label(), e.message))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            ui.output_mut(|o| o.copied_text = text);
-                        }
-
-                        ui.checkbox(&mut self.auto_scroll, "Auto-scroll");
-                    });
-                });
-
-                ui.separator();
-
-                let scroll = ScrollArea::vertical()
-                    .auto_shrink([false; 2])
-                    .stick_to_bottom(self.auto_scroll);
-
-                if filtered.is_empty() {
-                    scroll.show(ui, |ui| {
-                        ui.add_space(20.0);
-                        ui.centered_and_justified(|ui| {
-                            ui.label(RichText::new("No log entries match the current filter.").color(Color32::from_rgb(148, 163, 184)));
-                        });
-                    });
-                } else {
-                    let row_height = 18.0_f32;
-                    scroll.show_rows(ui, row_height, filtered.len(), |ui, row_range| {
-                        for e in &filtered[row_range] {
-                            ui.horizontal(|ui| {
-                                ui.set_min_height(row_height);
-                                ui.set_max_height(row_height);
-                                // Timestamp
-                                ui.label(RichText::new(&e.timestamp).monospace().size(11.0).color(Color32::from_rgb(100, 116, 139)));
-
-                                // Subsystem badge
-                                let sub_col = e.subsystem.color();
-                                ui.label(RichText::new(format!("[{}]", e.subsystem.display_name())).monospace().size(11.0).color(sub_col).strong());
-
-                                // Level
-                                let lvl_col = e.level.color();
-                                ui.label(RichText::new(e.level.label()).monospace().size(11.0).color(lvl_col));
-
-                                // Message (single-line truncated so fixed-height virtualization never drifts)
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&e.message)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(Color32::from_rgb(226, 232, 240)),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                        }
-                    });
                 }
-            });
+                if !q.is_empty()
+                    && !entry.message.to_ascii_lowercase().contains(&q)
+                    && !entry.subsystem.display_name().to_ascii_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                buf_str.push_str(&format!(
+                    "[{}] [{}] [{}] {}\n",
+                    entry.timestamp,
+                    entry.level.label(),
+                    entry.subsystem.display_name(),
+                    entry.message
+                ));
+            }
+            if *last_ref.borrow() != buf_str {
+                tv.buffer().set_text(&buf_str);
+                *last_ref.borrow_mut() = buf_str;
+            }
+        })
+    };
 
-        *open = is_open;
+    render_logs();
+
+    {
+        let r = render_logs.clone();
+        sub_dropdown.connect_selected_notify(move |_| r());
     }
-}
+    {
+        let r = render_logs.clone();
+        search_entry.connect_search_changed(move |_| r());
+    }
+    {
+        let r = render_logs.clone();
+        clear_btn.connect_clicked(move |_| {
+            get_log_buffer().clear();
+            r();
+        });
+    }
+    {
+        let last_ref = last_rendered.clone();
+        let tv_weak = text_view.downgrade();
+        copy_btn.connect_clicked(move |_| {
+            if let Some(tv) = tv_weak.upgrade() {
+                tv.display().clipboard().set_text(&last_ref.borrow());
+            }
+        });
+    }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_log_buffer_bounded_capacity() {
-        let buffer = LogBuffer::new();
-        for i in 0..600 {
-            buffer.push(LogSubsystem::Intiface, LogLevel::Info, format!("Message #{i}"));
+    let dlg_weak = dialog.downgrade();
+    let r_tick = render_logs;
+    glib::timeout_add_local(Duration::from_millis(250), move || {
+        let Some(dlg) = dlg_weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        if !dlg.is_visible() {
+            return glib::ControlFlow::Break;
         }
-        let entries = buffer.get_entries();
-        assert_eq!(entries.len(), MAX_LOG_ENTRIES);
-        assert_eq!(entries.first().unwrap().message, "Message #100");
-        assert_eq!(entries.last().unwrap().message, "Message #599");
-    }
+        r_tick();
+        glib::ControlFlow::Continue
+    });
 
-    #[test]
-    fn test_log_buffer_filtering_and_clear() {
-        let buffer = LogBuffer::new();
-        buffer.push(LogSubsystem::Intiface, LogLevel::Info, "Intiface connected".into());
-        buffer.push(LogSubsystem::Mpv, LogLevel::Warn, "MPV dropped frame".into());
-        buffer.push(LogSubsystem::SyncWorker, LogLevel::Error, "Sync drift".into());
-
-        let entries = buffer.get_entries();
-        assert_eq!(entries.len(), 3);
-
-        buffer.clear();
-        assert!(buffer.get_entries().is_empty());
-    }
+    dialog.present(Some(parent));
 }

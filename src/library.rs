@@ -127,10 +127,37 @@ fn global_duration_cache() -> &'static RwLock<DurationCacheMap> {
     GLOBAL_DURATION_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+fn duration_cache_key(path: &Path) -> Option<(PathBuf, u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let file_size = meta.len();
+    let modified_time_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Some((path.to_path_buf(), file_size, modified_time_ms))
+}
+
+pub fn cache_video_duration(path: &Path, duration_secs: f64) {
+    if duration_secs > 0.0 {
+        if let Some(key) = duration_cache_key(path) {
+            global_duration_cache().write().insert(key, Some(duration_secs));
+        }
+    }
+}
+
 pub fn probe_video_duration(path: &Path) -> Option<f64> {
     if !path.exists() {
         return None;
     }
+    let cache_key = duration_cache_key(path);
+    if let Some(ref key) = cache_key {
+        if let Some(&cached) = global_duration_cache().read().get(key) {
+            return cached;
+        }
+    }
+
     let cmd = resolve_ffprobe_bin()?;
     let output = std::process::Command::new(cmd)
         .args([
@@ -149,11 +176,11 @@ pub fn probe_video_duration(path: &Path) -> Option<f64> {
     }
     let text = std::str::from_utf8(&output.stdout).ok()?;
     let val = text.trim().parse::<f64>().ok()?;
-    if val > 0.0 {
-        Some(val)
-    } else {
-        None
+    let parsed = if val > 0.0 { Some(val) } else { None };
+    if let Some(key) = cache_key {
+        global_duration_cache().write().insert(key, parsed);
     }
+    parsed
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -492,7 +519,7 @@ pub struct LibraryManager {
     state: Arc<RwLock<LibraryState>>,
     watcher: Arc<parking_lot::Mutex<Option<RecommendedWatcher>>>,
     duration_cache: Arc<parking_lot::Mutex<DurationCacheMap>>,
-    egui_ctx: Arc<RwLock<Option<egui::Context>>>,
+    on_change: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     scan_generation: Arc<AtomicU64>,
     probe_tx: mpsc::Sender<(PathBuf, u64, u64)>,
     queued_probes: Arc<parking_lot::Mutex<HashSet<(PathBuf, u64, u64)>>>,
@@ -537,7 +564,7 @@ impl LibraryManager {
 
         let watcher = Arc::new(parking_lot::Mutex::new(None));
         let duration_cache = Arc::new(parking_lot::Mutex::new(HashMap::new()));
-        let egui_ctx: Arc<RwLock<Option<egui::Context>>> = Arc::new(RwLock::new(None));
+        let on_change: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(RwLock::new(None));
         let scan_generation = Arc::new(AtomicU64::new(0));
         let (probe_tx, probe_rx) = mpsc::channel::<(PathBuf, u64, u64)>();
         let queued_probes: Arc<parking_lot::Mutex<HashSet<(PathBuf, u64, u64)>>> =
@@ -547,7 +574,7 @@ impl LibraryManager {
         {
             let state_bg = state.clone();
             let cache_bg = duration_cache.clone();
-            let ctx_bg = egui_ctx.clone();
+            let cb_bg = on_change.clone();
             let queued_bg = queued_probes.clone();
             std::thread::spawn(move || {
                 while let Ok((path, size, mtime)) = probe_rx.recv() {
@@ -584,8 +611,8 @@ impl LibraryManager {
                             }
                         }
                         if changed {
-                            if let Some(ref ctx) = *ctx_bg.read() {
-                                ctx.request_repaint();
+                            if let Some(ref cb) = *cb_bg.read() {
+                                cb();
                             }
                         }
                     }
@@ -597,7 +624,7 @@ impl LibraryManager {
             state: state.clone(),
             watcher: watcher.clone(),
             duration_cache,
-            egui_ctx,
+            on_change,
             scan_generation,
             probe_tx,
             queued_probes,
@@ -608,8 +635,8 @@ impl LibraryManager {
         mgr
     }
 
-    pub fn set_egui_ctx(&self, ctx: egui::Context) {
-        *self.egui_ctx.write() = Some(ctx);
+    pub fn set_change_callback<F: Fn() + Send + Sync + 'static>(&self, cb: F) {
+        *self.on_change.write() = Some(Arc::new(cb));
     }
 
     fn enqueue_missing_durations(&self, items: &[MediaItem]) {
@@ -885,7 +912,7 @@ impl LibraryManager {
         let state_bg = self.state.clone();
         let gen_bg = self.scan_generation.clone();
         let cache_bg = self.duration_cache.clone();
-        let ctx_bg = self.egui_ctx.clone();
+        let cb_bg = self.on_change.clone();
         let probe_tx = self.probe_tx.clone();
         let queued_bg = self.queued_probes.clone();
 
@@ -926,8 +953,8 @@ impl LibraryManager {
                 s.is_scanning = false;
                 s.revision = s.revision.wrapping_add(1);
             }
-            if let Some(ref ctx) = *ctx_bg.read() {
-                ctx.request_repaint();
+            if let Some(ref cb) = *cb_bg.read() {
+                cb();
             }
         });
     }
@@ -1053,7 +1080,7 @@ impl LibraryManager {
 
         let state_bg = self.state.clone();
         let gen_bg = self.scan_generation.clone();
-        let ctx_bg = self.egui_ctx.clone();
+        let cb_bg = self.on_change.clone();
         let probe_tx = self.probe_tx.clone();
         let queued_bg = self.queued_probes.clone();
 
@@ -1088,8 +1115,8 @@ impl LibraryManager {
                 s.is_scanning = false;
                 s.revision = s.revision.wrapping_add(1);
             }
-            if let Some(ref ctx) = *ctx_bg.read() {
-                ctx.request_repaint();
+            if let Some(ref cb) = *cb_bg.read() {
+                cb();
             }
         });
     }
@@ -1227,7 +1254,7 @@ impl LibraryManager {
     fn update_watcher(&self, dir: &Path) {
         let state_clone = self.state.clone();
         let current_dir = dir.to_path_buf();
-        let ctx_clone = self.egui_ctx.clone();
+        let cb_clone = self.on_change.clone();
 
         let mut watcher_guard = self.watcher.lock();
         *watcher_guard = None; // Drop old watcher
@@ -1243,8 +1270,8 @@ impl LibraryManager {
                             let cur = state_clone.read().current_dir.clone();
                             if cur == current_dir {
                                 Self::reload_dir_into_state(&state_clone, &cur);
-                                if let Some(ref ctx) = *ctx_clone.read() {
-                                    ctx.request_repaint();
+                                if let Some(ref cb) = *cb_clone.read() {
+                                    cb();
                                 }
                             }
                         }

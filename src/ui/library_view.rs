@@ -1,3296 +1,2588 @@
+use crate::app_controller::{
+    build_continue_watching_items, calculate_library_stats, filter_and_sort_items,
+    format_file_size, format_total_duration, LibrarySidebarSection, MediaFilter,
+};
 use crate::config::{AppConfig, SortOption, ViewMode};
 use crate::library::{
-    get_mounted_drives, get_system_places, FolderItem, LibraryManager, LibraryState, MediaItem,
+    get_mounted_drives, get_system_places, is_audio_file, LibraryManager, LibraryState, MediaItem,
 };
-use crate::mpv_controller::MpvStatus;
-use crate::sync_worker::LivePlaybackMetrics;
 use crate::thumbnails::ThumbnailManager;
-use crate::ui::theme::{
-    badge_pill, pill_button, segmented_button, COLOR_AMBER, COLOR_CARD, COLOR_CARD_HOVER_BORDER,
-    COLOR_CYAN, COLOR_EMERALD, COLOR_PANEL, COLOR_ROSE, COLOR_SURFACE_HOVER, COLOR_TEXT_MUTED,
-};
+use crate::ui::theme::{cropped_texture_from_decoded_image, texture_from_decoded_image};
 use crate::ui::timeline::format_time;
-use egui::{
-    Align, Align2, Color32, Context, FontId, Frame, Layout, Margin, Pos2, Rect, RichText,
-    Rounding, Sense, Stroke, Ui, Vec2,
-};
-use parking_lot::RwLock;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use gtk4::gio;
+use gtk4::glib;
+use gtk4::gdk;
+use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+/// User actions emitted by [`LibraryView`] to the central application window controller.
 #[derive(Debug, Clone)]
 pub enum LibraryEvent {
-    PlayItem(MediaItem),
-    PlayRandom,
-    OpenAiDialog(PathBuf),
-    ToggleFavorite(PathBuf),
-    AddToPlaylist { video: PathBuf, playlist: String },
-    RemoveFromPlaylist { video: PathBuf, playlist: String },
-    CreatePlaylist(String),
-    DeletePlaylist(String),
-    SelectPlaylist(Option<String>),
-    CreateCollection(String),
-    DeleteCollection(String),
-    SelectCollection(Option<String>),
-    AddFoldersToCollection { collection: String, folders: Vec<PathBuf> },
-    RemoveFolderFromCollection { collection: String, folder: PathBuf },
-    SetCollectionIncludeSubfolders { collection: String, include_subfolders: bool },
-    RevealInFileManager(PathBuf),
-    SetFilterOnlyFavorites(bool),
-    SetFilterOnlyScripts(bool),
-    SetSort(SortOption),
-    SetViewMode(ViewMode),
-    TogglePause,
-    SeekAbsolute(f64),
-    ReturnToPlayer,
+    PlayItem {
+        item: MediaItem,
+        queue: Vec<MediaItem>,
+        resume_pos: Option<f64>,
+    },
+    EnqueueNext(MediaItem),
+    OpenFileDialog,
+    OpenSettings,
+    SelectSection(LibrarySidebarSection),
     NavigateTo(PathBuf),
-    NavigateUp,
     NavigateBack,
     NavigateForward,
-    RefreshCurrentDir,
-    PinFolder(PathBuf),
-    UnpinFolder(PathBuf),
-    SetShowHidden(bool),
-    OpenSettings,
-    GenerateMissingAiScripts(Vec<PathBuf>),
+    NavigateUp,
+    Refresh,
+    TogglePinFolder(PathBuf),
+    CreateCollection(String),
+    DeleteCollection(String),
+    AddFolderToCollection(String),
+    SetCollectionSubfolders(String, bool),
+    GenerateMissingAiScripts(String),
+    CreatePlaylist(String),
+    DeletePlaylist(String),
+    AddToPlaylist(String, PathBuf),
+    RemoveFromPlaylist(String, PathBuf),
+    ToggleFavorite(PathBuf),
+    SetViewMode(ViewMode),
+    SetSortOption(SortOption),
+    OpenAiDialogFor(MediaItem),
+    MiniPlayerTogglePause,
+    MiniPlayerStop,
+    MiniPlayerOpenCinema,
+    RevealInFileManager(PathBuf),
 }
 
-pub struct LibraryViewState {
-    pub sidebar_expanded: bool,
-    pub new_playlist_name: String,
-    pub show_new_playlist_input: bool,
-    pub new_collection_name: String,
-    pub show_new_collection_input: bool,
-    pub hovered_video: Option<(PathBuf, Instant)>,
-    pub editing_path: bool,
-    pub focus_path_input: bool,
-    pub path_edit_buf: String,
-    pub cached_filter_key: Option<u64>,
-    pub cached_filtered_items: Vec<MediaItem>,
+type LibraryCallback = Rc<RefCell<Option<Box<dyn Fn(LibraryEvent)>>>>;
+type ConfirmCallback = Box<dyn FnOnce(&Rc<LibraryView>)>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct SidebarSig {
+    section: LibrarySidebarSection,
+    favorites_count: usize,
+    pinned: Vec<PathBuf>,
+    collections: Vec<(String, usize, bool)>,
+    playlists: Vec<(String, usize)>,
 }
 
-impl Default for LibraryViewState {
-    fn default() -> Self {
-        Self {
-            sidebar_expanded: true,
-            new_playlist_name: String::new(),
-            show_new_playlist_input: false,
-            new_collection_name: String::new(),
-            show_new_collection_input: false,
-            hovered_video: None,
-            editing_path: false,
-            focus_path_input: false,
-            path_edit_buf: String::new(),
-            cached_filter_key: None,
-            cached_filtered_items: Vec::new(),
-        }
-    }
+#[derive(Clone, PartialEq)]
+struct ContentSig {
+    section: LibrarySidebarSection,
+    revision: u64,
+    dir: PathBuf,
+    search_query: String,
+    filter: MediaFilter,
+    sort_by: SortOption,
+    view_mode: ViewMode,
+    favorites_len: usize,
+    resume_len: usize,
+    collection_sig: Vec<(String, Vec<PathBuf>, bool)>,
+    playlist_sig: Vec<(String, Vec<PathBuf>)>,
 }
 
-pub struct LibraryView;
+struct PosterSlot {
+    video_path: PathBuf,
+    picture: gtk4::Picture,
+    placeholder: gtk4::Image,
+    loaded: bool,
+}
+
+struct MiniPlayerCache {
+    path: PathBuf,
+    thumb_loaded: bool,
+    title: String,
+    sub_text: String,
+    paused: bool,
+    has_script: bool,
+    progress_milli: i32,
+}
+
+/// Adwaita NavigationSplitView Library Hub with Home Continue-Watching shelves, folder explorer,
+/// storyboard hover scrubbing cards, right-click context popovers, and a floating cinema pill.
+pub struct LibraryView {
+    split_view: adw::NavigationSplitView,
+    sidebar_list: gtk4::ListBox,
+    back_btn: gtk4::Button,
+    forward_btn: gtk4::Button,
+    up_btn: gtk4::Button,
+    header_stack: gtk4::Stack,
+    breadcrumb_box: gtk4::Box,
+    path_entry: gtk4::Entry,
+    edit_path_btn: gtk4::ToggleButton,
+    search_bar: gtk4::SearchBar,
+    search_entry: gtk4::SearchEntry,
+    filter_btn: gtk4::MenuButton,
+    sort_btn: gtk4::MenuButton,
+    view_mode_btn: gtk4::Button,
+    pin_folder_btn: gtk4::ToggleButton,
+    subheader_stats: gtk4::Label,
+    subheader_actions: gtk4::Box,
+    content_box: gtk4::Box,
+
+    // Floating Cinema Pill Mini-Player
+    mini_revealer: gtk4::Revealer,
+    mini_progress: gtk4::ProgressBar,
+    mini_thumb: gtk4::Picture,
+    mini_placeholder: gtk4::Image,
+    mini_title: gtk4::Label,
+    mini_sync_badge: gtk4::Box,
+    mini_sub: gtk4::Label,
+    mini_play_btn: gtk4::Button,
+    mini_stop_btn: gtk4::Button,
+
+    active_section: RefCell<LibrarySidebarSection>,
+    search_query: RefCell<String>,
+    active_filter: Cell<MediaFilter>,
+    sync_guard: Rc<Cell<bool>>,
+    on_event: LibraryCallback,
+
+    last_sidebar_sig: RefCell<Option<SidebarSig>>,
+    last_content_sig: RefCell<Option<ContentSig>>,
+    poster_slots: RefCell<Vec<PosterSlot>>,
+    last_mini_state: RefCell<Option<MiniPlayerCache>>,
+    last_playlists_snapshot: RefCell<Vec<String>>,
+    last_favorites_snapshot: RefCell<HashSet<PathBuf>>,
+    thumbnails: Arc<ThumbnailManager>,
+    library: Arc<LibraryManager>,
+}
 
 impl LibraryView {
-    pub fn render(
-        ctx: &Context,
-        ui: &mut Ui,
-        state: &mut LibraryViewState,
-        library: &Arc<LibraryManager>,
-        config: &Arc<RwLock<AppConfig>>,
-        thumbnails: &Arc<ThumbnailManager>,
-        metrics: &LivePlaybackMetrics,
-        mpv_stat: &MpvStatus,
-        search_query: &mut String,
-        filter_only_scripts: &mut bool,
-        filter_only_favorites: &mut bool,
-        selected_playlist: &mut Option<String>,
-        selected_collection: &mut Option<String>,
-    ) -> Vec<LibraryEvent> {
-        let mut events = Vec::new();
-        let lib_state = library.get_state();
-        let cfg = config.read().clone();
+    pub fn new(
+        initial_cfg: &AppConfig,
+        library: Arc<LibraryManager>,
+        thumbnails: Arc<ThumbnailManager>,
+    ) -> Rc<Self> {
+        let sync_guard = Rc::new(Cell::new(false));
+        let on_event: LibraryCallback = Rc::new(RefCell::new(None));
 
-        let has_active_media = metrics.current_video_path.is_some() || mpv_stat.is_active;
+        // ===== SIDEBAR PANE =====
+        let sidebar_toolbar = adw::ToolbarView::new();
+        let sidebar_header = adw::HeaderBar::new();
+        sidebar_header.set_title_widget(Some(&gtk4::Label::new(Some("FunSync"))));
 
-        // 1. Luxury Floating Mini-Player Dock (carves bottom of ui if media is active)
-        if has_active_media {
-            egui::TopBottomPanel::bottom("library_mini_player_panel")
-                .frame(
-                    Frame::none()
-                        .fill(Color32::from_rgba_unmultiplied(10, 14, 24, 248))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(28, 38, 58)))
-                        .inner_margin(Margin::symmetric(16.0, 9.0)),
-                )
-                .show_inside(ui, |ui| {
-                    render_mini_player_dock(ui, metrics, mpv_stat, &mut events);
-                });
-        }
+        let new_menu_btn = gtk4::MenuButton::builder()
+            .icon_name("list-add-symbolic")
+            .tooltip_text("New Collection or Playlist")
+            .build();
+        new_menu_btn.add_css_class("flat");
+        sidebar_header.pack_end(&new_menu_btn);
+        sidebar_toolbar.add_top_bar(&sidebar_header);
 
-        // 2. Navigation Sidebar & Management Rail
-        if state.sidebar_expanded {
-            egui::SidePanel::left("library_sidebar_panel")
-                .resizable(true)
-                .min_width(210.0)
-                .max_width(360.0)
-                .default_width(250.0)
-                .frame(
-                    Frame::none()
-                        .fill(COLOR_PANEL)
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(26, 36, 54)))
-                        .inner_margin(Margin::symmetric(14.0, 12.0)),
-                )
-                .show_inside(ui, |ui| {
-                    render_expanded_sidebar(
-                        ui,
-                        state,
-                        &lib_state,
-                        &cfg,
-                        filter_only_scripts,
-                        filter_only_favorites,
-                        selected_playlist,
-                        selected_collection,
-                        &mut events,
-                    );
-                });
-        } else {
-            egui::SidePanel::left("library_sidebar_collapsed")
-                .resizable(false)
-                .exact_width(46.0)
-                .frame(
-                    Frame::none()
-                        .fill(COLOR_PANEL)
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(26, 36, 54)))
-                        .inner_margin(Margin::symmetric(6.0, 10.0)),
-                )
-                .show_inside(ui, |ui| {
-                    render_collapsed_rail(
-                        ui,
-                        state,
-                        filter_only_scripts,
-                        filter_only_favorites,
-                        selected_playlist,
-                        selected_collection,
-                        &mut events,
-                    );
-                });
-        }
+        let sidebar_scroll = gtk4::ScrolledWindow::builder()
+            .vexpand(true)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .build();
+        let sidebar_list = gtk4::ListBox::builder()
+            .selection_mode(gtk4::SelectionMode::Single)
+            .build();
+        sidebar_list.add_css_class("navigation-sidebar");
+        sidebar_scroll.set_child(Some(&sidebar_list));
+        sidebar_toolbar.set_content(Some(&sidebar_scroll));
 
-        // 3. Central Media Browser (takes all remaining space)
-        Frame::none()
-            .inner_margin(Margin {
-                left: 14.0,
-                right: 14.0,
-                top: 10.0,
-                bottom: 8.0,
+        let sidebar_page = adw::NavigationPage::builder()
+            .title("Library")
+            .child(&sidebar_toolbar)
+            .build();
+
+        // ===== CONTENT PANE =====
+        let content_toolbar = adw::ToolbarView::new();
+        let header_bar = adw::HeaderBar::new();
+
+        // History buttons
+        let nav_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+        nav_box.add_css_class("linked");
+        let back_btn = gtk4::Button::builder()
+            .icon_name("go-previous-symbolic")
+            .tooltip_text("Back")
+            .build();
+        let forward_btn = gtk4::Button::builder()
+            .icon_name("go-next-symbolic")
+            .tooltip_text("Forward")
+            .build();
+        let up_btn = gtk4::Button::builder()
+            .icon_name("go-up-symbolic")
+            .tooltip_text("Parent Folder")
+            .build();
+        nav_box.append(&back_btn);
+        nav_box.append(&forward_btn);
+        nav_box.append(&up_btn);
+        header_bar.pack_start(&nav_box);
+
+        // Center Title / Breadcrumb <-> Path Entry Stack
+        let title_wrap = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(6)
+            .hexpand(true)
+            .build();
+        let header_stack = gtk4::Stack::builder()
+            .hexpand(true)
+            .transition_type(gtk4::StackTransitionType::Crossfade)
+            .transition_duration(120)
+            .build();
+        let breadcrumb_scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(gtk4::PolicyType::Never)
+            .hexpand(true)
+            .build();
+        let breadcrumb_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(2)
+            .valign(gtk4::Align::Center)
+            .build();
+        breadcrumb_scroll.set_child(Some(&breadcrumb_box));
+        header_stack.add_named(&breadcrumb_scroll, Some("crumbs"));
+
+        let path_entry = gtk4::Entry::builder()
+            .hexpand(true)
+            .placeholder_text("Enter directory path...")
+            .build();
+        header_stack.add_named(&path_entry, Some("entry"));
+        header_stack.set_visible_child_name("crumbs");
+
+        let edit_path_btn = gtk4::ToggleButton::builder()
+            .icon_name("document-edit-symbolic")
+            .tooltip_text("Edit Path (Ctrl+L)")
+            .build();
+        edit_path_btn.add_css_class("flat");
+
+        title_wrap.append(&header_stack);
+        title_wrap.append(&edit_path_btn);
+        header_bar.set_title_widget(Some(&title_wrap));
+
+        // Right Header Actions
+        let settings_btn = gtk4::Button::builder()
+            .icon_name("preferences-system-symbolic")
+            .tooltip_text("Preferences (Ctrl+,)")
+            .build();
+        let open_file_btn = gtk4::Button::builder()
+            .icon_name("document-open-symbolic")
+            .tooltip_text("Open Media File (Ctrl+O)")
+            .build();
+        let view_mode_btn = gtk4::Button::builder()
+            .icon_name(match initial_cfg.view_mode {
+                ViewMode::Grid => "view-list-symbolic",
+                ViewMode::List => "view-grid-symbolic",
             })
-            .show(ui, |ui| {
-                if ctx.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::L))
-                    && !*filter_only_favorites
-                    && selected_playlist.is_none()
-                    && selected_collection.is_none()
-                {
-                    state.path_edit_buf = lib_state.current_dir.to_string_lossy().to_string();
-                    state.editing_path = true;
-                    state.focus_path_input = true;
+            .tooltip_text("Toggle Grid / List View")
+            .build();
+        let sort_btn = gtk4::MenuButton::builder()
+            .icon_name("view-sort-descending-symbolic")
+            .tooltip_text("Sort Media")
+            .build();
+        let filter_btn = gtk4::MenuButton::builder()
+            .icon_name("funnel-symbolic")
+            .tooltip_text("Filter Script Status")
+            .build();
+        let search_btn = gtk4::ToggleButton::builder()
+            .icon_name("edit-find-symbolic")
+            .tooltip_text("Search Library (Ctrl+F)")
+            .build();
+
+        header_bar.pack_end(&settings_btn);
+        header_bar.pack_end(&open_file_btn);
+        header_bar.pack_end(&view_mode_btn);
+        header_bar.pack_end(&sort_btn);
+        header_bar.pack_end(&filter_btn);
+        header_bar.pack_end(&search_btn);
+        content_toolbar.add_top_bar(&header_bar);
+
+        // Slide-Down GtkSearchBar
+        let search_entry = gtk4::SearchEntry::builder()
+            .placeholder_text("Filter videos by title or filename...")
+            .width_request(340)
+            .build();
+        let search_bar = gtk4::SearchBar::builder()
+            .child(&search_entry)
+            .show_close_button(true)
+            .build();
+        search_bar.connect_entry(&search_entry);
+        search_btn
+            .bind_property("active", &search_bar, "search-mode-enabled")
+            .bidirectional()
+            .sync_create()
+            .build();
+        content_toolbar.add_top_bar(&search_bar);
+
+        // Main Scrolled Content
+        let main_vbox = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .vexpand(true)
+            .build();
+
+        // Contextual Subheader Bar (Stats + Pin / Refresh / Collection actions)
+        let subheader = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(10)
+            .margin_start(18)
+            .margin_end(18)
+            .margin_top(10)
+            .margin_bottom(4)
+            .build();
+        let subheader_stats = gtk4::Label::builder()
+            .label("Loading...")
+            .hexpand(true)
+            .halign(gtk4::Align::Start)
+            .build();
+        subheader_stats.add_css_class("dim-caption");
+
+        let subheader_actions = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        let pin_folder_btn = gtk4::ToggleButton::builder()
+            .icon_name("bookmark-new-symbolic")
+            .tooltip_text("Pin current folder to sidebar")
+            .build();
+        pin_folder_btn.add_css_class("flat");
+        let refresh_btn = gtk4::Button::builder()
+            .icon_name("view-refresh-symbolic")
+            .tooltip_text("Refresh folder")
+            .build();
+        refresh_btn.add_css_class("flat");
+
+        subheader.append(&subheader_stats);
+        subheader.append(&subheader_actions);
+        subheader.append(&pin_folder_btn);
+        subheader.append(&refresh_btn);
+        main_vbox.append(&subheader);
+
+        let content_scroll = gtk4::ScrolledWindow::builder()
+            .vexpand(true)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .build();
+        let content_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(18)
+            .margin_start(18)
+            .margin_end(18)
+            .margin_top(8)
+            .margin_bottom(24)
+            .build();
+        content_scroll.set_child(Some(&content_box));
+
+        let content_overlay = gtk4::Overlay::builder()
+            .vexpand(true)
+            .hexpand(true)
+            .build();
+        content_overlay.set_child(Some(&content_scroll));
+
+        // Floating Cinema Pill inside GtkRevealer overlaid at the bottom center
+        let mini_revealer = gtk4::Revealer::builder()
+            .transition_type(gtk4::RevealerTransitionType::SlideUp)
+            .transition_duration(180)
+            .reveal_child(false)
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::End)
+            .margin_start(18)
+            .margin_end(18)
+            .margin_bottom(16)
+            .build();
+
+        let mini_pill = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(0)
+            .build();
+        mini_pill.add_css_class("mini-player-pill");
+        mini_pill.set_overflow(gtk4::Overflow::Hidden);
+
+        let mini_progress = gtk4::ProgressBar::builder()
+            .fraction(0.0)
+            .hexpand(true)
+            .build();
+        mini_progress.add_css_class("mini-player-progress");
+        mini_pill.append(&mini_progress);
+
+        let mini_bar = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(12)
+            .build();
+        mini_bar.add_css_class("mini-player-pill-body");
+
+        // Fixed 16:9 thumbnail frame; Picture is unmeasured so portrait/tall posters never bloat the pill.
+        let mini_thumb_frame = gtk4::Overlay::builder()
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::Center)
+            .tooltip_text("Return to Cinema")
+            .build();
+        mini_thumb_frame.add_css_class("thumb-frame");
+        mini_thumb_frame.set_overflow(gtk4::Overflow::Hidden);
+        mini_thumb_frame.set_cursor_from_name(Some("pointer"));
+
+        let mini_thumb_spacer = gtk4::Box::builder()
+            .width_request(72)
+            .height_request(40)
+            .hexpand(false)
+            .vexpand(false)
+            .build();
+        let mini_placeholder = gtk4::Image::builder()
+            .icon_name("video-x-generic-symbolic")
+            .pixel_size(20)
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::Center)
+            .can_target(false)
+            .build();
+        mini_placeholder.add_css_class("thumb-placeholder-icon");
+        let mini_thumb = gtk4::Picture::builder()
+            .halign(gtk4::Align::Fill)
+            .valign(gtk4::Align::Fill)
+            .content_fit(gtk4::ContentFit::Cover)
+            .can_shrink(true)
+            .can_target(false)
+            .build();
+
+        mini_thumb_frame.set_child(Some(&mini_thumb_spacer));
+        mini_thumb_frame.add_overlay(&mini_placeholder);
+        mini_thumb_frame.set_measure_overlay(&mini_placeholder, false);
+        mini_thumb_frame.add_overlay(&mini_thumb);
+        mini_thumb_frame.set_measure_overlay(&mini_thumb, false);
+        mini_thumb_frame.set_clip_overlay(&mini_thumb, true);
+
+        let mini_text = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(2)
+            .hexpand(true)
+            .valign(gtk4::Align::Center)
+            .build();
+        mini_text.set_cursor_from_name(Some("pointer"));
+
+        let mini_title_row = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        let mini_title = gtk4::Label::builder()
+            .label("")
+            .halign(gtk4::Align::Start)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .single_line_mode(true)
+            .width_chars(20)
+            .max_width_chars(38)
+            .build();
+        mini_title.add_css_class("heading");
+
+        let mini_sync_badge = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(3)
+            .valign(gtk4::Align::Center)
+            .visible(false)
+            .build();
+        mini_sync_badge.add_css_class("badge-pill");
+        mini_sync_badge.add_css_class("badge-script");
+        mini_sync_badge.append(&gtk4::Image::from_icon_name("funsync-script-symbolic"));
+        mini_sync_badge.append(&gtk4::Label::new(Some("SYNC")));
+
+        mini_title_row.append(&mini_title);
+        mini_title_row.append(&mini_sync_badge);
+
+        let mini_sub = gtk4::Label::builder()
+            .label("0:00 / 0:00")
+            .halign(gtk4::Align::Start)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .build();
+        mini_sub.add_css_class("dim-caption");
+        mini_sub.add_css_class("numeric-tabular");
+        mini_text.append(&mini_title_row);
+        mini_text.append(&mini_sub);
+
+        let mini_play_btn = gtk4::Button::builder()
+            .icon_name("media-playback-start-symbolic")
+            .tooltip_text("Play / Pause")
+            .valign(gtk4::Align::Center)
+            .build();
+        mini_play_btn.add_css_class("circular");
+        mini_play_btn.add_css_class("mini-play-btn");
+
+        let mini_stop_btn = gtk4::Button::builder()
+            .icon_name("media-playback-stop-symbolic")
+            .tooltip_text("Stop Playback")
+            .valign(gtk4::Align::Center)
+            .build();
+        mini_stop_btn.add_css_class("circular");
+        mini_stop_btn.add_css_class("flat");
+
+        let open_content = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(6)
+            .valign(gtk4::Align::Center)
+            .build();
+        open_content.append(&gtk4::Image::from_icon_name("view-fullscreen-symbolic"));
+        open_content.append(&gtk4::Label::new(Some("Return to Cinema")));
+
+        let mini_open_btn = gtk4::Button::builder()
+            .child(&open_content)
+            .tooltip_text("Return to Cinema")
+            .valign(gtk4::Align::Center)
+            .build();
+        mini_open_btn.add_css_class("suggested-action");
+        mini_open_btn.add_css_class("mini-cinema-btn");
+
+        mini_bar.append(&mini_thumb_frame);
+        mini_bar.append(&mini_text);
+        mini_bar.append(&mini_play_btn);
+        mini_bar.append(&mini_stop_btn);
+        mini_bar.append(&mini_open_btn);
+        mini_pill.append(&mini_bar);
+        mini_revealer.set_child(Some(&mini_pill));
+
+        content_overlay.add_overlay(&mini_revealer);
+        content_overlay.set_measure_overlay(&mini_revealer, false);
+        main_vbox.append(&content_overlay);
+
+        content_toolbar.set_content(Some(&main_vbox));
+        let content_page = adw::NavigationPage::builder()
+            .title("Media")
+            .child(&content_toolbar)
+            .build();
+
+        let split_view = adw::NavigationSplitView::builder()
+            .min_sidebar_width(230.0)
+            .max_sidebar_width(290.0)
+            .sidebar_width_fraction(0.24)
+            .sidebar(&sidebar_page)
+            .content(&content_page)
+            .build();
+
+        let initial_section = if initial_cfg.resume_history.is_empty() {
+            LibrarySidebarSection::Folder(initial_cfg.get_initial_dir())
+        } else {
+            LibrarySidebarSection::Home
+        };
+
+        let view = Rc::new(Self {
+            split_view,
+            sidebar_list,
+            back_btn,
+            forward_btn,
+            up_btn,
+            header_stack,
+            breadcrumb_box,
+            path_entry,
+            edit_path_btn,
+            search_bar,
+            search_entry,
+            filter_btn,
+            sort_btn,
+            view_mode_btn,
+            pin_folder_btn,
+            subheader_stats,
+            subheader_actions,
+            content_box,
+            mini_revealer,
+            mini_progress,
+            mini_thumb,
+            mini_placeholder,
+            mini_title,
+            mini_sync_badge,
+            mini_sub,
+            mini_play_btn,
+            mini_stop_btn,
+            active_section: RefCell::new(initial_section),
+            search_query: RefCell::new(String::new()),
+            active_filter: Cell::new(MediaFilter::All),
+            sync_guard,
+            on_event,
+            last_sidebar_sig: RefCell::new(None),
+            last_content_sig: RefCell::new(None),
+            poster_slots: RefCell::new(Vec::new()),
+            last_mini_state: RefCell::new(None),
+            last_playlists_snapshot: RefCell::new(Vec::new()),
+            last_favorites_snapshot: RefCell::new(initial_cfg.favorites.clone()),
+            thumbnails,
+            library,
+        });
+
+        view.setup_menus(new_menu_btn);
+        view.wire_signals(
+            settings_btn,
+            open_file_btn,
+            refresh_btn,
+            mini_open_btn,
+            mini_thumb_frame,
+            mini_text,
+        );
+        view
+    }
+
+    pub fn widget(&self) -> &adw::NavigationSplitView {
+        &self.split_view
+    }
+
+    pub fn connect_event<F>(&self, cb: F)
+    where
+        F: Fn(LibraryEvent) + 'static,
+    {
+        *self.on_event.borrow_mut() = Some(Box::new(cb));
+    }
+
+    pub fn set_section(&self, section: LibrarySidebarSection) {
+        *self.active_section.borrow_mut() = section;
+        *self.last_content_sig.borrow_mut() = None;
+    }
+
+    pub fn toggle_search(&self) {
+        let active = !self.search_bar.is_search_mode();
+        self.search_bar.set_search_mode(active);
+        if active {
+            self.search_entry.grab_focus();
+        }
+    }
+
+    pub fn focus_path_bar(&self) {
+        let cur_dir = self.library.get_state().current_dir;
+        self.path_entry
+            .set_text(&cur_dir.to_string_lossy());
+        self.edit_path_btn.set_active(true);
+        self.header_stack.set_visible_child_name("entry");
+        self.path_entry.grab_focus();
+    }
+
+    pub fn invalidate_content(&self) {
+        *self.last_content_sig.borrow_mut() = None;
+    }
+
+    /// Refreshes visible poster `gtk4::Picture` widgets when background thumbnail workers finish.
+    pub fn refresh_pending_posters(&self) {
+        let mut slots = self.poster_slots.borrow_mut();
+        for slot in slots.iter_mut() {
+            if !slot.loaded {
+                if let Some(img) = self.thumbnails.get_poster_texture_mem(&slot.video_path) {
+                    let tex = texture_from_decoded_image(&img);
+                    slot.picture.set_paintable(Some(&tex));
+                    slot.placeholder.set_visible(false);
+                    slot.loaded = true;
                 }
+            }
+        }
+    }
 
-                let active_folders = get_filtered_folders(
-                    &lib_state,
-                    search_query,
-                    *filter_only_favorites,
-                    selected_playlist,
-                    selected_collection,
-                );
-                let active_items = get_filtered_items_cached(
-                    library,
-                    state,
-                    &lib_state,
-                    &cfg,
-                    search_query,
-                    *filter_only_scripts,
-                    *filter_only_favorites,
-                    selected_playlist,
-                    selected_collection,
-                );
+    /// Updates the floating cinema pill when active playback is paused or continuing in background.
+    pub fn update_mini_player(
+        &self,
+        now_playing_path: Option<&Path>,
+        title: &str,
+        pos_secs: f64,
+        dur_secs: f64,
+        paused: bool,
+        has_script: bool,
+    ) {
+        let Some(path) = now_playing_path else {
+            let mut state_guard = self.last_mini_state.borrow_mut();
+            if state_guard.is_some() {
+                *state_guard = None;
+                self.mini_revealer.set_reveal_child(false);
+                self.content_box.set_margin_bottom(24);
+                self.mini_thumb.set_paintable(None::<&gdk::Texture>);
+                self.mini_placeholder.set_visible(true);
+                self.mini_progress.set_fraction(0.0);
+                self.mini_sync_badge.set_visible(false);
+            }
+            return;
+        };
 
-                // Hero Title & Header Toolbar
-                render_header_toolbar(
-                    ui,
-                    state,
-                    library,
-                    &lib_state,
-                    &active_folders,
-                    &active_items,
-                    &cfg,
-                    search_query,
-                    filter_only_scripts,
-                    filter_only_favorites,
-                    selected_playlist,
-                    selected_collection,
-                    &mut events,
-                );
+        let display_title = if title.is_empty() {
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Playing")
+                .to_string()
+        } else {
+            title.to_string()
+        };
+        let state_word = if paused { "Paused" } else { "Playing" };
+        let sub_text = format!(
+            "{state_word} • {} / {}",
+            format_time(pos_secs),
+            format_time(dur_secs)
+        );
+        let frac = if dur_secs > 0.0 {
+            (pos_secs / dur_secs).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let progress_milli = (frac * 1000.0).round() as i32;
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
+        let mut state_guard = self.last_mini_state.borrow_mut();
+        let path_changed = state_guard.as_ref().is_none_or(|prev| prev.path != path);
 
-                if let Some(ref col_name) = *selected_collection {
-                    if let Some(col) = cfg.get_monitored_collection(col_name) {
-                        render_monitored_collection_bar(
-                            ui,
-                            col,
-                            &lib_state.current_dir,
-                            &mut events,
-                        );
-                        ui.add_space(8.0);
-                    }
+        if path_changed {
+            self.mini_revealer.set_reveal_child(true);
+            self.content_box.set_margin_bottom(96);
+
+            self.mini_placeholder.set_icon_name(Some(if is_audio_file(path) {
+                "audio-x-generic-symbolic"
+            } else {
+                "video-x-generic-symbolic"
+            }));
+
+            let mut thumb_loaded = false;
+            if let Some(img) = self.thumbnails.get_poster_texture(path) {
+                let tex = texture_from_decoded_image(&img);
+                self.mini_thumb.set_paintable(Some(&tex));
+                self.mini_placeholder.set_visible(false);
+                thumb_loaded = true;
+            } else {
+                self.mini_thumb.set_paintable(None::<&gdk::Texture>);
+                self.mini_placeholder.set_visible(true);
+                if !is_audio_file(path) {
+                    let dur = (dur_secs > 0.0).then_some(dur_secs);
+                    self.thumbnails.ensure_thumbnails(path, dur);
                 }
+            }
 
-                let browsing_regular_dir = !*filter_only_favorites
-                    && selected_playlist.is_none()
-                    && selected_collection.is_none();
+            self.mini_title.set_text(&display_title);
+            self.mini_title.set_tooltip_text(Some(&display_title));
+            self.mini_sub.set_text(&sub_text);
+            self.mini_play_btn.set_icon_name(if paused {
+                "media-playback-start-symbolic"
+            } else {
+                "media-playback-pause-symbolic"
+            });
+            self.mini_sync_badge.set_visible(has_script);
+            self.mini_progress.set_fraction(frac);
 
-                if browsing_regular_dir && lib_state.error_message.is_some() {
-                    if let Some(ref err) = lib_state.error_message {
-                        render_error_state(ui, err, &mut events);
-                    }
-                } else if active_folders.is_empty() && active_items.is_empty() {
-                    render_empty_state(
-                        ui,
-                        &lib_state,
-                        &cfg,
-                        search_query,
-                        filter_only_scripts,
-                        filter_only_favorites,
-                        selected_playlist,
-                        selected_collection,
-                        &mut events,
-                    );
-                } else {
-                    match cfg.view_mode {
-                        ViewMode::Grid => {
-                            render_grid(
-                                ctx,
-                                ui,
-                                state,
-                                &active_folders,
-                                &active_items,
-                                &cfg,
-                                thumbnails,
-                                selected_playlist.as_deref(),
-                                &mut events,
-                            );
-                        }
-                        ViewMode::List => {
-                            render_list(
-                                ctx,
-                                ui,
-                                state,
-                                &active_folders,
-                                &active_items,
-                                &cfg,
-                                thumbnails,
-                                selected_playlist.as_deref(),
-                                &mut events,
-                            );
-                        }
-                    }
+            *state_guard = Some(MiniPlayerCache {
+                path: path.to_path_buf(),
+                thumb_loaded,
+                title: display_title,
+                sub_text,
+                paused,
+                has_script,
+                progress_milli,
+            });
+            return;
+        }
+
+        let prev = state_guard.as_mut().expect("checked path_changed");
+        if !prev.thumb_loaded && !is_audio_file(path) {
+            if let Some(img) = self.thumbnails.get_poster_texture_mem(path) {
+                let tex = texture_from_decoded_image(&img);
+                self.mini_thumb.set_paintable(Some(&tex));
+                self.mini_placeholder.set_visible(false);
+                prev.thumb_loaded = true;
+            }
+        }
+        if prev.title != display_title {
+            self.mini_title.set_text(&display_title);
+            self.mini_title.set_tooltip_text(Some(&display_title));
+            prev.title = display_title;
+        }
+        if prev.sub_text != sub_text {
+            self.mini_sub.set_text(&sub_text);
+            prev.sub_text = sub_text;
+        }
+        if prev.paused != paused {
+            self.mini_play_btn.set_icon_name(if paused {
+                "media-playback-start-symbolic"
+            } else {
+                "media-playback-pause-symbolic"
+            });
+            prev.paused = paused;
+        }
+        if prev.has_script != has_script {
+            self.mini_sync_badge.set_visible(has_script);
+            prev.has_script = has_script;
+        }
+        if prev.progress_milli != progress_milli {
+            self.mini_progress.set_fraction(frac);
+            prev.progress_milli = progress_milli;
+        }
+    }
+
+    fn emit(&self, ev: LibraryEvent) {
+        if let Some(ref cb) = *self.on_event.borrow() {
+            cb(ev);
+        }
+    }
+
+    fn setup_menus(self: &Rc<Self>, new_menu_btn: gtk4::MenuButton) {
+        // "+ New Collection / Playlist" popover
+        let new_pop_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(4)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_top(6)
+            .margin_bottom(6)
+            .build();
+        let new_col_btn = gtk4::Button::builder()
+            .label("New Monitored Collection…")
+            .halign(gtk4::Align::Fill)
+            .build();
+        new_col_btn.add_css_class("flat");
+        let new_pl_btn = gtk4::Button::builder()
+            .label("New Playlist…")
+            .halign(gtk4::Align::Fill)
+            .build();
+        new_pl_btn.add_css_class("flat");
+        new_pop_box.append(&new_col_btn);
+        new_pop_box.append(&new_pl_btn);
+        let new_popover = gtk4::Popover::builder().child(&new_pop_box).build();
+        new_menu_btn.set_popover(Some(&new_popover));
+
+        {
+            let weak = Rc::downgrade(self);
+            let pop = new_popover.clone();
+            new_col_btn.connect_clicked(move |_| {
+                pop.popdown();
+                if let Some(this) = weak.upgrade() {
+                    this.prompt_new_name("New Monitored Collection", "Collection Name", true);
                 }
             });
-
-        events
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 1. Mini-Player Dock
-// ---------------------------------------------------------------------------
-
-fn render_mini_player_dock(
-    ui: &mut Ui,
-    metrics: &LivePlaybackMetrics,
-    mpv_stat: &MpvStatus,
-    events: &mut Vec<LibraryEvent>,
-) {
-    ui.horizontal_centered(|ui| {
-        // Play / Pause glowing button
-        let play_icon = if mpv_stat.paused { "▶" } else { "⏸" };
-        let play_btn = egui::Button::new(
-            RichText::new(play_icon).color(Color32::WHITE).size(13.0).strong(),
-        )
-        .fill(Color32::from_rgb(2, 132, 199))
-        .stroke(Stroke::new(1.0_f32, COLOR_CYAN))
-        .rounding(Rounding::same(7.0));
-
-        if ui.add_sized([28.0, 26.0], play_btn).clicked() {
-            events.push(LibraryEvent::TogglePause);
+        }
+        {
+            let weak = Rc::downgrade(self);
+            let pop = new_popover;
+            new_pl_btn.connect_clicked(move |_| {
+                pop.popdown();
+                if let Some(this) = weak.upgrade() {
+                    this.prompt_new_name("New Playlist", "Playlist Name", false);
+                }
+            });
         }
 
-        ui.add_space(8.0);
+        // Filter Popover
+        let filter_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(2)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_top(6)
+            .margin_bottom(6)
+            .build();
+        let filter_pop = gtk4::Popover::builder().child(&filter_box).build();
+        for f in [
+            MediaFilter::All,
+            MediaFilter::ScriptedOnly,
+            MediaFilter::MissingScript,
+        ] {
+            let btn = gtk4::Button::builder().label(f.display_name()).build();
+            btn.add_css_class("flat");
+            let weak = Rc::downgrade(self);
+            let pop = filter_pop.clone();
+            btn.connect_clicked(move |_| {
+                pop.popdown();
+                if let Some(this) = weak.upgrade() {
+                    this.active_filter.set(f);
+                    *this.last_content_sig.borrow_mut() = None;
+                }
+            });
+            filter_box.append(&btn);
+        }
+        self.filter_btn.set_popover(Some(&filter_pop));
 
-        // Title and Timecode
-        let cur_secs = mpv_stat.position_secs.max(0.0);
-        let dur_secs = if mpv_stat.duration_secs > 0.0 {
-            mpv_stat.duration_secs
-        } else {
-            (metrics.duration_ms as f64 / 1000.0).max(1.0)
+        // Sort Popover
+        let sort_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(2)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_top(6)
+            .margin_bottom(6)
+            .build();
+        let sort_pop = gtk4::Popover::builder().child(&sort_box).build();
+        for s in SortOption::ALL {
+            let btn = gtk4::Button::builder().label(s.display_name()).build();
+            btn.add_css_class("flat");
+            let weak = Rc::downgrade(self);
+            let pop = sort_pop.clone();
+            btn.connect_clicked(move |_| {
+                pop.popdown();
+                if let Some(this) = weak.upgrade() {
+                    *this.last_content_sig.borrow_mut() = None;
+                    this.emit(LibraryEvent::SetSortOption(s));
+                }
+            });
+            sort_box.append(&btn);
+        }
+        self.sort_btn.set_popover(Some(&sort_pop));
+    }
+
+    fn wire_signals(
+        self: &Rc<Self>,
+        settings_btn: gtk4::Button,
+        open_file_btn: gtk4::Button,
+        refresh_btn: gtk4::Button,
+        mini_open_btn: gtk4::Button,
+        mini_thumb_frame: gtk4::Overlay,
+        mini_text: gtk4::Box,
+    ) {
+        let weak = Rc::downgrade(self);
+        self.back_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(LibraryEvent::NavigateBack);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.forward_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(LibraryEvent::NavigateForward);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.up_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(LibraryEvent::NavigateUp);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        refresh_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(LibraryEvent::Refresh);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        open_file_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(LibraryEvent::OpenFileDialog);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        settings_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(LibraryEvent::OpenSettings);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.view_mode_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                let cur_is_list = this
+                    .last_content_sig
+                    .borrow()
+                    .as_ref()
+                    .map(|s| s.view_mode == ViewMode::List)
+                    .unwrap_or(false);
+                let next = if cur_is_list {
+                    ViewMode::Grid
+                } else {
+                    ViewMode::List
+                };
+                *this.last_content_sig.borrow_mut() = None;
+                this.emit(LibraryEvent::SetViewMode(next));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.pin_folder_btn.connect_toggled(move |b| {
+            if let Some(this) = weak.upgrade() {
+                if this.sync_guard.get() {
+                    return;
+                }
+                if let LibrarySidebarSection::Folder(path) = this.active_section.borrow().clone() {
+                    let _ = b;
+                    this.emit(LibraryEvent::TogglePinFolder(path));
+                }
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.edit_path_btn.connect_toggled(move |b| {
+            if let Some(this) = weak.upgrade() {
+                if b.is_active() {
+                    let cur_dir = this.library.get_state().current_dir;
+                    this.path_entry.set_text(&cur_dir.to_string_lossy());
+                    this.header_stack.set_visible_child_name("entry");
+                    this.path_entry.grab_focus();
+                } else {
+                    this.header_stack.set_visible_child_name("crumbs");
+                }
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.path_entry.connect_activate(move |entry| {
+            if let Some(this) = weak.upgrade() {
+                let raw = entry.text().to_string();
+                let target = PathBuf::from(raw.trim());
+                if target.is_dir() {
+                    this.edit_path_btn.set_active(false);
+                    this.header_stack.set_visible_child_name("crumbs");
+                    this.set_section(LibrarySidebarSection::Folder(target.clone()));
+                    this.emit(LibraryEvent::NavigateTo(target));
+                }
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.search_entry.connect_search_changed(move |entry| {
+            if let Some(this) = weak.upgrade() {
+                *this.search_query.borrow_mut() = entry.text().to_string();
+                *this.last_content_sig.borrow_mut() = None;
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.mini_play_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(LibraryEvent::MiniPlayerTogglePause);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.mini_stop_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(LibraryEvent::MiniPlayerStop);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        mini_open_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(LibraryEvent::MiniPlayerOpenCinema);
+            }
+        });
+
+        for target in [
+            mini_thumb_frame.upcast_ref::<gtk4::Widget>(),
+            mini_text.upcast_ref::<gtk4::Widget>(),
+        ] {
+            let weak = Rc::downgrade(self);
+            let click = gtk4::GestureClick::builder().button(1).build();
+            click.connect_released(move |_, _, _, _| {
+                if let Some(this) = weak.upgrade() {
+                    this.emit(LibraryEvent::MiniPlayerOpenCinema);
+                }
+            });
+            target.add_controller(click);
+        }
+    }
+
+    fn prompt_new_name(self: &Rc<Self>, heading: &str, placeholder: &str, is_collection: bool) {
+        let dialog = adw::AlertDialog::builder()
+            .heading(heading)
+            .body("Enter a name:")
+            .build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("create", "Create")]);
+        dialog.set_response_appearance("create", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("create"));
+        dialog.set_close_response("cancel");
+
+        let entry = gtk4::Entry::builder()
+            .placeholder_text(placeholder)
+            .activates_default(true)
+            .build();
+        dialog.set_extra_child(Some(&entry));
+
+        let weak = Rc::downgrade(self);
+        let root = self.split_view.root();
+        dialog.choose(root.as_ref(), gio::Cancellable::NONE, move |resp| {
+            if resp == "create" {
+                let name = entry.text().trim().to_string();
+                if !name.is_empty() {
+                    if let Some(this) = weak.upgrade() {
+                        if is_collection {
+                            this.emit(LibraryEvent::CreateCollection(name));
+                        } else {
+                            this.emit(LibraryEvent::CreatePlaylist(name));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn confirm_delete_dialog(self: &Rc<Self>, title: &str, body: &str, on_confirm: ConfirmCallback) {
+        let dialog = adw::AlertDialog::builder()
+            .heading(title)
+            .body(body)
+            .build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("delete", "Delete")]);
+        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+
+        let weak = Rc::downgrade(self);
+        let root = self.split_view.root();
+        dialog.choose(root.as_ref(), gio::Cancellable::NONE, move |resp| {
+            if resp == "delete" {
+                if let Some(this) = weak.upgrade() {
+                    on_confirm(&this);
+                }
+            }
+        });
+    }
+
+    /// Synchronizes sidebar, navigation buttons, and content view diff-gated to avoid idle churn.
+    pub fn refresh(self: &Rc<Self>, cfg: &AppConfig, lib_state: &LibraryState) {
+        self.sync_guard.set(true);
+
+        *self.last_playlists_snapshot.borrow_mut() = {
+            let mut names: Vec<String> = cfg.playlists.keys().cloned().collect();
+            names.sort();
+            names
         };
-        let time_str = format!("{} / {}", format_time(cur_secs), format_time(dur_secs));
+        *self.last_favorites_snapshot.borrow_mut() = cfg.favorites.clone();
 
-        let title_w = (ui.available_width() * 0.22).clamp(80.0, 220.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(title_w, ui.available_height()),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&metrics.current_title)
-                            .strong()
-                            .size(12.5)
-                            .color(Color32::WHITE),
-                    )
-                    .truncate(),
-                );
+        // Update history & folder nav buttons
+        let is_folder = matches!(&*self.active_section.borrow(), LibrarySidebarSection::Folder(_));
+        self.back_btn
+            .set_sensitive(is_folder && self.library.can_navigate_back());
+        self.forward_btn
+            .set_sensitive(is_folder && self.library.can_navigate_forward());
+        self.up_btn
+            .set_sensitive(is_folder && self.library.can_navigate_up());
+        self.pin_folder_btn.set_visible(is_folder);
+        if is_folder {
+            let pinned = cfg.is_folder_pinned(&lib_state.current_dir);
+            if self.pin_folder_btn.is_active() != pinned {
+                self.pin_folder_btn.set_active(pinned);
+            }
+        }
+        self.view_mode_btn.set_icon_name(match cfg.view_mode {
+            ViewMode::Grid => "view-list-symbolic",
+            ViewMode::List => "view-grid-symbolic",
+        });
+
+        let active_section = self.active_section.borrow().clone();
+
+        // Sidebar rebuild diff check
+        let sidebar_sig = SidebarSig {
+            section: active_section.clone(),
+            favorites_count: cfg.favorites.len(),
+            pinned: cfg.pinned_folders.clone(),
+            collections: cfg
+                .monitored_collections
+                .iter()
+                .map(|c| (c.name.clone(), c.folders.len(), c.include_subfolders))
+                .collect(),
+            playlists: {
+                let mut v: Vec<(String, usize)> = cfg
+                    .playlists
+                    .iter()
+                    .map(|(k, items)| (k.clone(), items.len()))
+                    .collect();
+                v.sort_by(|a, b| a.0.cmp(&b.0));
+                v
             },
-        );
-
-        ui.add_space(4.0);
-        ui.label(RichText::new(time_str).size(11.5).color(COLOR_TEXT_MUTED));
-
-        ui.add_space(10.0);
-
-        // Micro Scrub Bar - dynamically expands to fill remaining central space
-        let progress = (cur_secs / dur_secs).clamp(0.0, 1.0) as f32;
-        let scrub_width = (ui.available_width() - 320.0).clamp(160.0, 480.0);
-        let (bar_rect, bar_resp) =
-            ui.allocate_exact_size(Vec2::new(scrub_width, 16.0), Sense::click_and_drag());
-
-        let bg_bar_col = Color32::from_rgb(28, 38, 56);
-        let track_y = bar_rect.center().y;
-        let track_rect = Rect::from_min_max(
-            Pos2::new(bar_rect.min.x, track_y - 3.0),
-            Pos2::new(bar_rect.max.x, track_y + 3.0),
-        );
-        ui.painter().rect_filled(track_rect, 3.0, bg_bar_col);
-        let fill_w = track_rect.width() * progress;
-        ui.painter().rect_filled(
-            Rect::from_min_max(track_rect.min, Pos2::new(track_rect.min.x + fill_w, track_rect.max.y)),
-            3.0,
-            COLOR_CYAN,
-        );
-
-        let handle_pos = Pos2::new(track_rect.min.x + fill_w, track_y);
-        let handle_r = if bar_resp.hovered() || bar_resp.dragged() { 5.5 } else { 4.0 };
-        ui.painter().circle_filled(handle_pos, handle_r, Color32::WHITE);
-
-        if bar_resp.clicked() || bar_resp.dragged() {
-            if let Some(pos) = bar_resp.interact_pointer_pos() {
-                let pct = ((pos.x - track_rect.min.x) / track_rect.width()).clamp(0.0, 1.0);
-                events.push(LibraryEvent::SeekAbsolute(pct as f64 * dur_secs));
-            }
-        }
-
-        // Right side: Telemetry & Return to Cinema Player
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let open_btn = egui::Button::new(
-                RichText::new("🎬 Cinema Player ↗")
-                    .color(Color32::WHITE)
-                    .strong()
-                    .size(11.5),
-            )
-            .fill(Color32::from_rgb(3, 105, 161))
-            .stroke(Stroke::new(1.0_f32, COLOR_CYAN))
-            .rounding(Rounding::same(7.0));
-
-            if ui.add(open_btn).on_hover_text("Return to Cinema Player View").clicked() {
-                events.push(LibraryEvent::ReturnToPlayer);
-            }
-
-            ui.add_space(8.0);
-
-            // Hardware Telemetry Badges with descriptive tooltips
-            let e1_pct = (metrics.edge_m1_power * 100.0).round() as u8;
-            let e2_pct = (metrics.edge_m2_power * 100.0).round() as u8;
-            let g1_pct = (metrics.gush_m1_power * 100.0).round() as u8;
-
-            badge_pill(
-                ui,
-                &format!("G:{}%", g1_pct),
-                Color32::from_rgba_unmultiplied(244, 63, 94, 35),
-                COLOR_ROSE,
-            )
-            .on_hover_text("Gush / Valve Actuator Power");
-
-            badge_pill(
-                ui,
-                &format!("E2:{}%", e2_pct),
-                Color32::from_rgba_unmultiplied(245, 158, 11, 35),
-                COLOR_AMBER,
-            )
-            .on_hover_text("Edge Motor 2 (Secondary) Power");
-
-            badge_pill(
-                ui,
-                &format!("E1:{}%", e1_pct),
-                Color32::from_rgba_unmultiplied(0, 240, 255, 35),
-                COLOR_CYAN,
-            )
-            .on_hover_text("Edge Motor 1 (Primary) Power");
-        });
-    });
-}
-
-// ---------------------------------------------------------------------------
-// 2. Sidebar & Collapsed Rail
-// ---------------------------------------------------------------------------
-
-fn render_expanded_sidebar(
-    ui: &mut Ui,
-    state: &mut LibraryViewState,
-    lib_state: &LibraryState,
-    cfg: &AppConfig,
-    _filter_only_scripts: &mut bool,
-    filter_only_favorites: &mut bool,
-    selected_playlist: &mut Option<String>,
-    selected_collection: &mut Option<String>,
-    events: &mut Vec<LibraryEvent>,
-) {
-    // Header & Brand
-    ui.horizontal(|ui| {
-        ui.heading(RichText::new("📂 File Explorer").size(16.0).strong().color(Color32::WHITE));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button(RichText::new("◀").size(12.0)).on_hover_text("Collapse sidebar").clicked() {
-                state.sidebar_expanded = false;
-            }
-        });
-    });
-
-    let sidebar_sub = if *filter_only_favorites {
-        format!("Favorites • {} videos", cfg.favorites.len())
-    } else if let Some(ref pl) = selected_playlist {
-        let cnt = cfg.playlists.get(pl).map(|v| v.len()).unwrap_or(0);
-        format!("Playlist '{}' • {} videos", pl, cnt)
-    } else if let Some(ref col) = selected_collection {
-        format!("Monitored '{}' • {} videos", col, lib_state.collection_items.len())
-    } else {
-        let current_folder_name = lib_state
-            .current_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("/");
-        format!(
-            "In '{}' • {} items",
-            current_folder_name,
-            lib_state.items.len() + lib_state.folders.len()
-        )
-    };
-    ui.label(
-        RichText::new(sidebar_sub)
-            .size(11.0)
-            .color(COLOR_TEXT_MUTED),
-    );
-
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
-
-    egui::ScrollArea::vertical()
-        .id_salt("sidebar_master_scroll")
-        .auto_shrink([false; 2])
-        .show(ui, |ui| {
-            // Section 1: Places
-            ui.label(RichText::new("QUICK ACCESS").size(10.5).color(COLOR_TEXT_MUTED).strong());
-            ui.add_space(4.0);
-
-            let system_places = get_system_places();
-            for place in system_places {
-                let is_sel = !*filter_only_favorites
-                    && selected_playlist.is_none()
-                    && selected_collection.is_none()
-                    && lib_state.current_dir == place.path;
-                let label_text = format!("{} {}", place.icon, place.name);
-                if ui
-                    .selectable_label(is_sel, RichText::new(label_text).strong().size(12.0))
-                    .clicked()
-                {
-                    *selected_playlist = None;
-                    *selected_collection = None;
-                    *filter_only_favorites = false;
-                    events.push(LibraryEvent::NavigateTo(place.path.clone()));
-                    events.push(LibraryEvent::SelectPlaylist(None));
-                    events.push(LibraryEvent::SelectCollection(None));
-                    events.push(LibraryEvent::SetFilterOnlyFavorites(false));
-                }
-            }
-
-            // Section 2: Drives & Mounts (if any detected)
-            let drives = get_mounted_drives();
-            if !drives.is_empty() {
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-                ui.label(RichText::new("DRIVES & MEDIA").size(10.5).color(COLOR_TEXT_MUTED).strong());
-                ui.add_space(4.0);
-                for drive in drives {
-                    let is_sel = !*filter_only_favorites
-                        && selected_playlist.is_none()
-                        && selected_collection.is_none()
-                        && lib_state.current_dir == drive.path;
-                    let label_text = format!("{} {}", drive.icon, drive.name);
-                    if ui
-                        .selectable_label(is_sel, RichText::new(label_text).strong().size(12.0))
-                        .clicked()
-                    {
-                        *selected_playlist = None;
-                        *selected_collection = None;
-                        *filter_only_favorites = false;
-                        events.push(LibraryEvent::NavigateTo(drive.path.clone()));
-                        events.push(LibraryEvent::SelectPlaylist(None));
-                        events.push(LibraryEvent::SelectCollection(None));
-                        events.push(LibraryEvent::SetFilterOnlyFavorites(false));
-                    }
-                }
-            }
-
-            // Section 3: Pinned Folders
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("PINNED FOLDERS").size(10.5).color(COLOR_TEXT_MUTED).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .small_button("➕ Pin Here")
-                        .on_hover_text("Pin current folder to quick bookmarks")
-                        .clicked()
-                    {
-                        events.push(LibraryEvent::PinFolder(lib_state.current_dir.clone()));
-                    }
-                });
-            });
-            ui.add_space(4.0);
-
-            if cfg.pinned_folders.is_empty() {
-                ui.label(
-                    RichText::new("No pinned folders")
-                        .size(11.0)
-                        .color(Color32::from_rgb(100, 115, 135)),
-                );
-            } else {
-                for folder in &cfg.pinned_folders {
-                    let name = folder
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_else(|| folder.to_str().unwrap_or("Folder"));
-                    let is_sel = !*filter_only_favorites
-                        && selected_playlist.is_none()
-                        && selected_collection.is_none()
-                        && lib_state.current_dir == *folder;
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let btn_label = format!("📌 {}", name);
-                        let label_w = (ui.available_width() - 24.0).max(60.0);
-                        let sel_btn = ui.add_sized(
-                            [label_w, 22.0],
-                            egui::SelectableLabel::new(is_sel, RichText::new(btn_label).size(12.0)),
-                        );
-                        if sel_btn.on_hover_text(folder.to_string_lossy()).clicked() {
-                            *selected_playlist = None;
-                            *selected_collection = None;
-                            *filter_only_favorites = false;
-                            events.push(LibraryEvent::NavigateTo(folder.clone()));
-                            events.push(LibraryEvent::SelectPlaylist(None));
-                            events.push(LibraryEvent::SelectCollection(None));
-                            events.push(LibraryEvent::SetFilterOnlyFavorites(false));
-                        }
-
-                        let unpin_btn = egui::Button::new(
-                            RichText::new("×")
-                                .size(13.0)
-                                .color(COLOR_TEXT_MUTED),
-                        )
-                        .frame(false);
-
-                        if ui.add(unpin_btn).on_hover_text("Unpin folder").clicked() {
-                            events.push(LibraryEvent::UnpinFolder(folder.clone()));
-                        }
-                    });
-                }
-            }
-
-            // Section 4: Collections & Playlists
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.label(RichText::new("COLLECTIONS").size(10.5).color(COLOR_TEXT_MUTED).strong());
-            ui.add_space(4.0);
-
-            // Favorites item (only render badge if fav_count > 0)
-            let fav_count = cfg.favorites.len();
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(
-                        *filter_only_favorites,
-                        RichText::new("⭐ Favorites").strong().size(12.5),
-                    )
-                    .clicked()
-                {
-                    *filter_only_favorites = true;
-                    *selected_playlist = None;
-                    *selected_collection = None;
-                    events.push(LibraryEvent::SetFilterOnlyFavorites(true));
-                    events.push(LibraryEvent::SelectPlaylist(None));
-                    events.push(LibraryEvent::SelectCollection(None));
-                }
-                if fav_count > 0 {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        badge_pill(
-                            ui,
-                            &fav_count.to_string(),
-                            Color32::from_rgba_unmultiplied(245, 158, 11, 40),
-                            COLOR_AMBER,
-                        );
-                    });
-                }
-            });
-
-            // Monitored Folder Collections Section
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("MONITORED COLLECTIONS").size(10.0).color(COLOR_TEXT_MUTED).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let toggle_label = if state.show_new_collection_input { "×" } else { "➕ New" };
-                    if ui
-                        .small_button(RichText::new(toggle_label).size(11.0))
-                        .on_hover_text("Create a collection that monitors one or more folders")
-                        .clicked()
-                    {
-                        state.show_new_collection_input = !state.show_new_collection_input;
-                    }
-                });
-            });
-            ui.add_space(4.0);
-
-            if state.show_new_collection_input {
-                ui.horizontal(|ui| {
-                    let edit_resp = ui.add(
-                        egui::TextEdit::singleline(&mut state.new_collection_name)
-                            .hint_text("Collection name...")
-                            .desired_width(140.0),
-                    );
-
-                    let commit_col =
-                        edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.small_button("✔").clicked() || commit_col)
-                        && !state.new_collection_name.trim().is_empty()
-                    {
-                        let name = state.new_collection_name.trim().to_string();
-                        *selected_collection = Some(name.clone());
-                        *selected_playlist = None;
-                        *filter_only_favorites = false;
-                        events.push(LibraryEvent::CreateCollection(name));
-                        state.new_collection_name.clear();
-                        state.show_new_collection_input = false;
-                    }
-                });
-                ui.add_space(4.0);
-            }
-
-            if cfg.monitored_collections.is_empty() {
-                ui.label(
-                    RichText::new("No monitored collections yet")
-                        .size(11.0)
-                        .color(Color32::from_rgb(100, 115, 135)),
-                );
-            } else {
-                for col in &cfg.monitored_collections {
-                    let folder_count = col.folders.len();
-                    let is_sel = selected_collection.as_deref() == Some(col.name.as_str())
-                        && !*filter_only_favorites
-                        && selected_playlist.is_none();
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let btn_label = format!("📂 {}", col.name);
-                        let label_w = (ui.available_width() - 50.0).max(60.0);
-                        let sel_btn = ui.add_sized(
-                            [label_w, 22.0],
-                            egui::SelectableLabel::new(is_sel, RichText::new(btn_label).size(12.0)),
-                        );
-                        let hover_txt = format!(
-                            "{} monitored {} • Subfolders: {} • Click to open & refresh",
-                            folder_count,
-                            if folder_count == 1 { "folder" } else { "folders" },
-                            if col.include_subfolders { "On" } else { "Off" }
-                        );
-                        if sel_btn.on_hover_text(hover_txt).clicked() {
-                            *selected_collection = Some(col.name.clone());
-                            *selected_playlist = None;
-                            *filter_only_favorites = false;
-                            events.push(LibraryEvent::SelectCollection(Some(col.name.clone())));
-                            events.push(LibraryEvent::SelectPlaylist(None));
-                            events.push(LibraryEvent::SetFilterOnlyFavorites(false));
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let del_btn = egui::Button::new(
-                                RichText::new("×")
-                                    .size(13.0)
-                                    .color(COLOR_TEXT_MUTED),
-                            )
-                            .frame(false);
-                            if ui
-                                .add(del_btn)
-                                .on_hover_text("Delete monitored collection")
-                                .clicked()
-                            {
-                                events.push(LibraryEvent::DeleteCollection(col.name.clone()));
-                            }
-                            badge_pill(
-                                ui,
-                                &folder_count.to_string(),
-                                Color32::from_rgba_unmultiplied(16, 185, 129, 30),
-                                COLOR_EMERALD,
-                            );
-                        });
-                    });
-                }
-            }
-
-            // Playlists Section
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("PLAYLISTS").size(10.0).color(COLOR_TEXT_MUTED).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let toggle_label = if state.show_new_playlist_input { "×" } else { "➕ New" };
-                    if ui.small_button(RichText::new(toggle_label).size(11.0)).clicked() {
-                        state.show_new_playlist_input = !state.show_new_playlist_input;
-                    }
-                });
-            });
-            ui.add_space(4.0);
-
-            if state.show_new_playlist_input {
-                ui.horizontal(|ui| {
-                    let edit_resp = ui.add(
-                        egui::TextEdit::singleline(&mut state.new_playlist_name)
-                            .hint_text("Playlist name...")
-                            .desired_width(140.0),
-                    );
-
-                    let commit_playlist =
-                        edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.small_button("✔").clicked() || commit_playlist)
-                        && !state.new_playlist_name.trim().is_empty()
-                    {
-                        let name = state.new_playlist_name.trim().to_string();
-                        events.push(LibraryEvent::CreatePlaylist(name));
-                        state.new_playlist_name.clear();
-                        state.show_new_playlist_input = false;
-                    }
-                });
-                ui.add_space(4.0);
-            }
-
-            let mut playlist_names: Vec<String> = cfg.playlists.keys().cloned().collect();
-            playlist_names.sort();
-
-            if playlist_names.is_empty() {
-                ui.label(
-                    RichText::new("No playlists yet")
-                        .size(11.0)
-                        .color(Color32::from_rgb(100, 115, 135)),
-                );
-            } else {
-                for name in &playlist_names {
-                    let count = cfg.playlists.get(name).map(|v| v.len()).unwrap_or(0);
-                    let is_sel = selected_playlist.as_deref() == Some(name)
-                        && !*filter_only_favorites
-                        && selected_collection.is_none();
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let btn_label = format!("🎵 {}", name);
-                        let label_w = (ui.available_width() - 50.0).max(60.0);
-                        let sel_btn = ui.add_sized(
-                            [label_w, 22.0],
-                            egui::SelectableLabel::new(is_sel, RichText::new(btn_label).size(12.0)),
-                        );
-                        if sel_btn.clicked() {
-                            *selected_playlist = Some(name.clone());
-                            *selected_collection = None;
-                            *filter_only_favorites = false;
-                            events.push(LibraryEvent::SelectPlaylist(Some(name.clone())));
-                            events.push(LibraryEvent::SelectCollection(None));
-                            events.push(LibraryEvent::SetFilterOnlyFavorites(false));
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let del_btn = egui::Button::new(
-                                RichText::new("×")
-                                    .size(13.0)
-                                    .color(COLOR_TEXT_MUTED),
-                            )
-                            .frame(false);
-                            if ui
-                                .add(del_btn)
-                                .on_hover_text("Delete playlist")
-                                .clicked()
-                            {
-                                events.push(LibraryEvent::DeletePlaylist(name.clone()));
-                            }
-                            badge_pill(
-                                ui,
-                                &count.to_string(),
-                                Color32::from_rgb(26, 36, 54),
-                                Color32::from_rgb(180, 195, 215),
-                            );
-                        });
-                    });
-                }
-            }
-
-            // Recent Videos (if any) - full width with clean ellipsis truncation
-            if !cfg.recent_files.is_empty() {
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-                ui.label(RichText::new("RECENT VIDEOS").size(10.0).color(COLOR_TEXT_MUTED).strong());
-                ui.add_space(4.0);
-
-                let recent_btn_w = ui.available_width();
-                for recent in cfg.recent_files.iter().take(8) {
-                    let stem = recent
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Video");
-
-                    let recent_btn = egui::Button::new(
-                        RichText::new(format!("▶ {}", stem))
-                            .size(11.0)
-                            .color(Color32::from_rgb(180, 200, 225)),
-                    )
-                    .truncate()
-                    .fill(Color32::from_rgb(20, 26, 40))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 44, 68)))
-                    .rounding(Rounding::same(5.0));
-
-                    if ui
-                        .add_sized([recent_btn_w, 24.0], recent_btn)
-                        .on_hover_text(recent.to_string_lossy())
-                        .clicked()
-                    {
-                        if let Some(item) = MediaItem::from_video_path_nonblocking(
-                            recent,
-                            Some(&cfg.ai_scripts_dir),
-                            None,
-                        ) {
-                            events.push(LibraryEvent::PlayItem(item));
-                        }
-                    }
-                    ui.add_space(2.0);
-                }
-            }
-        });
-}
-
-fn render_collapsed_rail(
-    ui: &mut Ui,
-    state: &mut LibraryViewState,
-    filter_only_scripts: &mut bool,
-    filter_only_favorites: &mut bool,
-    selected_playlist: &mut Option<String>,
-    selected_collection: &mut Option<String>,
-    events: &mut Vec<LibraryEvent>,
-) {
-    ui.vertical_centered(|ui| {
-        if ui.button(RichText::new("▶").size(14.0)).on_hover_text("Expand sidebar").clicked() {
-            state.sidebar_expanded = true;
-        }
-
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(10.0);
-
-        if let Some(user_dirs) = directories::UserDirs::new() {
-            if ui.button(RichText::new("🏠").size(16.0)).on_hover_text("Home folder").clicked() {
-                *selected_playlist = None;
-                *selected_collection = None;
-                *filter_only_favorites = false;
-                events.push(LibraryEvent::NavigateTo(user_dirs.home_dir().to_path_buf()));
-            }
-
-            ui.add_space(6.0);
-
-            if let Some(vids) = user_dirs.video_dir() {
-                if ui.button(RichText::new("🎬").size(16.0)).on_hover_text("Videos folder").clicked() {
-                    *selected_playlist = None;
-                    *selected_collection = None;
-                    *filter_only_favorites = false;
-                    events.push(LibraryEvent::NavigateTo(vids.to_path_buf()));
-                }
-                ui.add_space(6.0);
-            }
-        }
-
-        if ui.button(RichText::new("💾").size(16.0)).on_hover_text("Root filesystem (/)").clicked() {
-            *selected_playlist = None;
-            *selected_collection = None;
-            *filter_only_favorites = false;
-            events.push(LibraryEvent::NavigateTo(PathBuf::from("/")));
-        }
-
-        ui.add_space(6.0);
-
-        if ui.button(RichText::new("⭐").size(16.0)).on_hover_text("Favorites").clicked() {
-            *filter_only_favorites = true;
-            *selected_playlist = None;
-            *selected_collection = None;
-            events.push(LibraryEvent::SetFilterOnlyFavorites(true));
-            events.push(LibraryEvent::SelectPlaylist(None));
-            events.push(LibraryEvent::SelectCollection(None));
-        }
-
-        ui.add_space(6.0);
-
-        if ui.button(RichText::new("⚡").size(16.0)).on_hover_text("Funscripts Only").clicked() {
-            *filter_only_scripts = !*filter_only_scripts;
-            events.push(LibraryEvent::SetFilterOnlyScripts(*filter_only_scripts));
-        }
-
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(10.0);
-
-        if ui.button(RichText::new("📂").size(14.0)).on_hover_text("Jump to folder...").clicked() {
-            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                *selected_playlist = None;
-                *selected_collection = None;
-                *filter_only_favorites = false;
-                events.push(LibraryEvent::NavigateTo(folder));
-            }
-        }
-
-        ui.add_space(6.0);
-
-        if ui.button(RichText::new("⚙").size(14.0)).on_hover_text("Application Settings").clicked() {
-            events.push(LibraryEvent::OpenSettings);
-        }
-    });
-}
-
-// ---------------------------------------------------------------------------
-// 3. Header Toolbar & Context Info
-// ---------------------------------------------------------------------------
-
-fn render_header_toolbar(
-    ui: &mut Ui,
-    state: &mut LibraryViewState,
-    library: &Arc<LibraryManager>,
-    lib_state: &LibraryState,
-    active_folders: &[FolderItem],
-    active_items: &[MediaItem],
-    cfg: &AppConfig,
-    search_query: &mut String,
-    filter_only_scripts: &mut bool,
-    filter_only_favorites: &mut bool,
-    selected_playlist: &Option<String>,
-    selected_collection: &Option<String>,
-    events: &mut Vec<LibraryEvent>,
-) {
-    let (item_count, total_dur, synced_count) = calculate_library_stats(active_items);
-    let dur_str = format_total_duration(total_dur);
-
-    // TIER 1: Navigation Buttons + Breadcrumbs / Address Bar on Left, Folder Actions on Right
-    ui.horizontal(|ui| {
-        // Navigation Buttons (Back, Forward, Up, Refresh)
-        let can_back = library.can_navigate_back();
-        let back_btn = egui::Button::new(
-            RichText::new("◀")
-                .size(11.0)
-                .color(if can_back { Color32::WHITE } else { Color32::from_rgb(70, 80, 100) }),
-        )
-        .fill(Color32::from_rgb(20, 26, 40))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 44, 68)))
-        .rounding(Rounding::same(5.0));
-
-        if ui.add_enabled(can_back, back_btn).on_hover_text("Go back (Alt+Left)").clicked() {
-            events.push(LibraryEvent::NavigateBack);
-        }
-
-        let can_fwd = library.can_navigate_forward();
-        let fwd_btn = egui::Button::new(
-            RichText::new("▶")
-                .size(11.0)
-                .color(if can_fwd { Color32::WHITE } else { Color32::from_rgb(70, 80, 100) }),
-        )
-        .fill(Color32::from_rgb(20, 26, 40))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 44, 68)))
-        .rounding(Rounding::same(5.0));
-
-        if ui.add_enabled(can_fwd, fwd_btn).on_hover_text("Go forward (Alt+Right)").clicked() {
-            events.push(LibraryEvent::NavigateForward);
-        }
-
-        let can_up = library.can_navigate_up();
-        let up_btn = egui::Button::new(
-            RichText::new("⬆")
-                .size(11.0)
-                .color(if can_up { Color32::WHITE } else { Color32::from_rgb(70, 80, 100) }),
-        )
-        .fill(Color32::from_rgb(20, 26, 40))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 44, 68)))
-        .rounding(Rounding::same(5.0));
-
-        if ui
-            .add_enabled(can_up, up_btn)
-            .on_hover_text("Up to parent folder (Alt+Up or Backspace)")
-            .clicked()
-        {
-            events.push(LibraryEvent::NavigateUp);
-        }
-
-        let ref_btn = egui::Button::new(
-            RichText::new("🔄")
-                .size(11.0)
-                .color(Color32::from_rgb(190, 210, 235)),
-        )
-        .fill(Color32::from_rgb(20, 26, 40))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 44, 68)))
-        .rounding(Rounding::same(5.0));
-
-        if ui.add(ref_btn).on_hover_text("Refresh (F5)").clicked() {
-            events.push(LibraryEvent::RefreshCurrentDir);
-        }
-
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(4.0);
-
-        // Center / Breadcrumbs
-        if *filter_only_favorites {
-            ui.heading(RichText::new("⭐ Favorite Media").size(16.0).strong().color(COLOR_AMBER));
-        } else if let Some(ref pl) = selected_playlist {
-            ui.heading(RichText::new(format!("🎵 {}", pl)).size(16.0).strong().color(COLOR_CYAN));
-        } else if let Some(ref col) = selected_collection {
-            ui.heading(RichText::new(format!("📂 {}", col)).size(16.0).strong().color(COLOR_EMERALD));
-        } else if state.editing_path {
-            ui.horizontal(|ui| {
-                let edit_w = (ui.available_width() - 250.0).max(180.0);
-                let path_id = ui.id().with("library_path_edit_input");
-                let edit_resp = ui.add(
-                    egui::TextEdit::singleline(&mut state.path_edit_buf)
-                        .id(path_id)
-                        .hint_text("Enter directory path...")
-                        .desired_width(edit_w),
-                );
-                if state.focus_path_input {
-                    edit_resp.request_focus();
-                    state.focus_path_input = false;
-                }
-                if edit_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    state.editing_path = false;
-                }
-                let enter_hit =
-                    edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.small_button("✔ Go").clicked() || enter_hit)
-                    && !state.path_edit_buf.trim().is_empty()
-                {
-                    let target = PathBuf::from(state.path_edit_buf.trim());
-                    if target.is_dir() {
-                        events.push(LibraryEvent::NavigateTo(target));
-                        state.editing_path = false;
-                    }
-                }
-                if ui.small_button("×").clicked() {
-                    state.editing_path = false;
-                }
-            });
-        } else {
-            render_breadcrumbs(ui, state, &lib_state.current_dir, events);
-        }
-
-        // Right side: Settings, Shuffle Play, Jump, Pin
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let settings_btn = egui::Button::new(
-                RichText::new("⚙ Settings")
-                    .size(11.5)
-                    .strong()
-                    .color(Color32::from_rgb(220, 232, 248)),
-            )
-            .fill(Color32::from_rgb(24, 32, 50))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 64, 92)))
-            .rounding(Rounding::same(6.0));
-
-            if ui
-                .add_sized([86.0, 26.0], settings_btn)
-                .on_hover_text("Open Application Settings (UI Scale, Theme, Sync, AI, Storage)")
-                .clicked()
-            {
-                events.push(LibraryEvent::OpenSettings);
-            }
-
-            ui.add_space(4.0);
-
-            let shuffle_btn = egui::Button::new(
-                RichText::new("🔀 Shuffle")
-                    .color(COLOR_CYAN)
-                    .strong()
-                    .size(11.5),
-            )
-            .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 18))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
-            .rounding(Rounding::same(6.0));
-
-            if ui
-                .add_sized([82.0, 26.0], shuffle_btn)
-                .on_hover_text("Shuffle play video [S]")
-                .clicked()
-            {
-                events.push(LibraryEvent::PlayRandom);
-            }
-
-            ui.add_space(4.0);
-
-            let jump_btn = egui::Button::new(
-                RichText::new("📂 Jump...").size(11.0).color(Color32::from_rgb(200, 215, 235)),
-            )
-            .fill(Color32::from_rgb(22, 28, 44))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 72)))
-            .rounding(Rounding::same(6.0));
-
-            if ui
-                .add_sized([75.0, 26.0], jump_btn)
-                .on_hover_text("Open folder picker dialog")
-                .clicked()
-            {
-                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                    events.push(LibraryEvent::NavigateTo(folder));
-                }
-            }
-
-            if !*filter_only_favorites
-                && selected_playlist.is_none()
-                && selected_collection.is_none()
-            {
-                ui.add_space(4.0);
-                let is_pinned = cfg.is_folder_pinned(&lib_state.current_dir);
-                let pin_label = if is_pinned { "📌 Pinned" } else { "📌 Pin" };
-                let (pin_text_col, pin_stroke, pin_fill) = if is_pinned {
-                    (COLOR_AMBER, Stroke::new(1.0_f32, COLOR_AMBER), Color32::from_rgba_unmultiplied(245, 158, 11, 20))
-                } else {
-                    (Color32::from_rgb(180, 200, 225), Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 72)), Color32::from_rgb(22, 28, 44))
-                };
-                let pin_btn = egui::Button::new(
-                    RichText::new(pin_label)
-                        .size(11.0)
-                        .color(pin_text_col),
-                )
-                .fill(pin_fill)
-                .stroke(pin_stroke)
-                .rounding(Rounding::same(6.0));
-
-                if ui
-                    .add_sized([72.0, 26.0], pin_btn)
-                    .on_hover_text("Pin/unpin current folder in quick bookmarks")
-                    .clicked()
-                {
-                    if is_pinned {
-                        events.push(LibraryEvent::UnpinFolder(lib_state.current_dir.clone()));
-                    } else {
-                        events.push(LibraryEvent::PinFolder(lib_state.current_dir.clone()));
-                    }
-                }
-            }
-        });
-    });
-
-    ui.add_space(6.0);
-
-    // TIER 2: Search Box, Filter Chips, Sort Dropdown & View Mode with Wrapping
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-
-        // Search Capsule (with Ctrl+F shortcut focus)
-        let search_id = ui.id().with("library_search_input");
-        if ui.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::F)) {
-            ui.memory_mut(|m| m.request_focus(search_id));
-        }
-
-        Frame::none()
-            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 25)))
-            .rounding(Rounding::same(13.0))
-            .inner_margin(Margin::symmetric(9.0, 4.0))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(RichText::new("🔍").size(11.0).color(Color32::from_rgb(140, 155, 175)));
-                    let search_edit = egui::TextEdit::singleline(search_query)
-                        .id(search_id)
-                        .hint_text("Search files & folders... (Ctrl+F)")
-                        .desired_width(155.0)
-                        .frame(false);
-                    ui.add(search_edit);
-                    if !search_query.is_empty() {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("×").size(11.0).color(Color32::from_rgb(180, 195, 215)),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text("Clear search")
-                            .clicked()
-                        {
-                            search_query.clear();
-                        }
-                    }
-                });
-            });
-
-        ui.add_space(2.0);
-        ui.separator();
-        ui.add_space(2.0);
-
-        // Filter: Funscripts Only (26.0px)
-        if pill_button(ui, "⚡ Funscripts Only", *filter_only_scripts, COLOR_EMERALD).clicked() {
-            *filter_only_scripts = !*filter_only_scripts;
-            events.push(LibraryEvent::SetFilterOnlyScripts(*filter_only_scripts));
-        }
-
-        ui.add_space(2.0);
-        ui.separator();
-        ui.add_space(2.0);
-
-        // Sort Options
-        let cur_sort = cfg.sort_by;
-        let sort_btn = egui::Button::new(
-            RichText::new(format!("↕ {}", cur_sort.display_name()))
-                .color(Color32::from_rgb(200, 215, 235))
-                .strong()
-                .size(11.5),
-        )
-        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 25)))
-        .rounding(Rounding::same(6.0));
-
-        let sort_resp = ui.add_sized([0.0, 26.0], sort_btn);
-        let sort_popup_id = ui.id().with("lib_sort_popup");
-        if sort_resp.clicked() {
-            ui.memory_mut(|mem| mem.toggle_popup(sort_popup_id));
-        }
-        egui::popup_below_widget(ui, sort_popup_id, &sort_resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-            ui.set_min_width(140.0);
-            for &opt in &SortOption::ALL {
-                if ui.selectable_label(cur_sort == opt, opt.display_name()).clicked() {
-                    events.push(LibraryEvent::SetSort(opt));
-                }
-            }
-        });
-
-        ui.add_space(2.0);
-        ui.separator();
-        ui.add_space(2.0);
-
-        // Segmented View Mode Control (26.0px)
-        let cur_view = cfg.view_mode;
-        if segmented_button(ui, "⊞ Grid", cur_view == ViewMode::Grid).clicked() {
-            events.push(LibraryEvent::SetViewMode(ViewMode::Grid));
-        }
-        if segmented_button(ui, "☰ List", cur_view == ViewMode::List).clicked() {
-            events.push(LibraryEvent::SetViewMode(ViewMode::List));
-        }
-
-        ui.add_space(4.0);
-
-        // Status Badge Pill with correct pluralization
-        let folder_noun = if active_folders.len() == 1 { "folder" } else { "folders" };
-        let video_noun = if item_count == 1 { "video" } else { "videos" };
-        let stats_txt = if !active_folders.is_empty() {
-            format!(
-                "{} {} • {} {} ({} • {} synced)",
-                active_folders.len(),
-                folder_noun,
-                item_count,
-                video_noun,
-                dur_str,
-                synced_count
-            )
-        } else {
-            format!("{} {} ({} • {} synced)", item_count, video_noun, dur_str, synced_count)
         };
-        badge_pill(
-            ui,
-            &stats_txt,
-            Color32::from_rgb(18, 24, 38),
-            Color32::from_rgb(160, 180, 205),
-        );
-
-        if lib_state.is_scanning {
-            badge_pill(
-                ui,
-                "⏱ Scanning...",
-                Color32::from_rgba_unmultiplied(0, 240, 255, 25),
-                COLOR_CYAN,
-            );
+        if self.last_sidebar_sig.borrow().as_ref() != Some(&sidebar_sig) {
+            *self.last_sidebar_sig.borrow_mut() = Some(sidebar_sig);
+            self.rebuild_sidebar(cfg, &active_section);
         }
 
-        let unscripted: Vec<PathBuf> = active_items
+        // Content rebuild diff check
+        let mut col_sig: Vec<(String, Vec<PathBuf>, bool)> = cfg
+            .monitored_collections
             .iter()
-            .filter(|i| {
-                i.primary_funscript.is_none()
-                    && i.edge_funscript.is_none()
-                    && i.gush_funscript.is_none()
-            })
-            .map(|i| i.video_path.clone())
+            .map(|c| (c.name.clone(), c.folders.clone(), c.include_subfolders))
             .collect();
-        if !unscripted.is_empty() {
-            let batch_btn = egui::Button::new(
-                RichText::new(format!("✨ AI Missing ({})", unscripted.len()))
-                    .size(11.0)
-                    .color(COLOR_CYAN),
-            )
-            .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 14))
-            .stroke(Stroke::new(
-                1.0_f32,
-                Color32::from_rgba_unmultiplied(0, 240, 255, 55),
-            ))
-            .rounding(Rounding::same(6.0));
-            if ui
-                .add_sized([0.0, 26.0], batch_btn)
-                .on_hover_text("Queue AI funscript generation for all unscripted media in this view")
-                .clicked()
-            {
-                events.push(LibraryEvent::GenerateMissingAiScripts(unscripted));
+        col_sig.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut pl_sig: Vec<(String, Vec<PathBuf>)> = cfg
+            .playlists
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        pl_sig.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let content_sig = ContentSig {
+            section: active_section.clone(),
+            revision: lib_state.revision,
+            dir: lib_state.current_dir.clone(),
+            search_query: self.search_query.borrow().clone(),
+            filter: self.active_filter.get(),
+            sort_by: cfg.sort_by,
+            view_mode: cfg.view_mode,
+            favorites_len: cfg.favorites.len(),
+            resume_len: cfg.resume_history.len(),
+            collection_sig: col_sig,
+            playlist_sig: pl_sig,
+        };
+        if self.last_content_sig.borrow().as_ref() != Some(&content_sig) {
+            *self.last_content_sig.borrow_mut() = Some(content_sig);
+            self.rebuild_breadcrumbs(&active_section, &lib_state.current_dir);
+            self.rebuild_content(cfg, lib_state, &active_section);
+        }
+
+        self.sync_guard.set(false);
+    }
+
+    fn rebuild_sidebar(self: &Rc<Self>, cfg: &AppConfig, active: &LibrarySidebarSection) {
+        while let Some(child) = self.sidebar_list.first_child() {
+            self.sidebar_list.remove(&child);
+        }
+
+        self.add_sidebar_header("LIBRARY");
+        self.add_sidebar_item(
+            "Home",
+            "user-home-symbolic",
+            None,
+            *active == LibrarySidebarSection::Home,
+            LibrarySidebarSection::Home,
+            None,
+        );
+        self.add_sidebar_item(
+            "Favorites",
+            "emblem-favorite-symbolic",
+            Some(cfg.favorites.len()),
+            *active == LibrarySidebarSection::Favorites,
+            LibrarySidebarSection::Favorites,
+            None,
+        );
+        self.add_sidebar_item(
+            "Recent",
+            "document-open-recent-symbolic",
+            Some(cfg.recent_files.len()),
+            *active == LibrarySidebarSection::Recent,
+            LibrarySidebarSection::Recent,
+            None,
+        );
+
+        self.add_sidebar_header("COLLECTIONS");
+        if cfg.monitored_collections.is_empty() {
+            let hint = gtk4::Label::builder()
+                .label("Use + above to add a collection")
+                .halign(gtk4::Align::Start)
+                .margin_start(14)
+                .margin_bottom(6)
+                .build();
+            hint.add_css_class("dim-caption");
+            let row = gtk4::ListBoxRow::builder()
+                .child(&hint)
+                .selectable(false)
+                .activatable(false)
+                .build();
+            self.sidebar_list.append(&row);
+        } else {
+            for col in &cfg.monitored_collections {
+                let name = col.name.clone();
+                let include_sub = col.include_subfolders;
+                let weak = Rc::downgrade(self);
+                let ctx_builder: Option<SidebarContextFn> = Some(Box::new(move |parent, x, y| {
+                    if let Some(this) = weak.upgrade() {
+                        this.show_collection_context_menu(parent, x, y, &name, include_sub);
+                    }
+                }));
+                let sec = LibrarySidebarSection::Collection(col.name.clone());
+                self.add_sidebar_item(
+                    &col.name,
+                    "folder-videos-symbolic",
+                    Some(col.folders.len()),
+                    *active == sec,
+                    sec,
+                    ctx_builder,
+                );
             }
         }
-    });
-}
 
-fn render_monitored_collection_bar(
-    ui: &mut Ui,
-    col: &crate::config::MonitoredCollection,
-    current_explorer_dir: &Path,
-    events: &mut Vec<LibraryEvent>,
-) {
-    Frame::none()
-        .fill(Color32::from_rgb(15, 21, 34))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 44, 68)))
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(10.0, 7.0))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                ui.label(
-                    RichText::new("Monitored Folders:")
-                        .size(11.0)
-                        .strong()
-                        .color(COLOR_TEXT_MUTED),
+        self.add_sidebar_header("PLAYLISTS");
+        let mut pl_names: Vec<String> = cfg.playlists.keys().cloned().collect();
+        pl_names.sort();
+        for name in pl_names {
+            let count = cfg.playlists.get(&name).map(|v| v.len()).unwrap_or(0);
+            let name_clone = name.clone();
+            let weak = Rc::downgrade(self);
+            let ctx_builder: Option<SidebarContextFn> = Some(Box::new(move |parent, x, y| {
+                if let Some(this) = weak.upgrade() {
+                    this.show_playlist_context_menu(parent, x, y, &name_clone);
+                }
+            }));
+            let sec = LibrarySidebarSection::Playlist(name.clone());
+            self.add_sidebar_item(
+                &name,
+                "view-list-symbolic",
+                Some(count),
+                *active == sec,
+                sec,
+                ctx_builder,
+            );
+        }
+
+        if !cfg.pinned_folders.is_empty() {
+            self.add_sidebar_header("PINNED FOLDERS");
+            for path in &cfg.pinned_folders {
+                let label = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Folder")
+                    .to_string();
+                let p_clone = path.clone();
+                let weak = Rc::downgrade(self);
+                let ctx_builder: Option<SidebarContextFn> = Some(Box::new(move |parent, x, y| {
+                    if let Some(this) = weak.upgrade() {
+                        this.show_pinned_context_menu(parent, x, y, &p_clone);
+                    }
+                }));
+                let sec = LibrarySidebarSection::Folder(path.clone());
+                self.add_sidebar_item(
+                    &label,
+                    "folder-symbolic",
+                    None,
+                    *active == sec,
+                    sec,
+                    ctx_builder,
                 );
+            }
+        }
 
-                if col.folders.is_empty() {
-                    ui.label(
-                        RichText::new("None yet")
-                            .size(11.0)
-                            .color(Color32::from_rgb(110, 125, 145)),
-                    );
-                } else {
-                    for folder in &col.folders {
-                        let exists = folder.is_dir();
-                        let name = folder
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| folder.to_str().unwrap_or("Folder"));
-                        let (icon, stroke_col, text_col) = if exists {
-                            ("📁", Color32::from_rgb(42, 60, 90), Color32::from_rgb(215, 228, 245))
-                        } else {
-                            ("⚠", COLOR_AMBER, COLOR_AMBER)
-                        };
-                        let tooltip = if exists {
-                            folder.to_string_lossy().to_string()
-                        } else {
-                            format!("Folder not found on disk: {}", folder.display())
-                        };
+        self.add_sidebar_header("PLACES");
+        for place in get_system_places() {
+            let sec = LibrarySidebarSection::Folder(place.path.clone());
+            self.add_sidebar_item(
+                &place.name,
+                "folder-symbolic",
+                None,
+                *active == sec,
+                sec,
+                None,
+            );
+        }
 
-                        Frame::none()
-                            .fill(Color32::from_rgb(22, 30, 48))
-                            .stroke(Stroke::new(1.0_f32, stroke_col))
-                            .rounding(Rounding::same(12.0))
-                            .inner_margin(Margin::symmetric(8.0, 3.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    ui.label(RichText::new(format!("{icon} {name}")).size(11.0).color(text_col))
-                                        .on_hover_text(tooltip);
-                                    let rm_btn = egui::Button::new(
-                                        RichText::new("×").size(12.0).color(COLOR_TEXT_MUTED),
-                                    )
-                                    .frame(false);
-                                    if ui
-                                        .add(rm_btn)
-                                        .on_hover_text("Stop monitoring this folder")
-                                        .clicked()
-                                    {
-                                        events.push(LibraryEvent::RemoveFolderFromCollection {
-                                            collection: col.name.clone(),
-                                            folder: folder.clone(),
-                                        });
-                                    }
-                                });
-                            });
-                    }
+        let drives = get_mounted_drives();
+        if !drives.is_empty() {
+            self.add_sidebar_header("DRIVES");
+            for d in drives {
+                let sec = LibrarySidebarSection::Folder(d.path.clone());
+                self.add_sidebar_item(
+                    &d.name,
+                    "drive-harddisk-symbolic",
+                    None,
+                    *active == sec,
+                    sec,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn add_sidebar_header(&self, title: &str) {
+        let lbl = gtk4::Label::builder()
+            .label(title)
+            .halign(gtk4::Align::Start)
+            .margin_start(12)
+            .margin_top(12)
+            .margin_bottom(4)
+            .build();
+        lbl.add_css_class("caption-heading");
+        lbl.add_css_class("dim-caption");
+        let row = gtk4::ListBoxRow::builder()
+            .child(&lbl)
+            .selectable(false)
+            .activatable(false)
+            .build();
+        self.sidebar_list.append(&row);
+    }
+
+    fn add_sidebar_item(
+        self: &Rc<Self>,
+        label_text: &str,
+        icon_name: &str,
+        badge: Option<usize>,
+        is_selected: bool,
+        section: LibrarySidebarSection,
+        context_menu: Option<SidebarContextFn>,
+    ) {
+        let hbox = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(10)
+            .margin_start(8)
+            .margin_end(8)
+            .margin_top(6)
+            .margin_bottom(6)
+            .build();
+        let img = gtk4::Image::from_icon_name(icon_name);
+        let lbl = gtk4::Label::builder()
+            .label(label_text)
+            .hexpand(true)
+            .halign(gtk4::Align::Start)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .build();
+        hbox.append(&img);
+        hbox.append(&lbl);
+        if let Some(cnt) = badge.filter(|&n| n > 0) {
+            let count_lbl = gtk4::Label::builder().label(cnt.to_string()).build();
+            count_lbl.add_css_class("dim-caption");
+            count_lbl.add_css_class("numeric-tabular");
+            hbox.append(&count_lbl);
+        }
+
+        let row = gtk4::ListBoxRow::builder().child(&hbox).build();
+        let sec_click = section.clone();
+        let weak = Rc::downgrade(self);
+        let click = gtk4::GestureClick::builder().button(1).build();
+        click.connect_released(move |_, _, _, _| {
+            if let Some(this) = weak.upgrade() {
+                this.set_section(sec_click.clone());
+                this.emit(LibraryEvent::SelectSection(sec_click.clone()));
+            }
+        });
+        row.add_controller(click);
+
+        if let Some(ctx_fn) = context_menu {
+            let rclick = gtk4::GestureClick::builder().button(3).build();
+            let row_weak = row.downgrade();
+            rclick.connect_released(move |_, _, x, y| {
+                if let Some(r) = row_weak.upgrade() {
+                    ctx_fn(r.upcast_ref::<gtk4::Widget>(), x, y);
                 }
+            });
+            row.add_controller(rclick);
+        }
 
-                ui.add_space(4.0);
+        self.sidebar_list.append(&row);
+        if is_selected {
+            self.sidebar_list.select_row(Some(&row));
+        }
+    }
 
-                let add_btn = egui::Button::new(
-                    RichText::new("➕ Add Folder...")
-                        .color(COLOR_CYAN)
-                        .strong()
-                        .size(11.0),
-                )
-                .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 18))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
-                .rounding(Rounding::same(6.0));
+    fn show_collection_context_menu(
+        self: &Rc<Self>,
+        parent: &gtk4::Widget,
+        x: f64,
+        y: f64,
+        name: &str,
+        include_subfolders: bool,
+    ) {
+        let vbox = make_menu_vbox();
+        let add_folder = flat_menu_btn("Add Folder…");
+        let sub_toggle = gtk4::CheckButton::with_label("Include Subfolders");
+        sub_toggle.set_active(include_subfolders);
+        let gen_ai = flat_menu_btn("Generate Missing AI Scripts…");
+        let del_btn = flat_menu_btn("Delete Collection…");
+        del_btn.add_css_class("destructive-action");
 
-                if ui
-                    .add_sized([0.0, 24.0], add_btn)
-                    .on_hover_text("Pick one or more folders to monitor in this collection")
-                    .clicked()
-                {
-                    if let Some(folders) = rfd::FileDialog::new().pick_folders() {
-                        if !folders.is_empty() {
-                            events.push(LibraryEvent::AddFoldersToCollection {
-                                collection: col.name.clone(),
-                                folders,
-                            });
-                        }
+        vbox.append(&add_folder);
+        vbox.append(&sub_toggle);
+        vbox.append(&gen_ai);
+        vbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        vbox.append(&del_btn);
+
+        let pop = popup_at(parent, x, y, vbox);
+        let n1 = name.to_string();
+        let w1 = Rc::downgrade(self);
+        let p1 = pop.clone();
+        add_folder.connect_clicked(move |_| {
+            p1.popdown();
+            if let Some(this) = w1.upgrade() {
+                this.emit(LibraryEvent::AddFolderToCollection(n1.clone()));
+            }
+        });
+
+        let n2 = name.to_string();
+        let w2 = Rc::downgrade(self);
+        let p2 = pop.clone();
+        sub_toggle.connect_toggled(move |chk| {
+            p2.popdown();
+            if let Some(this) = w2.upgrade() {
+                this.emit(LibraryEvent::SetCollectionSubfolders(
+                    n2.clone(),
+                    chk.is_active(),
+                ));
+            }
+        });
+
+        let n3 = name.to_string();
+        let w3 = Rc::downgrade(self);
+        let p3 = pop.clone();
+        gen_ai.connect_clicked(move |_| {
+            p3.popdown();
+            if let Some(this) = w3.upgrade() {
+                this.emit(LibraryEvent::GenerateMissingAiScripts(n3.clone()));
+            }
+        });
+
+        let n4 = name.to_string();
+        let w4 = Rc::downgrade(self);
+        let p4 = pop.clone();
+        del_btn.connect_clicked(move |_| {
+            p4.popdown();
+            if let Some(this) = w4.upgrade() {
+                let del_name = n4.clone();
+                this.confirm_delete_dialog(
+                    &format!("Delete \"{del_name}\"?"),
+                    "Media files on disk will not be touched.",
+                    Box::new(move |t| t.emit(LibraryEvent::DeleteCollection(del_name))),
+                );
+            }
+        });
+    }
+
+    fn show_playlist_context_menu(
+        self: &Rc<Self>,
+        parent: &gtk4::Widget,
+        x: f64,
+        y: f64,
+        name: &str,
+    ) {
+        let vbox = make_menu_vbox();
+        let open_btn = flat_menu_btn("Open Playlist");
+        let del_btn = flat_menu_btn("Delete Playlist…");
+        del_btn.add_css_class("destructive-action");
+        vbox.append(&open_btn);
+        vbox.append(&del_btn);
+
+        let pop = popup_at(parent, x, y, vbox);
+        let n1 = name.to_string();
+        let w1 = Rc::downgrade(self);
+        let p1 = pop.clone();
+        open_btn.connect_clicked(move |_| {
+            p1.popdown();
+            if let Some(this) = w1.upgrade() {
+                let sec = LibrarySidebarSection::Playlist(n1.clone());
+                this.set_section(sec.clone());
+                this.emit(LibraryEvent::SelectSection(sec));
+            }
+        });
+
+        let n2 = name.to_string();
+        let w2 = Rc::downgrade(self);
+        del_btn.connect_clicked(move |_| {
+            pop.popdown();
+            if let Some(this) = w2.upgrade() {
+                let pl = n2.clone();
+                this.confirm_delete_dialog(
+                    &format!("Delete Playlist \"{pl}\"?"),
+                    "Your media files remain untouched.",
+                    Box::new(move |t| t.emit(LibraryEvent::DeletePlaylist(pl))),
+                );
+            }
+        });
+    }
+
+    fn show_pinned_context_menu(
+        self: &Rc<Self>,
+        parent: &gtk4::Widget,
+        x: f64,
+        y: f64,
+        path: &Path,
+    ) {
+        let vbox = make_menu_vbox();
+        let unpin = flat_menu_btn("Unpin Folder");
+        vbox.append(&unpin);
+        let pop = popup_at(parent, x, y, vbox);
+        let p_clone = path.to_path_buf();
+        let weak = Rc::downgrade(self);
+        unpin.connect_clicked(move |_| {
+            pop.popdown();
+            if let Some(this) = weak.upgrade() {
+                this.emit(LibraryEvent::TogglePinFolder(p_clone.clone()));
+            }
+        });
+    }
+
+    fn rebuild_breadcrumbs(self: &Rc<Self>, section: &LibrarySidebarSection, cur_dir: &Path) {
+        while let Some(child) = self.breadcrumb_box.first_child() {
+            self.breadcrumb_box.remove(&child);
+        }
+
+        match section {
+            LibrarySidebarSection::Home => {
+                let lbl = gtk4::Label::new(Some("Home"));
+                lbl.add_css_class("heading");
+                self.breadcrumb_box.append(&lbl);
+            }
+            LibrarySidebarSection::Favorites => {
+                let lbl = gtk4::Label::new(Some("Favorites"));
+                lbl.add_css_class("heading");
+                self.breadcrumb_box.append(&lbl);
+            }
+            LibrarySidebarSection::Recent => {
+                let lbl = gtk4::Label::new(Some("Recent History"));
+                lbl.add_css_class("heading");
+                self.breadcrumb_box.append(&lbl);
+            }
+            LibrarySidebarSection::Collection(name) => {
+                let lbl = gtk4::Label::new(Some(&format!("Collection: {name}")));
+                lbl.add_css_class("heading");
+                self.breadcrumb_box.append(&lbl);
+            }
+            LibrarySidebarSection::Playlist(name) => {
+                let lbl = gtk4::Label::new(Some(&format!("Playlist: {name}")));
+                lbl.add_css_class("heading");
+                self.breadcrumb_box.append(&lbl);
+            }
+            LibrarySidebarSection::Folder(_) => {
+                let mut crumbs: Vec<PathBuf> = cur_dir.ancestors().map(|p| p.to_path_buf()).collect();
+                crumbs.reverse();
+                // Show up to the trailing 4 path segments to keep headerbar airy
+                let skip = crumbs.len().saturating_sub(4);
+                for (i, seg) in crumbs.into_iter().skip(skip).enumerate() {
+                    if i > 0 {
+                        let sep = gtk4::Label::new(Some("/"));
+                        sep.add_css_class("dim-caption");
+                        self.breadcrumb_box.append(&sep);
                     }
-                }
-
-                if current_explorer_dir.is_dir() && !col.folders.contains(&current_explorer_dir.to_path_buf()) {
-                    let cur_name = current_explorer_dir
+                    let title = seg
                         .file_name()
-                        .and_then(|n| n.to_str())
+                        .and_then(|s| s.to_str())
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("Current");
-                    let cur_btn = egui::Button::new(
-                        RichText::new(format!("➕ Add '{cur_name}'"))
-                            .color(Color32::from_rgb(200, 215, 235))
-                            .size(11.0),
-                    )
-                    .fill(Color32::from_rgb(22, 28, 44))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 72)))
-                    .rounding(Rounding::same(6.0));
+                        .unwrap_or("/")
+                        .to_string();
+                    let btn = gtk4::Button::builder().label(&title).build();
+                    btn.add_css_class("flat");
+                    let weak = Rc::downgrade(self);
+                    btn.connect_clicked(move |_| {
+                        if let Some(this) = weak.upgrade() {
+                            this.set_section(LibrarySidebarSection::Folder(seg.clone()));
+                            this.emit(LibraryEvent::NavigateTo(seg.clone()));
+                        }
+                    });
+                    self.breadcrumb_box.append(&btn);
+                }
+            }
+        }
+    }
 
-                    if ui
-                        .add_sized([0.0, 24.0], cur_btn)
-                        .on_hover_text(format!("Monitor current folder: {}", current_explorer_dir.display()))
-                        .clicked()
-                    {
-                        events.push(LibraryEvent::AddFoldersToCollection {
-                            collection: col.name.clone(),
-                            folders: vec![current_explorer_dir.to_path_buf()],
-                        });
+    fn resolve_section_items(
+        &self,
+        cfg: &AppConfig,
+        lib_state: &LibraryState,
+        section: &LibrarySidebarSection,
+    ) -> Vec<MediaItem> {
+        match section {
+            LibrarySidebarSection::Home => {
+                let mut vec = Vec::new();
+                for path in &cfg.recent_files {
+                    if let Some(item) = self.library.resolve_media_item_cached(path) {
+                        vec.push(item);
                     }
                 }
+                vec
+            }
+            LibrarySidebarSection::Favorites => cfg
+                .favorites
+                .iter()
+                .filter_map(|p| self.library.resolve_media_item_cached(p))
+                .collect(),
+            LibrarySidebarSection::Recent => cfg
+                .recent_files
+                .iter()
+                .filter_map(|p| self.library.resolve_media_item_cached(p))
+                .collect(),
+            LibrarySidebarSection::Collection(_) => lib_state.collection_items.clone(),
+            LibrarySidebarSection::Playlist(name) => cfg
+                .playlists
+                .get(name)
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(|p| self.library.resolve_media_item_cached(p))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            LibrarySidebarSection::Folder(_) => lib_state.items.clone(),
+        }
+    }
 
-                let sub_label = if col.include_subfolders {
-                    "📂 Subfolders: ON"
-                } else {
-                    "📂 Subfolders: OFF"
-                };
-                if pill_button(ui, sub_label, col.include_subfolders, COLOR_EMERALD)
-                    .on_hover_text("Toggle scanning subfolders inside monitored folders")
-                    .clicked()
-                {
-                    events.push(LibraryEvent::SetCollectionIncludeSubfolders {
-                        collection: col.name.clone(),
-                        include_subfolders: !col.include_subfolders,
-                    });
-                }
+    fn rebuild_content(
+        self: &Rc<Self>,
+        cfg: &AppConfig,
+        lib_state: &LibraryState,
+        section: &LibrarySidebarSection,
+    ) {
+        while let Some(child) = self.content_box.first_child() {
+            self.content_box.remove(&child);
+        }
+        while let Some(child) = self.subheader_actions.first_child() {
+            self.subheader_actions.remove(&child);
+        }
+        self.poster_slots.borrow_mut().clear();
+        self.thumbnails.begin_poster_batch();
 
-                let refresh_btn = egui::Button::new(
-                    RichText::new("🔄 Refresh")
-                        .color(Color32::from_rgb(200, 215, 235))
-                        .size(11.0),
-                )
-                .fill(Color32::from_rgb(22, 28, 44))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 72)))
-                .rounding(Rounding::same(6.0));
-
-                if ui
-                    .add_sized([0.0, 24.0], refresh_btn)
-                    .on_hover_text("Rescan monitored folders for new or removed videos (F5)")
-                    .clicked()
-                {
-                    events.push(LibraryEvent::RefreshCurrentDir);
+        // Contextual subheader actions (Collection folder/AI or Folder Open / Play All)
+        if let LibrarySidebarSection::Collection(name) = section {
+            let add_btn = gtk4::Button::builder().label("+ Add Folder").build();
+            let col_n = name.clone();
+            let w1 = Rc::downgrade(self);
+            add_btn.connect_clicked(move |_| {
+                if let Some(this) = w1.upgrade() {
+                    this.emit(LibraryEvent::AddFolderToCollection(col_n.clone()));
                 }
             });
-        });
-}
+            self.subheader_actions.append(&add_btn);
 
-fn render_breadcrumbs(
-    ui: &mut Ui,
-    state: &mut LibraryViewState,
-    cur_dir: &Path,
-    events: &mut Vec<LibraryEvent>,
-) {
-    let mut components = Vec::new();
-    let mut accum = PathBuf::new();
-
-    for comp in cur_dir.components() {
-        match comp {
-            std::path::Component::RootDir => {
-                accum.push("/");
-                components.push((accum.clone(), "📁 /".to_string()));
-            }
-            std::path::Component::Normal(os_str) => {
-                accum.push(os_str);
-                components.push((accum.clone(), os_str.to_string_lossy().to_string()));
-            }
-            _ => {}
-        }
-    }
-
-    if components.is_empty() {
-        components.push((PathBuf::from("/"), "📁 /".to_string()));
-    }
-
-    let total = components.len();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-
-        for (idx, (p, label)) in components.into_iter().enumerate() {
-            let is_last = idx == total - 1;
-
-            if is_last {
-                ui.label(
-                    RichText::new(&label)
-                        .strong()
-                        .size(13.5)
-                        .color(Color32::WHITE),
-                );
-            } else {
-                let btn = egui::Button::new(
-                    RichText::new(&label)
-                        .size(12.5)
-                        .color(Color32::from_rgb(160, 195, 235)),
-                )
-                .frame(false);
-
-                if ui.add(btn).clicked() {
-                    events.push(LibraryEvent::NavigateTo(p));
+            let ai_batch = gtk4::Button::builder()
+                .icon_name("funsync-ai-symbolic")
+                .label("Generate Missing AI")
+                .build();
+            let col_n2 = name.clone();
+            let w2 = Rc::downgrade(self);
+            ai_batch.connect_clicked(move |_| {
+                if let Some(this) = w2.upgrade() {
+                    this.emit(LibraryEvent::GenerateMissingAiScripts(col_n2.clone()));
                 }
-
-                ui.label(
-                    RichText::new("›")
-                        .size(12.0)
-                        .color(Color32::from_rgb(100, 120, 145)),
-                );
-            }
+            });
+            self.subheader_actions.append(&ai_batch);
         }
 
-        ui.add_space(4.0);
-        let edit_btn = egui::Button::new(
-            RichText::new("✏").size(11.0).color(Color32::from_rgb(160, 185, 215)),
-        )
-        .fill(Color32::from_rgb(20, 26, 40))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 46, 68)))
-        .rounding(Rounding::same(5.0));
+        // Home section gets Continue Watching shelf first
+        if *section == LibrarySidebarSection::Home {
+            let cw = build_continue_watching_items(cfg, &self.library, 12);
+            if !cw.is_empty() {
+                let cw_heading = gtk4::Label::builder()
+                    .label("Continue Watching")
+                    .halign(gtk4::Align::Start)
+                    .build();
+                cw_heading.add_css_class("title-3");
+                self.content_box.append(&cw_heading);
 
-        if ui
-            .add_sized([22.0, 20.0], edit_btn)
-            .on_hover_text("Edit path manually (Ctrl+L)")
-            .clicked()
-        {
-            state.path_edit_buf = cur_dir.to_string_lossy().to_string();
-            state.editing_path = true;
-            state.focus_path_input = true;
-        }
-    });
-}
+                let shelf_scroll = gtk4::ScrolledWindow::builder()
+                    .hscrollbar_policy(gtk4::PolicyType::Automatic)
+                    .vscrollbar_policy(gtk4::PolicyType::Never)
+                    .min_content_height(215)
+                    .build();
+                let shelf_row = gtk4::Box::builder()
+                    .orientation(gtk4::Orientation::Horizontal)
+                    .spacing(12)
+                    .homogeneous(true)
+                    .halign(gtk4::Align::Start)
+                    .build();
 
-// ---------------------------------------------------------------------------
-// 4. Grid View (Folders + 16:9 Cinematic Video Cards)
-// ---------------------------------------------------------------------------
-
-fn render_folders_grid(
-    ui: &mut Ui,
-    folders: &[FolderItem],
-    events: &mut Vec<LibraryEvent>,
-) {
-    let scrollbar_margin = 14.0_f32;
-    let avail_w = (ui.available_width() - scrollbar_margin).max(200.0);
-    let spacing = 10.0_f32;
-    let min_card_w = 180.0_f32;
-    let cols = (((avail_w + spacing) / (min_card_w + spacing)).floor() as usize).clamp(1, 8);
-    let card_w = ((avail_w - (cols as f32 - 1.0) * spacing) / cols as f32).floor().max(min_card_w);
-    let card_h = 48.0_f32;
-
-    for chunk in folders.chunks(cols) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = spacing;
-            for folder in chunk {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
-                let hovered = resp.hovered();
-
-                let bg_col = if hovered {
-                    Color32::from_rgb(26, 36, 56)
-                } else {
-                    Color32::from_rgb(18, 24, 38)
-                };
-                let stroke_col = if hovered {
-                    COLOR_CYAN
-                } else {
-                    Color32::from_rgb(32, 44, 68)
-                };
-
-                ui.painter().rect_filled(rect, 6.0, bg_col);
-                ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.0_f32, stroke_col));
-
-                let folder_icon_col = if folder.is_hidden {
-                    Color32::from_rgba_unmultiplied(245, 158, 11, 140)
-                } else {
-                    Color32::from_rgb(245, 158, 11)
-                };
-                let name_col = if folder.is_hidden {
-                    Color32::from_rgb(180, 195, 215)
-                } else {
-                    Color32::WHITE
-                };
-
-                // 1. Folder Icon (Left, vertically centered)
-                let icon_pos = Pos2::new(rect.min.x + 18.0, rect.center().y);
-                ui.painter().text(
-                    icon_pos,
-                    Align2::CENTER_CENTER,
-                    "📁",
-                    FontId::proportional(18.0),
-                    folder_icon_col,
-                );
-
-                // 2. Folder Name (Top right, single-line with ellipsis)
-                let max_text_w = (rect.width() - 44.0).max(40.0);
-                let mut title_job = egui::text::LayoutJob::simple(
-                    folder.name.clone(),
-                    FontId::proportional(12.0),
-                    name_col,
-                    max_text_w,
-                );
-                title_job.wrap.max_rows = 1;
-                title_job.wrap.break_anywhere = true;
-                let title_galley = ui.fonts(|f| f.layout_job(title_job));
-                let is_elided = title_galley.elided;
-                ui.painter().galley(
-                    Pos2::new(rect.min.x + 36.0, rect.min.y + 7.0),
-                    title_galley,
-                    name_col,
-                );
-
-                // 3. Subtitle / Video Count (Bottom right, single-line)
-                let mut sub_txt = match folder.video_count {
-                    Some(0) => "Empty folder".to_string(),
-                    Some(1) => "1 video".to_string(),
-                    Some(n) => format!("{} videos", n),
-                    None => "Folder".to_string(),
-                };
-                if folder.is_hidden {
-                    sub_txt = format!("{} • Hidden", sub_txt);
-                }
-                let sub_col = if folder.video_count.unwrap_or(0) > 0 {
-                    Color32::from_rgb(52, 211, 153)
-                } else {
-                    COLOR_TEXT_MUTED
-                };
-
-                let mut sub_job = egui::text::LayoutJob::simple(
-                    sub_txt,
-                    FontId::proportional(10.0),
-                    sub_col,
-                    max_text_w,
-                );
-                sub_job.wrap.max_rows = 1;
-                sub_job.wrap.break_anywhere = true;
-                let sub_galley = ui.fonts(|f| f.layout_job(sub_job));
-                ui.painter().galley(
-                    Pos2::new(rect.min.x + 36.0, rect.min.y + 25.0),
-                    sub_galley,
-                    sub_col,
-                );
-
-                // Show tooltip only if the folder name is truncated/elided
-                let resp = if is_elided {
-                    resp.on_hover_text(&folder.name)
-                } else {
-                    resp
-                };
-
-                if resp.clicked() {
-                    events.push(LibraryEvent::NavigateTo(folder.path.clone()));
-                }
-            }
-        });
-        ui.add_space(spacing);
-    }
-}
-
-fn render_folders_list(
-    ui: &mut Ui,
-    folders: &[FolderItem],
-    events: &mut Vec<LibraryEvent>,
-) {
-    for folder in folders {
-        let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
-        let hovered = resp.hovered();
-
-        let bg_col = if hovered {
-            COLOR_SURFACE_HOVER
-        } else {
-            Color32::from_rgb(16, 22, 34)
-        };
-        let stroke_col = if hovered {
-            COLOR_CARD_HOVER_BORDER
-        } else {
-            Color32::from_rgb(28, 38, 56)
-        };
-
-        ui.painter().rect_filled(rect, 6.0, bg_col);
-        ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.0_f32, stroke_col));
-
-        let folder_icon_col = if folder.is_hidden {
-            Color32::from_rgba_unmultiplied(245, 158, 11, 140)
-        } else {
-            Color32::from_rgb(245, 158, 11)
-        };
-        let name_col = if folder.is_hidden {
-            Color32::from_rgb(180, 195, 215)
-        } else {
-            Color32::WHITE
-        };
-
-        let icon_pos = Pos2::new(rect.min.x + 18.0, rect.center().y);
-        ui.painter().text(
-            icon_pos,
-            Align2::CENTER_CENTER,
-            "📁",
-            FontId::proportional(16.0),
-            folder_icon_col,
-        );
-
-        let name_pos = Pos2::new(rect.min.x + 36.0, rect.center().y);
-        ui.painter().text(
-            name_pos,
-            Align2::LEFT_CENTER,
-            &folder.name,
-            FontId::proportional(12.5),
-            name_col,
-        );
-
-        let mut sub_txt = match folder.video_count {
-            Some(0) => "Empty folder".to_string(),
-            Some(1) => "1 video".to_string(),
-            Some(n) => format!("{} videos", n),
-            None => "Folder".to_string(),
-        };
-        if folder.is_hidden {
-            sub_txt = format!("{} • Hidden", sub_txt);
-        }
-        let sub_col = if folder.video_count.unwrap_or(0) > 0 {
-            Color32::from_rgb(52, 211, 153)
-        } else {
-            COLOR_TEXT_MUTED
-        };
-        let meta_pos = Pos2::new(rect.max.x - 70.0, rect.center().y);
-        ui.painter().text(
-            meta_pos,
-            Align2::RIGHT_CENTER,
-            sub_txt,
-            FontId::proportional(10.5),
-            sub_col,
-        );
-
-        let open_btn_pos = Pos2::new(rect.max.x - 16.0, rect.center().y);
-        ui.painter().text(
-            open_btn_pos,
-            Align2::RIGHT_CENTER,
-            "➡",
-            FontId::proportional(13.0),
-            COLOR_CYAN,
-        );
-
-        let clicked = resp.clicked();
-        resp.on_hover_text(format!(
-            "Open folder: {}{}",
-            folder.path.display(),
-            if folder.is_hidden { " (hidden)" } else { "" }
-        ));
-
-        if clicked {
-            events.push(LibraryEvent::NavigateTo(folder.path.clone()));
-        }
-
-        ui.add_space(3.0);
-    }
-}
-
-fn render_grid(
-    ctx: &Context,
-    ui: &mut Ui,
-    state: &mut LibraryViewState,
-    folders: &[FolderItem],
-    items: &[MediaItem],
-    cfg: &AppConfig,
-    thumbnails: &Arc<ThumbnailManager>,
-    selected_playlist: Option<&str>,
-    events: &mut Vec<LibraryEvent>,
-) {
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if !folders.is_empty() {
-                ui.label(
-                    RichText::new(format!("📁 Subfolders ({})", folders.len()))
-                        .strong()
-                        .size(13.0)
-                        .color(Color32::from_rgb(180, 200, 225)),
-                );
-                ui.add_space(4.0);
-                render_folders_grid(ui, folders, events);
-                ui.add_space(10.0);
-            }
-
-            if !items.is_empty() {
-                if !folders.is_empty() {
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!("🎬 Videos ({})", items.len()))
-                            .strong()
-                            .size(13.0)
-                            .color(Color32::from_rgb(180, 200, 225)),
+                let queue_cw: Vec<MediaItem> = cw.iter().map(|(m, _)| m.clone()).collect();
+                for (item, resume) in cw {
+                    self.thumbnails
+                        .ensure_thumbnails_prioritized(&item.video_path, item.duration_secs, true);
+                    let card = self.build_grid_card(
+                        cfg,
+                        &item,
+                        &queue_cw,
+                        Some(&resume),
+                        None,
+                        Some(260),
                     );
-                    ui.add_space(4.0);
+                    shelf_row.append(&card);
                 }
-
-                let scrollbar_margin = 14.0_f32;
-                let available_width = (ui.available_width() - scrollbar_margin).max(220.0);
-
-                let min_card_width = 180.0_f32;
-                let spacing = 12.0_f32;
-                let card_pad = 6.0_f32;
-
-                let cols = (((available_width + spacing) / (min_card_width + spacing)).floor() as usize).clamp(2, 8);
-                let outer_card_width = ((available_width - (cols as f32 - 1.0) * spacing) / cols as f32).floor().max(min_card_width);
-                let inner_card_width = outer_card_width - card_pad * 2.0;
-
-                let img_height = (inner_card_width * 9.0 / 16.0).round();
-                let card_height = img_height + 76.0;
-                let row_stride = card_height + spacing;
-                let total_rows = items.chunks(cols).len();
-
-                let start_y = ui.cursor().min.y;
-                let clip = ui.clip_rect();
-                let first_row = (((clip.min.y - start_y) / row_stride).floor().max(0.0) as usize)
-                    .saturating_sub(1);
-                let last_row = ((((clip.max.y - start_y) / row_stride).ceil().max(0.0) as usize) + 1)
-                    .min(total_rows);
-
-                if first_row > 0 {
-                    ui.allocate_space(Vec2::new(1.0, first_row as f32 * row_stride));
-                }
-
-                let mut any_card_hovered = false;
-
-                for chunk in items.chunks(cols).skip(first_row).take(last_row.saturating_sub(first_row)) {
-                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                        ui.spacing_mut().item_spacing.x = spacing;
-                        for item in chunk {
-                            thumbnails.ensure_thumbnails(ctx, &item.video_path, item.duration_secs);
-
-                            let hovered = render_grid_card(
-                                ctx,
-                                ui,
-                                state,
-                                item,
-                                outer_card_width,
-                                inner_card_width,
-                                card_height,
-                                img_height,
-                                card_pad,
-                                cfg,
-                                thumbnails,
-                                selected_playlist,
-                                events,
-                            );
-                            if hovered {
-                                any_card_hovered = true;
-                            }
-                        }
-                    });
-                    ui.add_space(spacing);
-                }
-
-                if last_row < total_rows {
-                    let rem_rows = total_rows - last_row;
-                    ui.allocate_space(Vec2::new(1.0, rem_rows as f32 * row_stride));
-                }
-
-                if !any_card_hovered {
-                    state.hovered_video = None;
-                }
+                shelf_scroll.set_child(Some(&shelf_row));
+                self.content_box.append(&shelf_scroll);
             }
-        });
-}
+        }
 
-#[allow(clippy::too_many_arguments)]
-fn render_grid_card(
-    ctx: &Context,
-    ui: &mut Ui,
-    state: &mut LibraryViewState,
-    item: &MediaItem,
-    outer_card_width: f32,
-    inner_card_width: f32,
-    card_height: f32,
-    img_height: f32,
-    pad: f32,
-    cfg: &AppConfig,
-    thumbnails: &Arc<ThumbnailManager>,
-    selected_playlist: Option<&str>,
-    events: &mut Vec<LibraryEvent>,
-) -> bool {
-    let is_fav = cfg.favorites.contains(&item.video_path);
-    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+        let raw_items = self.resolve_section_items(cfg, lib_state, section);
+        let search = self.search_query.borrow().clone();
+        let items = filter_and_sort_items(&raw_items, &search, self.active_filter.get(), cfg.sort_by);
 
-    // Allocate exact outer card dimensions
-    let (card_rect, card_resp) = ui.allocate_exact_size(
-        Vec2::new(outer_card_width, card_height),
-        Sense::click(),
-    );
-
-    let is_this_hovered = card_resp.hovered()
-        || pointer_pos.is_some_and(|p| card_rect.contains(p));
-
-    if is_this_hovered {
-        thumbnails.ensure_hover_previews(ctx, &item.video_path, item.duration_secs);
-        if let Some((ref p, _)) = state.hovered_video {
-            if p != &item.video_path {
-                state.hovered_video = Some((item.video_path.clone(), Instant::now()));
-            }
+        // Statistics subheader
+        let stats = calculate_library_stats(&items);
+        if lib_state.is_scanning {
+            self.subheader_stats.set_text("Scanning folders…");
         } else {
-            state.hovered_video = Some((item.video_path.clone(), Instant::now()));
-        }
-    }
-
-    let card_bg = if is_this_hovered { COLOR_SURFACE_HOVER } else { COLOR_CARD };
-    let card_stroke = if is_this_hovered {
-        Stroke::new(1.2_f32, COLOR_CARD_HOVER_BORDER)
-    } else {
-        Stroke::new(1.0_f32, Color32::from_rgb(28, 38, 56))
-    };
-
-    ui.painter().rect_filled(card_rect, 8.0, card_bg);
-    ui.painter().rect_stroke(card_rect, 8.0, card_stroke);
-
-    let mut clicked_inner = false;
-
-    // Fixed Geometric Coordinate Slots relative to card_rect.min
-    let poster_rect = Rect::from_min_size(
-        Pos2::new(card_rect.min.x + pad, card_rect.min.y + pad),
-        Vec2::new(inner_card_width, img_height),
-    );
-
-    let title_rect = Rect::from_min_size(
-        Pos2::new(card_rect.min.x + pad, poster_rect.max.y + 5.0),
-        Vec2::new(inner_card_width, 16.0),
-    );
-
-    let meta_rect = Rect::from_min_size(
-        Pos2::new(card_rect.min.x + pad, poster_rect.max.y + 24.0),
-        Vec2::new(inner_card_width, 14.0),
-    );
-
-    let buttons_rect = Rect::from_min_size(
-        Pos2::new(card_rect.min.x + pad, poster_rect.max.y + 42.0),
-        Vec2::new(inner_card_width, 22.0),
-    );
-
-    // 1. Poster Rendering
-    let hover_elapsed = if is_this_hovered {
-        state
-            .hovered_video
-            .as_ref()
-            .filter(|(p, _)| p == &item.video_path)
-            .map(|(_, t)| t.elapsed())
-            .unwrap_or(std::time::Duration::ZERO)
-    } else {
-        std::time::Duration::ZERO
-    };
-
-    let tex_uv = if is_this_hovered && hover_elapsed.as_millis() > 100 {
-        thumbnails.get_hover_texture_uv(ctx, &item.video_path, hover_elapsed)
-    } else {
-        thumbnails
-            .get_poster_texture(ctx, &item.video_path)
-            .map(|t| (t, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))))
-    };
-
-    if let Some((texture, uv_rect)) = tex_uv {
-        ui.painter().image(
-            texture.id(),
-            poster_rect,
-            uv_rect,
-            Color32::WHITE,
-        );
-    } else {
-        ui.painter().rect_filled(poster_rect, 4.0, Color32::from_rgb(22, 28, 42));
-        let placeholder_icon = if crate::library::is_audio_file(&item.video_path) {
-            "🔊"
-        } else {
-            "🎬"
-        };
-        ui.painter().text(
-            poster_rect.center(),
-            Align2::CENTER_CENTER,
-            placeholder_icon,
-            FontId::proportional(22.0),
-            Color32::from_rgb(80, 95, 120),
-        );
-    }
-
-    // Capability Badges (Top-Left of Poster)
-    let mut badge_x = poster_rect.min.x + 5.0;
-    let badge_y = poster_rect.min.y + 5.0;
-    let badge_h = 15.0;
-    if item.available_funscripts.len() > 1 {
-        let badge_txt = format!("⚡ {} Scripts", item.available_funscripts.len());
-        let b_w = 68.0;
-        let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
-        ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(16, 185, 129, 220));
-        ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, badge_txt, FontId::proportional(9.0), Color32::WHITE);
-        badge_x += b_w + 4.0;
-    } else if item.primary_funscript.is_some() {
-        let b_w = 54.0;
-        let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
-        ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(16, 185, 129, 220));
-        ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "⚡ Script", FontId::proportional(9.0), Color32::WHITE);
-        badge_x += b_w + 4.0;
-    } else {
-        let b_w = 56.0;
-        let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
-        ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(51, 65, 85, 200));
-        ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "Video Only", FontId::proportional(8.5), Color32::from_rgb(203, 213, 225));
-        badge_x += b_w + 4.0;
-    }
-    if item.edge_funscript.is_some() {
-        let b_w = 34.0;
-        let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
-        ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(245, 158, 11, 220));
-        ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "Edge", FontId::proportional(9.0), Color32::WHITE);
-        badge_x += b_w + 4.0;
-    }
-    if item.gush_funscript.is_some() {
-        let b_w = 34.0;
-        let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
-        ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(244, 63, 94, 220));
-        ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "Gush", FontId::proportional(9.0), Color32::WHITE);
-        badge_x += b_w + 4.0;
-    }
-    if item.is_hidden {
-        let b_w = 46.0;
-        let b_rect = Rect::from_min_size(Pos2::new(badge_x, badge_y), Vec2::new(b_w, badge_h));
-        ui.painter().rect_filled(b_rect, 3.0, Color32::from_rgba_unmultiplied(71, 85, 105, 220));
-        ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, "👁 Hidden", FontId::proportional(9.0), Color32::WHITE);
-    }
-
-    // Duration Pill (Bottom-Right of Poster)
-    if let Some(dur) = item.duration_secs {
-        let dur_str = format_time(dur);
-        let dur_w = if dur >= 3600.0 { 54.0 } else { 38.0 };
-        let dur_h = 16.0;
-        let dur_rect = Rect::from_min_max(
-            Pos2::new(poster_rect.max.x - dur_w - 5.0, poster_rect.max.y - dur_h - 4.0),
-            Pos2::new(poster_rect.max.x - 5.0, poster_rect.max.y - 4.0),
-        );
-        ui.painter().rect_filled(dur_rect, 3.0, Color32::from_black_alpha(200));
-        ui.painter().text(dur_rect.center(), Align2::CENTER_CENTER, dur_str, FontId::monospace(9.5), Color32::WHITE);
-    }
-
-    // Resume progress bar (bottom edge of poster)
-    if let Some(entry) = cfg.resume_history.get(&item.video_path) {
-        if entry.duration_secs > 0.0 && entry.position_secs > 0.0 {
-            let frac = (entry.position_secs / entry.duration_secs).clamp(0.0, 1.0) as f32;
-            let bar_bg = Rect::from_min_max(
-                Pos2::new(poster_rect.min.x, poster_rect.max.y - 3.0),
-                Pos2::new(poster_rect.max.x, poster_rect.max.y),
-            );
-            ui.painter().rect_filled(bar_bg, 0.0, Color32::from_black_alpha(160));
-            let bar_fg = Rect::from_min_max(
-                Pos2::new(poster_rect.min.x, poster_rect.max.y - 3.0),
-                Pos2::new(poster_rect.min.x + frac * poster_rect.width(), poster_rect.max.y),
-            );
-            ui.painter().rect_filled(bar_fg, 0.0, COLOR_CYAN);
-        }
-    }
-
-    // Favorite Star (Top-Right of Poster)
-    let fav_size = 20.0;
-    let fav_rect = Rect::from_min_size(
-        Pos2::new(poster_rect.max.x - fav_size - 4.0, poster_rect.min.y + 4.0),
-        Vec2::new(fav_size, fav_size),
-    );
-    let fav_resp = ui.interact(fav_rect, ui.id().with(("card_fav", &item.video_path)), Sense::click());
-    if is_fav || fav_resp.hovered() {
-        let (star_col, star_icon) = if is_fav {
-            (Color32::GOLD, "★")
-        } else {
-            (Color32::from_rgb(180, 195, 215), "☆")
-        };
-        ui.painter().circle_filled(fav_rect.center(), 10.0, Color32::from_black_alpha(160));
-        ui.painter().text(fav_rect.center(), Align2::CENTER_CENTER, star_icon, FontId::proportional(13.0), star_col);
-    }
-    if fav_resp.clicked() {
-        clicked_inner = true;
-        events.push(LibraryEvent::ToggleFavorite(item.video_path.clone()));
-    }
-
-    // Create isolated child UI for card contents so parent row placer is never corrupted
-    let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(card_rect));
-
-    // 2. Title Line (Fixed Slot)
-    card_ui.allocate_new_ui(egui::UiBuilder::new().max_rect(title_rect), |ui| {
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            let title_lbl = ui.add(
-                egui::Label::new(
-                    RichText::new(&item.title)
-                        .strong()
-                        .size(11.5)
-                        .color(Color32::WHITE),
-                )
-                .truncate(),
-            );
-            title_lbl.on_hover_text(&item.title);
-        });
-    });
-
-    // 3. Metadata Line (Fixed Slot)
-    card_ui.allocate_new_ui(egui::UiBuilder::new().max_rect(meta_rect), |ui| {
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            let size_str = format_file_size(item.file_size_bytes);
-            let meta_text = if let Some(dur) = item.duration_secs {
-                format!("{} • {}", format_time(dur), size_str)
-            } else {
-                format!("{} • Standalone", size_str)
-            };
-            ui.label(RichText::new(meta_text).size(10.0).color(COLOR_TEXT_MUTED));
-        });
-    });
-
-    // 4. Action Buttons (Fixed Slot)
-    card_ui.allocate_new_ui(egui::UiBuilder::new().max_rect(buttons_rect), |ui| {
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let btn_h = 22.0;
-
-            // Play Button
-            let extra_w = if selected_playlist.is_some() { 24.0 } else { 0.0 };
-            let play_w = (inner_card_width - 38.0 - 52.0 - 8.0 - extra_w).max(36.0);
-            let play_btn = egui::Button::new(RichText::new("▶ Play").strong().size(10.0))
-                .fill(Color32::from_rgb(2, 132, 199))
-                .stroke(Stroke::new(1.0_f32, COLOR_CYAN))
-                .rounding(Rounding::same(5.0));
-            if ui.add_sized([play_w, btn_h], play_btn).on_hover_text("Play this video").clicked() {
-                clicked_inner = true;
-                events.push(LibraryEvent::PlayItem(item.clone()));
-            }
-
-            // AI Generator Button
-            let ai_btn = egui::Button::new(RichText::new("✨ AI").color(COLOR_CYAN).size(9.5).strong())
-                .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 18))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
-                .rounding(Rounding::same(5.0));
-            if ui.add_sized([36.0, btn_h], ai_btn).on_hover_text("Generate beat-synced funscript with AI").clicked() {
-                clicked_inner = true;
-                events.push(LibraryEvent::OpenAiDialog(item.video_path.clone()));
-            }
-
-            // Add to Playlist Button with Popup Menu
-            let list_btn = egui::Button::new(
-                RichText::new("+ List")
-                    .color(Color32::from_rgb(180, 195, 215))
-                    .size(9.5)
-                    .strong(),
-            )
-            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 25)))
-            .rounding(Rounding::same(5.0));
-
-            let list_resp = ui.add_sized([48.0, btn_h], list_btn).on_hover_text("Add to playlist");
-            let popup_id = ui.id().with(("card_pl_popup", &item.video_path));
-            if list_resp.clicked() {
-                clicked_inner = true;
-                ui.memory_mut(|mem| mem.toggle_popup(popup_id));
-            }
-            egui::popup_below_widget(ui, popup_id, &list_resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-                ui.set_min_width(120.0);
-                if cfg.playlists.is_empty() {
-                    ui.label(RichText::new("No playlists yet").size(10.5).color(Color32::GRAY));
-                } else {
-                    for (pl_name, _) in &cfg.playlists {
-                        if ui.button(format!("🎵 {}", pl_name)).clicked() {
-                            events.push(LibraryEvent::AddToPlaylist {
-                                video: item.video_path.clone(),
-                                playlist: pl_name.clone(),
-                            });
-                        }
-                    }
-                }
-            });
-
-            // If viewing a playlist, show remove button
-            if let Some(pl_name) = selected_playlist {
-                let remove_btn = egui::Button::new(
-                    RichText::new("×").color(Color32::from_rgb(248, 113, 113)).size(9.5).strong()
-                )
-                .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 20))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 60)))
-                .rounding(Rounding::same(5.0));
-
-                if ui.add_sized([20.0, btn_h], remove_btn).on_hover_text(format!("Remove from playlist '{}'", pl_name)).clicked() {
-                    clicked_inner = true;
-                    events.push(LibraryEvent::RemoveFromPlaylist {
-                        video: item.video_path.clone(),
-                        playlist: pl_name.to_string(),
-                    });
-                }
-            }
-        });
-    });
-
-    // Right-Click Context Menu
-    card_resp.context_menu(|ui| {
-        ui.set_min_width(160.0);
-        if ui.button("▶ Play Video").clicked() {
-            events.push(LibraryEvent::PlayItem(item.clone()));
-            ui.close_menu();
-        }
-        let fav_label = if is_fav { "★ Remove from Favorites" } else { "☆ Add to Favorites" };
-        if ui.button(fav_label).clicked() {
-            events.push(LibraryEvent::ToggleFavorite(item.video_path.clone()));
-            ui.close_menu();
-        }
-        if ui.button("✨ Generate AI Funscript").clicked() {
-            events.push(LibraryEvent::OpenAiDialog(item.video_path.clone()));
-            ui.close_menu();
-        }
-        if ui.button("📂 Reveal in File Manager").clicked() {
-            events.push(LibraryEvent::RevealInFileManager(item.video_path.clone()));
-            ui.close_menu();
-        }
-        if let Some(pl_name) = selected_playlist {
-            ui.separator();
-            if ui.button(RichText::new(format!("× Remove from \"{}\"", pl_name)).color(Color32::from_rgb(248, 113, 113))).clicked() {
-                events.push(LibraryEvent::RemoveFromPlaylist {
-                    video: item.video_path.clone(),
-                    playlist: pl_name.to_string(),
-                });
-                ui.close_menu();
-            }
-        }
-    });
-
-    if card_resp.clicked() && !clicked_inner {
-        events.push(LibraryEvent::PlayItem(item.clone()));
-    }
-
-    is_this_hovered
-}
-
-// ---------------------------------------------------------------------------
-// 5. List View (Modern Table-Card Rows)
-// ---------------------------------------------------------------------------
-
-fn render_list(
-    ctx: &Context,
-    ui: &mut Ui,
-    state: &mut LibraryViewState,
-    folders: &[FolderItem],
-    items: &[MediaItem],
-    cfg: &AppConfig,
-    thumbnails: &Arc<ThumbnailManager>,
-    selected_playlist: Option<&str>,
-    events: &mut Vec<LibraryEvent>,
-) {
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        if !folders.is_empty() {
-            ui.label(
-                RichText::new(format!("📁 Subfolders ({})", folders.len()))
-                    .strong()
-                    .size(13.0)
-                    .color(Color32::from_rgb(180, 200, 225)),
-            );
-            ui.add_space(4.0);
-            render_folders_list(ui, folders, events);
-            ui.add_space(8.0);
+            self.subheader_stats.set_text(&format!(
+                "{} item(s) • {} scripted • {} • {}",
+                stats.total_items,
+                stats.scripted_items,
+                format_total_duration(stats.total_duration_secs),
+                format_file_size(stats.total_size_bytes),
+            ));
         }
 
         if !items.is_empty() {
-            if !folders.is_empty() {
-                ui.separator();
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!("🎬 Videos ({})", items.len()))
-                        .strong()
-                        .size(13.0)
-                        .color(Color32::from_rgb(180, 200, 225)),
-                );
-                ui.add_space(4.0);
-            }
-
-            let row_h = 66.0_f32;
-            let spacing = 4.0_f32;
-            let row_stride = row_h + spacing;
-            let start_y = ui.cursor().min.y;
-            let clip = ui.clip_rect();
-            let total_items = items.len();
-            let first_idx = (((clip.min.y - start_y) / row_stride).floor().max(0.0) as usize)
-                .saturating_sub(2);
-            let last_idx = ((((clip.max.y - start_y) / row_stride).ceil().max(0.0) as usize) + 2)
-                .min(total_items);
-
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-
-                if first_idx > 0 {
-                    ui.allocate_space(Vec2::new(1.0, first_idx as f32 * row_stride));
-                }
-
-                for (i, item) in items
-                    .iter()
-                    .enumerate()
-                    .skip(first_idx)
-                    .take(last_idx.saturating_sub(first_idx))
-                {
-                thumbnails.ensure_thumbnails(ctx, &item.video_path, item.duration_secs);
-
-                let is_this_hovered = state.hovered_video.as_ref().map(|(p, _)| p == &item.video_path).unwrap_or(false);
-                let bg_color = if is_this_hovered {
-                    COLOR_SURFACE_HOVER
-                } else if i % 2 == 0 {
-                    COLOR_CARD
-                } else {
-                    Color32::from_rgb(16, 22, 34)
-                };
-                let row_stroke = if is_this_hovered {
-                    Stroke::new(1.2_f32, COLOR_CARD_HOVER_BORDER)
-                } else {
-                    Stroke::new(1.0_f32, Color32::from_rgb(28, 38, 56))
-                };
-
-                Frame::none()
-                    .fill(bg_color)
-                    .stroke(row_stroke)
-                    .rounding(Rounding::same(8.0))
-                    .inner_margin(Margin::symmetric(10.0, 7.0))
-                    .show(ui, |ui| {
-                        ui.set_min_height(52.0);
-                        ui.set_max_height(52.0);
-                        ui.horizontal(|ui| {
-                            // 16:9 Thumbnail (92x52)
-                            let img_size = Vec2::new(92.0, 52.0);
-                            let (rect, resp) = ui.allocate_exact_size(img_size, Sense::click());
-                            let is_hovered = resp.hovered();
-
-                            if is_hovered {
-                                thumbnails.ensure_hover_previews(ctx, &item.video_path, item.duration_secs);
-                                if let Some((ref p, _)) = state.hovered_video {
-                                    if p != &item.video_path {
-                                        state.hovered_video = Some((item.video_path.clone(), Instant::now()));
-                                    }
-                                } else {
-                                    state.hovered_video = Some((item.video_path.clone(), Instant::now()));
-                                }
-                            }
-
-                            let hover_elapsed = if is_hovered {
-                                state
-                                    .hovered_video
-                                    .as_ref()
-                                    .filter(|(p, _)| p == &item.video_path)
-                                    .map(|(_, t)| t.elapsed())
-                                    .unwrap_or(std::time::Duration::ZERO)
-                            } else {
-                                std::time::Duration::ZERO
-                            };
-
-                            let tex_uv = if is_hovered && hover_elapsed.as_millis() > 100 {
-                                thumbnails.get_hover_texture_uv(ctx, &item.video_path, hover_elapsed)
-                            } else {
-                                thumbnails
-                                    .get_poster_texture(ctx, &item.video_path)
-                                    .map(|t| (t, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))))
-                            };
-
-                            if let Some((texture, uv_rect)) = tex_uv {
-                                ui.painter().image(
-                                    texture.id(),
-                                    rect,
-                                    uv_rect,
-                                    Color32::WHITE,
-                                );
-                            } else {
-                                ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(22, 28, 42));
-                                if crate::library::is_audio_file(&item.video_path) {
-                                    ui.painter().text(
-                                        rect.center(),
-                                        Align2::CENTER_CENTER,
-                                        "🔊",
-                                        FontId::proportional(16.0),
-                                        Color32::from_rgb(120, 155, 195),
-                                    );
-                                }
-                            }
-
-                            // Duration pill in thumbnail corner
-                            if let Some(dur) = item.duration_secs {
-                                let dur_str = format_time(dur);
-                                let dur_rect = Rect::from_min_max(
-                                    Pos2::new(rect.max.x - 38.0, rect.max.y - 15.0),
-                                    Pos2::new(rect.max.x - 3.0, rect.max.y - 3.0),
-                                );
-                                ui.painter().rect_filled(dur_rect, 3.0, Color32::from_black_alpha(200));
-                                ui.painter().text(
-                                    dur_rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    dur_str,
-                                    FontId::monospace(9.0),
-                                    Color32::WHITE,
-                                );
-                            }
-
-                            // Resume progress bar on thumbnail
-                            if let Some(entry) = cfg.resume_history.get(&item.video_path) {
-                                if entry.duration_secs > 0.0 && entry.position_secs > 0.0 {
-                                    let frac = (entry.position_secs / entry.duration_secs).clamp(0.0, 1.0) as f32;
-                                    let bar_bg = Rect::from_min_max(
-                                        Pos2::new(rect.min.x, rect.max.y - 3.0),
-                                        Pos2::new(rect.max.x, rect.max.y),
-                                    );
-                                    ui.painter().rect_filled(bar_bg, 0.0, Color32::from_black_alpha(160));
-                                    let bar_fg = Rect::from_min_max(
-                                        Pos2::new(rect.min.x, rect.max.y - 3.0),
-                                        Pos2::new(rect.min.x + frac * rect.width(), rect.max.y),
-                                    );
-                                    ui.painter().rect_filled(bar_fg, 0.0, COLOR_CYAN);
-                                }
-                            }
-
-                            // Row Context Menu
-                            resp.context_menu(|ui| {
-                                ui.set_min_width(160.0);
-                                if ui.button("▶ Play Video").clicked() {
-                                    events.push(LibraryEvent::PlayItem(item.clone()));
-                                    ui.close_menu();
-                                }
-                                let is_fav = cfg.favorites.contains(&item.video_path);
-                                let fav_label = if is_fav { "★ Remove from Favorites" } else { "☆ Add to Favorites" };
-                                if ui.button(fav_label).clicked() {
-                                    events.push(LibraryEvent::ToggleFavorite(item.video_path.clone()));
-                                    ui.close_menu();
-                                }
-                                if ui.button("✨ Generate AI Funscript").clicked() {
-                                    events.push(LibraryEvent::OpenAiDialog(item.video_path.clone()));
-                                    ui.close_menu();
-                                }
-                                if ui.button("📂 Reveal in File Manager").clicked() {
-                                    events.push(LibraryEvent::RevealInFileManager(item.video_path.clone()));
-                                    ui.close_menu();
-                                }
-                                if let Some(pl_name) = selected_playlist {
-                                    ui.separator();
-                                    if ui.button(RichText::new(format!("× Remove from \"{}\"", pl_name)).color(Color32::from_rgb(248, 113, 113))).clicked() {
-                                        events.push(LibraryEvent::RemoveFromPlaylist {
-                                            video: item.video_path.clone(),
-                                            playlist: pl_name.to_string(),
-                                        });
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-
-                            if resp.clicked() {
-                                events.push(LibraryEvent::PlayItem(item.clone()));
-                            }
-
-                            ui.add_space(10.0);
-
-                            // Metadata Column
-                            let meta_w = (ui.available_width() - 320.0).max(120.0);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(meta_w, ui.available_height()),
-                                Layout::top_down(Align::LEFT),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(RichText::new(&item.title).size(13.5).strong().color(Color32::WHITE))
-                                            .truncate(),
-                                    )
-                                    .on_hover_text(&item.title);
-
-                                    ui.horizontal(|ui| {
-                                        if let Some(dur) = item.duration_secs {
-                                            ui.label(RichText::new(format_time(dur)).size(11.0).color(COLOR_TEXT_MUTED));
-                                        }
-                                        let size_str = format_file_size(item.file_size_bytes);
-                                        ui.label(RichText::new(size_str).size(11.0).color(Color32::GRAY));
-
-                                        if item.available_funscripts.len() > 1 {
-                                            badge_pill(ui, &format!("⚡ {} Scripts", item.available_funscripts.len()), Color32::from_rgba_unmultiplied(16, 185, 129, 35), COLOR_EMERALD);
-                                        } else if item.primary_funscript.is_some() {
-                                            badge_pill(ui, "⚡ Script", Color32::from_rgba_unmultiplied(16, 185, 129, 35), COLOR_EMERALD);
-                                        }
-                                        if item.edge_funscript.is_some() {
-                                            badge_pill(ui, "Edge", Color32::from_rgba_unmultiplied(245, 158, 11, 35), COLOR_AMBER);
-                                        }
-                                        if item.gush_funscript.is_some() {
-                                            badge_pill(ui, "Gush", Color32::from_rgba_unmultiplied(244, 63, 94, 35), COLOR_ROSE);
-                                        }
-                                        if item.is_hidden {
-                                            badge_pill(ui, "👁 Hidden", Color32::from_rgba_unmultiplied(100, 116, 139, 35), Color32::from_rgb(148, 163, 184));
-                                        }
-                                    });
-                                },
-                            );
-
-                            // Right Actions Column
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
-
-                                let play_btn = egui::Button::new(RichText::new("▶ Play").strong().size(11.5))
-                                    .fill(Color32::from_rgb(2, 132, 199))
-                                    .stroke(Stroke::new(1.0_f32, COLOR_CYAN))
-                                    .rounding(Rounding::same(6.0));
-                                if ui.add(play_btn).clicked() {
-                                    events.push(LibraryEvent::PlayItem(item.clone()));
-                                }
-
-                                let ai_btn = egui::Button::new(RichText::new("✨ AI").color(COLOR_CYAN).size(11.5))
-                                    .fill(Color32::from_rgba_unmultiplied(0, 240, 255, 15))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, 60)))
-                                    .rounding(Rounding::same(6.0));
-                                if ui.add(ai_btn).on_hover_text("Generate beat-synced funscript with AI").clicked() {
-                                    events.push(LibraryEvent::OpenAiDialog(item.video_path.clone()));
-                                }
-
-                                let is_fav = cfg.favorites.contains(&item.video_path);
-                                let fav_icon = if is_fav { "★" } else { "☆" };
-                                let fav_col = if is_fav { Color32::GOLD } else { Color32::GRAY };
-                                if ui.button(RichText::new(fav_icon).color(fav_col).size(13.0)).clicked() {
-                                    events.push(LibraryEvent::ToggleFavorite(item.video_path.clone()));
-                                }
-
-                                let list_btn = egui::Button::new(
-                                    RichText::new("+ List")
-                                        .color(Color32::from_rgb(180, 195, 215))
-                                        .strong()
-                                        .size(11.5),
-                                )
-                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 25)))
-                                .rounding(Rounding::same(6.0));
-
-                                let list_resp = ui.add(list_btn).on_hover_text("Add to playlist");
-                                let popup_id = ui.id().with(("list_row_pl_popup", &item.video_path));
-                                if list_resp.clicked() {
-                                    ui.memory_mut(|mem| mem.toggle_popup(popup_id));
-                                }
-                                egui::popup_below_widget(ui, popup_id, &list_resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-                                    ui.set_min_width(130.0);
-                                    if cfg.playlists.is_empty() {
-                                        ui.label(RichText::new("No playlists yet").size(11.0).color(Color32::GRAY));
-                                    } else {
-                                        for (pl_name, _) in &cfg.playlists {
-                                            if ui.button(format!("🎵 {}", pl_name)).clicked() {
-                                                events.push(LibraryEvent::AddToPlaylist {
-                                                    video: item.video_path.clone(),
-                                                    playlist: pl_name.clone(),
-                                                });
-                                            }
-                                        }
-                                    }
-                                });
-
-                                if let Some(pl_name) = selected_playlist {
-                                    let remove_btn = egui::Button::new(
-                                        RichText::new("×").color(Color32::from_rgb(248, 113, 113)).size(11.0).strong()
-                                    )
-                                    .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 20))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 60)))
-                                    .rounding(Rounding::same(6.0));
-
-                                    if ui.add(remove_btn).on_hover_text(format!("Remove from playlist '{}'", pl_name)).clicked() {
-                                        events.push(LibraryEvent::RemoveFromPlaylist {
-                                            video: item.video_path.clone(),
-                                            playlist: pl_name.to_string(),
-                                        });
-                                    }
-                                }
-                            });
-                        });
+            let play_all_btn = gtk4::Button::builder()
+                .icon_name("media-playback-start-symbolic")
+                .label("Play All")
+                .build();
+            play_all_btn.add_css_class("suggested-action");
+            let first = items[0].clone();
+            let q = items.clone();
+            let weak = Rc::downgrade(self);
+            play_all_btn.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.emit(LibraryEvent::PlayItem {
+                        item: first.clone(),
+                        queue: q.clone(),
+                        resume_pos: None,
                     });
-                    ui.add_space(spacing);
-                }
-
-                if last_idx < total_items {
-                    let rem = total_items - last_idx;
-                    ui.allocate_space(Vec2::new(1.0, rem as f32 * row_stride));
                 }
             });
+            self.subheader_actions.prepend(&play_all_btn);
         }
-    });
-}
 
-// ---------------------------------------------------------------------------
-// 6. Inviting Empty States & Error Banners
-// ---------------------------------------------------------------------------
-
-fn render_error_state(
-    ui: &mut Ui,
-    error_msg: &str,
-    events: &mut Vec<LibraryEvent>,
-) {
-    ui.centered_and_justified(|ui| {
-        Frame::none()
-            .fill(Color32::from_rgb(28, 18, 22))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(180, 40, 60)))
-            .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::symmetric(32.0, 24.0))
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("⚠").size(40.0));
-                    ui.add_space(8.0);
-                    ui.heading(
-                        RichText::new("Could Not Open Directory")
-                            .color(Color32::WHITE)
-                            .size(17.0)
-                            .strong(),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(error_msg)
-                            .color(Color32::from_rgb(255, 160, 170))
-                            .size(12.0),
-                    );
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("⬆ Go Up").clicked() {
-                            events.push(LibraryEvent::NavigateUp);
-                        }
-                        if let Some(user_dirs) = directories::UserDirs::new() {
-                            if ui.button("🏠 Go Home").clicked() {
-                                events.push(LibraryEvent::NavigateTo(user_dirs.home_dir().to_path_buf()));
-                            }
+        // Folders strip when browsing a filesystem directory
+        if matches!(section, LibrarySidebarSection::Folder(_)) && !lib_state.folders.is_empty() {
+            let q_lower = search.trim().to_ascii_lowercase();
+            let folders: Vec<_> = lib_state
+                .folders
+                .iter()
+                .filter(|f| {
+                    (cfg.show_hidden_files || !f.is_hidden)
+                        && (q_lower.is_empty() || f.name.to_ascii_lowercase().contains(&q_lower))
+                })
+                .collect();
+            if !folders.is_empty() {
+                let flow = gtk4::FlowBox::builder()
+                    .selection_mode(gtk4::SelectionMode::None)
+                    .row_spacing(8)
+                    .column_spacing(8)
+                    .homogeneous(false)
+                    .max_children_per_line(8)
+                    .build();
+                for f in folders {
+                    let chip_box = gtk4::Box::builder()
+                        .orientation(gtk4::Orientation::Horizontal)
+                        .spacing(8)
+                        .build();
+                    chip_box.append(&gtk4::Image::from_icon_name("folder-symbolic"));
+                    chip_box.append(&gtk4::Label::new(Some(&f.name)));
+                    let btn = gtk4::Button::builder().child(&chip_box).build();
+                    btn.add_css_class("pill");
+                    let path = f.path.clone();
+                    let weak = Rc::downgrade(self);
+                    btn.connect_clicked(move |_| {
+                        if let Some(this) = weak.upgrade() {
+                            this.set_section(LibrarySidebarSection::Folder(path.clone()));
+                            this.emit(LibraryEvent::NavigateTo(path.clone()));
                         }
                     });
-                });
-            });
-    });
-}
+                    flow.insert(&btn, -1);
+                }
+                self.content_box.append(&flow);
+            }
+        }
 
-fn render_empty_state(
-    ui: &mut Ui,
-    lib_state: &LibraryState,
-    cfg: &AppConfig,
-    search_query: &mut String,
-    filter_only_scripts: &mut bool,
-    filter_only_favorites: &mut bool,
-    selected_playlist: &mut Option<String>,
-    selected_collection: &mut Option<String>,
-    events: &mut Vec<LibraryEvent>,
-) {
-    ui.centered_and_justified(|ui| {
-        Frame::none()
-            .fill(Color32::from_rgb(15, 20, 32))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(28, 38, 56)))
-            .rounding(Rounding::same(14.0))
-            .inner_margin(Margin::symmetric(36.0, 32.0))
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    if !search_query.is_empty() || *filter_only_scripts {
-                        ui.label(RichText::new("🔍").size(42.0));
-                        ui.add_space(8.0);
-                        ui.heading(
-                            RichText::new("No Matching Videos Found")
-                                .color(Color32::WHITE)
-                                .size(18.0)
-                                .strong(),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("No files match your active search or funscript filters.")
-                                .color(COLOR_TEXT_MUTED)
-                                .size(12.5),
-                        );
-                        ui.add_space(14.0);
-                        let reset_btn = egui::Button::new(
-                            RichText::new("Clear Filters").color(COLOR_CYAN).strong().size(12.5),
-                        )
-                        .fill(Color32::from_rgb(20, 30, 48))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 58, 88)))
-                        .rounding(Rounding::same(8.0));
+        if let Some(ref err) = lib_state.error_message {
+            let status = adw::StatusPage::builder()
+                .icon_name("dialog-warning-symbolic")
+                .title("Unable to Read Folder")
+                .description(err)
+                .build();
+            self.content_box.append(&status);
+            return;
+        }
 
-                        if ui.add(reset_btn).clicked() {
-                            search_query.clear();
-                            *filter_only_scripts = false;
-                            events.push(LibraryEvent::SetFilterOnlyScripts(false));
-                        }
-                    } else if *filter_only_favorites {
-                        ui.label(RichText::new("⭐").size(42.0));
-                        ui.add_space(8.0);
-                        ui.heading(
-                            RichText::new("No Favorite Videos Yet")
-                                .color(Color32::WHITE)
-                                .size(18.0)
-                                .strong(),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Click the ⭐ on any video card while browsing to add it to your favorites.")
-                                .color(COLOR_TEXT_MUTED)
-                                .size(12.5),
-                        );
-                        ui.add_space(14.0);
-                        if ui.button("Browse Files").clicked() {
-                            *filter_only_favorites = false;
-                            events.push(LibraryEvent::SetFilterOnlyFavorites(false));
-                        }
-                    } else if selected_playlist.is_some() {
-                        ui.label(RichText::new("🎵").size(42.0));
-                        ui.add_space(8.0);
-                        ui.heading(
-                            RichText::new("Playlist is Empty")
-                                .color(Color32::WHITE)
-                                .size(18.0)
-                                .strong(),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Add videos to this playlist using the '+ List' button on video cards.")
-                                .color(COLOR_TEXT_MUTED)
-                                .size(12.5),
-                        );
-                        ui.add_space(14.0);
-                        if ui.button("Browse Files").clicked() {
-                            *selected_playlist = None;
-                            events.push(LibraryEvent::SelectPlaylist(None));
-                        }
-                    } else if let Some(ref col_name) = *selected_collection {
-                        let col_opt = cfg.get_monitored_collection(col_name);
-                        let has_folders = col_opt.map(|c| !c.folders.is_empty()).unwrap_or(false);
-                        let include_subs = col_opt.map(|c| c.include_subfolders).unwrap_or(true);
+        if items.is_empty() && !lib_state.is_scanning {
+            let status = self.build_empty_state(section, &search);
+            self.content_box.append(&status);
+            return;
+        }
 
-                        ui.label(RichText::new("📂").size(44.0));
-                        ui.add_space(8.0);
-                        if !has_folders {
-                            ui.heading(
-                                RichText::new("No Monitored Folders Yet")
-                                    .color(Color32::WHITE)
-                                    .size(18.0)
-                                    .strong(),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Add one or more folders to automatically list all videos inside them whenever you open this collection.")
-                                    .color(COLOR_TEXT_MUTED)
-                                    .size(12.5),
-                            );
-                            ui.add_space(14.0);
-                            ui.horizontal(|ui| {
-                                let add_btn = egui::Button::new(
-                                    RichText::new("➕ Add Folder to Monitor...")
-                                        .color(Color32::WHITE)
-                                        .strong()
-                                        .size(12.5),
-                                )
-                                .fill(Color32::from_rgb(2, 132, 199))
-                                .stroke(Stroke::new(1.0_f32, COLOR_CYAN))
-                                .rounding(Rounding::same(8.0));
+        let section_playlist = if let LibrarySidebarSection::Playlist(name) = section {
+            Some(name.clone())
+        } else {
+            None
+        };
 
-                                if ui.add(add_btn).clicked() {
-                                    if let Some(folders) = rfd::FileDialog::new().pick_folders() {
-                                        if !folders.is_empty() {
-                                            events.push(LibraryEvent::AddFoldersToCollection {
-                                                collection: col_name.clone(),
-                                                folders,
-                                            });
-                                        }
-                                    }
-                                }
+        if *section == LibrarySidebarSection::Home {
+            let recent_hdr = gtk4::Label::builder()
+                .label("Recently Played")
+                .halign(gtk4::Align::Start)
+                .build();
+            recent_hdr.add_css_class("title-3");
+            self.content_box.append(&recent_hdr);
+        }
 
-                                if lib_state.current_dir.is_dir() {
-                                    let cur_name = lib_state
-                                        .current_dir
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or("Current");
-                                    if ui.button(format!("➕ Add '{cur_name}'")).clicked() {
-                                        events.push(LibraryEvent::AddFoldersToCollection {
-                                            collection: col_name.clone(),
-                                            folders: vec![lib_state.current_dir.clone()],
-                                        });
-                                    }
-                                }
-                            });
-                        } else {
-                            let folder_cnt = col_opt.map(|c| c.folders.len()).unwrap_or(0);
-                            ui.heading(
-                                RichText::new("No Videos Found in Monitored Folders")
-                                    .color(Color32::WHITE)
-                                    .size(18.0)
-                                    .strong(),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Scanned {} monitored {} (subfolders: {}).",
-                                    folder_cnt,
-                                    if folder_cnt == 1 { "folder" } else { "folders" },
-                                    if include_subs { "included" } else { "excluded" }
-                                ))
-                                .color(COLOR_TEXT_MUTED)
-                                .size(12.5),
-                            );
-                            ui.add_space(14.0);
-                            ui.horizontal(|ui| {
-                                if !include_subs && ui.button("📂 Enable Subfolders").clicked() {
-                                    events.push(LibraryEvent::SetCollectionIncludeSubfolders {
-                                        collection: col_name.clone(),
-                                        include_subfolders: true,
-                                    });
-                                }
-                                if ui.button("➕ Add Folder...").clicked() {
-                                    if let Some(folders) = rfd::FileDialog::new().pick_folders() {
-                                        if !folders.is_empty() {
-                                            events.push(LibraryEvent::AddFoldersToCollection {
-                                                collection: col_name.clone(),
-                                                folders,
-                                            });
-                                        }
-                                    }
-                                }
-                                if ui.button("🔄 Refresh").clicked() {
-                                    events.push(LibraryEvent::RefreshCurrentDir);
-                                }
-                            });
-                        }
-                    } else {
-                        ui.label(RichText::new("📂").size(48.0));
-                        ui.add_space(10.0);
-                        ui.heading(
-                            RichText::new("This Folder is Empty")
-                                .color(Color32::WHITE)
-                                .size(19.0)
-                                .strong(),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "No supported video files or subfolders found in '{}'",
-                                lib_state.current_dir.display()
-                            ))
-                            .color(COLOR_TEXT_MUTED)
-                            .size(12.5),
-                        );
-                        ui.add_space(16.0);
+        match cfg.view_mode {
+            ViewMode::Grid => {
+                let grid = gtk4::FlowBox::builder()
+                    .selection_mode(gtk4::SelectionMode::None)
+                    .row_spacing(14)
+                    .column_spacing(14)
+                    .min_children_per_line(2)
+                    .max_children_per_line(6)
+                    .homogeneous(true)
+                    .build();
+                for (idx, item) in items.iter().enumerate() {
+                    self.thumbnails.ensure_thumbnails_prioritized(
+                        &item.video_path,
+                        item.duration_secs,
+                        idx < 24,
+                    );
+                    let resume = cfg.resume_history.get(&item.video_path);
+                    let card = self.build_grid_card(
+                        cfg,
+                        item,
+                        &items,
+                        resume,
+                        section_playlist.as_deref(),
+                        None,
+                    );
+                    grid.insert(&card, -1);
+                }
+                self.content_box.append(&grid);
+            }
+            ViewMode::List => {
+                let list = gtk4::ListBox::builder()
+                    .selection_mode(gtk4::SelectionMode::None)
+                    .build();
+                list.add_css_class("boxed-list");
+                for (idx, item) in items.iter().enumerate() {
+                    self.thumbnails.ensure_thumbnails_prioritized(
+                        &item.video_path,
+                        item.duration_secs,
+                        idx < 24,
+                    );
+                    let row = self.build_list_row(
+                        cfg,
+                        item,
+                        &items,
+                        section_playlist.as_deref(),
+                    );
+                    list.append(&row);
+                }
+                self.content_box.append(&list);
+            }
+        }
+    }
 
-                        ui.horizontal(|ui| {
-                            let up_btn = egui::Button::new(
-                                RichText::new("⬆ Go Up").color(Color32::WHITE).strong().size(12.5),
-                            )
-                            .fill(Color32::from_rgb(2, 132, 199))
-                            .stroke(Stroke::new(1.0_f32, COLOR_CYAN))
-                            .rounding(Rounding::same(8.0));
-
-                            if ui.add(up_btn).clicked() {
-                                events.push(LibraryEvent::NavigateUp);
-                            }
-
-                            if let Some(user_dirs) = directories::UserDirs::new() {
-                                if let Some(vids) = user_dirs.video_dir() {
-                                    if ui.button("🎬 Go to Videos").clicked() {
-                                        events.push(LibraryEvent::NavigateTo(vids.to_path_buf()));
-                                    }
-                                }
-                                if ui.button("🏠 Go Home").clicked() {
-                                    events.push(LibraryEvent::NavigateTo(user_dirs.home_dir().to_path_buf()));
-                                }
-                            }
-
-                            if ui.button("📂 Jump to Folder...").clicked() {
-                                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                    events.push(LibraryEvent::NavigateTo(folder));
-                                }
-                            }
-                        });
+    fn build_empty_state(
+        self: &Rc<Self>,
+        section: &LibrarySidebarSection,
+        search: &str,
+    ) -> adw::StatusPage {
+        if !search.trim().is_empty() {
+            return adw::StatusPage::builder()
+                .icon_name("edit-find-symbolic")
+                .title("No Matching Media")
+                .description(format!("No files match \"{}\"", search.trim()))
+                .build();
+        }
+        match section {
+            LibrarySidebarSection::Home => {
+                let status = adw::StatusPage::builder()
+                    .icon_name("video-x-generic-symbolic")
+                    .title("Welcome to FunSync Player")
+                    .description("Open a video file, drag and drop media here, or browse your folders from the sidebar.")
+                    .build();
+                let open_btn = gtk4::Button::builder()
+                    .label("Open Video File…")
+                    .halign(gtk4::Align::Center)
+                    .build();
+                open_btn.add_css_class("suggested-action");
+                open_btn.add_css_class("pill");
+                let weak = Rc::downgrade(self);
+                open_btn.connect_clicked(move |_| {
+                    if let Some(this) = weak.upgrade() {
+                        this.emit(LibraryEvent::OpenFileDialog);
                     }
                 });
-            });
-    });
-}
-
-// ---------------------------------------------------------------------------
-// 7. Filtering & Sorting Helpers
-// ---------------------------------------------------------------------------
-
-fn get_filtered_folders(
-    lib_state: &LibraryState,
-    query: &str,
-    filter_favs: bool,
-    selected_playlist: &Option<String>,
-    selected_collection: &Option<String>,
-) -> Vec<FolderItem> {
-    if filter_favs || selected_playlist.is_some() || selected_collection.is_some() {
-        return Vec::new();
-    }
-    let q = query.to_lowercase();
-    let mut folders: Vec<FolderItem> = lib_state
-        .folders
-        .iter()
-        .filter(|folder| q.is_empty() || folder.name.to_lowercase().contains(&q))
-        .cloned()
-        .collect();
-    folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    folders
-}
-
-#[allow(clippy::too_many_arguments)]
-fn get_filtered_items_cached(
-    library: &Arc<LibraryManager>,
-    state: &mut LibraryViewState,
-    lib_state: &LibraryState,
-    cfg: &AppConfig,
-    query: &str,
-    filter_scripts: bool,
-    filter_favs: bool,
-    selected_playlist: &Option<String>,
-    selected_collection: &Option<String>,
-) -> Vec<MediaItem> {
-    let mut hasher = DefaultHasher::new();
-    lib_state.revision.hash(&mut hasher);
-    query.hash(&mut hasher);
-    filter_scripts.hash(&mut hasher);
-    filter_favs.hash(&mut hasher);
-    selected_playlist.hash(&mut hasher);
-    selected_collection.hash(&mut hasher);
-    std::mem::discriminant(&cfg.sort_by).hash(&mut hasher);
-    cfg.ai_scripts_dir.hash(&mut hasher);
-    if filter_favs {
-        let mut sorted_favs: Vec<&PathBuf> = cfg.favorites.iter().collect();
-        sorted_favs.sort();
-        sorted_favs.hash(&mut hasher);
-    }
-    if let Some(ref pl) = selected_playlist {
-        cfg.playlists.get(pl).hash(&mut hasher);
-    }
-    let key = hasher.finish();
-
-    if state.cached_filter_key == Some(key) {
-        return state.cached_filtered_items.clone();
+                status.set_child(Some(&open_btn));
+                status
+            }
+            LibrarySidebarSection::Favorites => adw::StatusPage::builder()
+                .icon_name("emblem-favorite-symbolic")
+                .title("No Favorites Yet")
+                .description("Right-click any video card and choose Favorite to pin it here.")
+                .build(),
+            LibrarySidebarSection::Recent => adw::StatusPage::builder()
+                .icon_name("document-open-recent-symbolic")
+                .title("No Recent Videos")
+                .description("Recently played videos will appear here automatically.")
+                .build(),
+            LibrarySidebarSection::Collection(name) => {
+                let status = adw::StatusPage::builder()
+                    .icon_name("folder-videos-symbolic")
+                    .title(format!("\"{name}\" Is Empty"))
+                    .description("Add one or more folders to monitor for synced media.")
+                    .build();
+                let add_btn = gtk4::Button::builder()
+                    .label("Add Folder…")
+                    .halign(gtk4::Align::Center)
+                    .build();
+                add_btn.add_css_class("suggested-action");
+                add_btn.add_css_class("pill");
+                let col_n = name.clone();
+                let weak = Rc::downgrade(self);
+                add_btn.connect_clicked(move |_| {
+                    if let Some(this) = weak.upgrade() {
+                        this.emit(LibraryEvent::AddFolderToCollection(col_n.clone()));
+                    }
+                });
+                status.set_child(Some(&add_btn));
+                status
+            }
+            LibrarySidebarSection::Playlist(name) => adw::StatusPage::builder()
+                .icon_name("view-list-symbolic")
+                .title(format!("Playlist \"{name}\" Is Empty"))
+                .description("Right-click any video card to add items to this playlist.")
+                .build(),
+            LibrarySidebarSection::Folder(_) => adw::StatusPage::builder()
+                .icon_name("folder-open-symbolic")
+                .title("No Media Files Here")
+                .description("This folder contains no supported video or audio files.")
+                .build(),
+        }
     }
 
-    let q = query.to_lowercase();
+    fn build_grid_card(
+        self: &Rc<Self>,
+        cfg: &AppConfig,
+        item: &MediaItem,
+        queue: &[MediaItem],
+        resume: Option<&crate::config::PlaybackResumeEntry>,
+        active_playlist: Option<&str>,
+        fixed_width: Option<i32>,
+    ) -> gtk4::Box {
+        let card = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(6)
+            .valign(gtk4::Align::Start)
+            .hexpand(fixed_width.is_none())
+            .build();
+        card.add_css_class("library-card");
+        card.set_cursor_from_name(Some("pointer"));
+        if let Some(w) = fixed_width {
+            card.set_width_request(w);
+        }
 
-    let base_items: Vec<MediaItem> = if filter_favs {
-        cfg.favorites
-            .iter()
-            .filter_map(|p| library.resolve_media_item_cached(p))
-            .collect()
-    } else if let Some(ref pl) = selected_playlist {
-        cfg.playlists
-            .get(pl)
-            .map(|list| {
-                list.iter()
-                    .filter_map(|p| library.resolve_media_item_cached(p))
-                    .collect()
+        // Enforce a uniform 16:9 Thumbnail Frame regardless of video/poster aspect ratio
+        let thumb_w = fixed_width.unwrap_or(240);
+        let thumb_h = (thumb_w as f64 * 9.0 / 16.0).round() as i32;
+
+        let thumb_aspect = gtk4::AspectFrame::builder()
+            .xalign(0.5)
+            .yalign(0.5)
+            .ratio(16.0 / 9.0)
+            .obey_child(false)
+            .width_request(thumb_w)
+            .height_request(thumb_h)
+            .hexpand(fixed_width.is_none())
+            .vexpand(false)
+            .build();
+
+        let overlay = gtk4::Overlay::new();
+        overlay.add_css_class("thumb-frame");
+        overlay.set_overflow(gtk4::Overflow::Hidden);
+
+        // Keep overlay geometry tied strictly to the AspectFrame allocation so swapping
+        // between arbitrary-aspect posters (320xH) and hover-clip tiles (192x108)
+        // never triggers layout resizes or non-uniform card heights.
+        let frame_spacer = gtk4::Box::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+
+        let picture = gtk4::Picture::builder()
+            .halign(gtk4::Align::Fill)
+            .valign(gtk4::Align::Fill)
+            .content_fit(gtk4::ContentFit::Cover)
+            .can_shrink(true)
+            .can_target(false)
+            .build();
+
+        let placeholder = gtk4::Image::builder()
+            .icon_name(if is_audio_file(&item.video_path) {
+                "audio-x-generic-symbolic"
+            } else {
+                "video-x-generic-symbolic"
             })
-            .unwrap_or_default()
-    } else if selected_collection.is_some() {
-        lib_state.collection_items.clone()
-    } else {
-        lib_state.items.clone()
-    };
+            .pixel_size(40)
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::Center)
+            .build();
+        placeholder.add_css_class("thumb-placeholder-icon");
 
-    let mut filtered: Vec<MediaItem> = base_items
-        .into_iter()
-        .filter(|item| {
-            let matches_q = q.is_empty() || item.title.to_lowercase().contains(&q);
-            let matches_script = !filter_scripts
-                || item.primary_funscript.is_some()
-                || item.edge_funscript.is_some()
-                || item.gush_funscript.is_some();
-            matches_q && matches_script
-        })
-        .collect();
+        let poster_loaded = if let Some(img) = self.thumbnails.get_poster_texture_mem(&item.video_path) {
+            let tex = texture_from_decoded_image(&img);
+            picture.set_paintable(Some(&tex));
+            placeholder.set_visible(false);
+            true
+        } else {
+            false
+        };
 
-    LibraryManager::sort_items(&mut filtered, cfg.sort_by);
-    state.cached_filter_key = Some(key);
-    state.cached_filtered_items = filtered.clone();
-    filtered
-}
+        self.poster_slots.borrow_mut().push(PosterSlot {
+            video_path: item.video_path.clone(),
+            picture: picture.clone(),
+            placeholder: placeholder.clone(),
+            loaded: poster_loaded,
+        });
 
-fn calculate_library_stats(items: &[MediaItem]) -> (usize, f64, usize) {
-    let count = items.len();
-    let mut total_duration = 0.0;
-    let mut synced_count = 0;
-    for item in items {
+        overlay.set_child(Some(&frame_spacer));
+        overlay.add_overlay(&picture);
+        overlay.set_measure_overlay(&picture, false);
+        overlay.set_clip_overlay(&picture, true);
+        overlay.add_overlay(&placeholder);
+        overlay.set_measure_overlay(&placeholder, false);
+
+        // Top-left Script badge
+        if item.primary_funscript.is_some() {
+            let badge = gtk4::Box::builder()
+                .orientation(gtk4::Orientation::Horizontal)
+                .spacing(4)
+                .halign(gtk4::Align::Start)
+                .valign(gtk4::Align::Start)
+                .margin_start(6)
+                .margin_top(6)
+                .build();
+            badge.add_css_class("badge-pill");
+            badge.add_css_class("badge-script");
+            badge.append(&gtk4::Image::from_icon_name("funsync-script-symbolic"));
+            badge.append(&gtk4::Label::new(Some("SYNC")));
+            overlay.add_overlay(&badge);
+            overlay.set_measure_overlay(&badge, false);
+        }
+
+        // Top-right Favorite badge
+        if cfg.favorites.contains(&item.video_path) {
+            let fav = gtk4::Image::builder()
+                .icon_name("emblem-favorite-symbolic")
+                .halign(gtk4::Align::End)
+                .valign(gtk4::Align::Start)
+                .margin_end(6)
+                .margin_top(6)
+                .build();
+            fav.add_css_class("badge-pill");
+            fav.add_css_class("badge-favorite");
+            overlay.add_overlay(&fav);
+            overlay.set_measure_overlay(&fav, false);
+        }
+
+        // Bottom-right Duration pill
         if let Some(dur) = item.duration_secs {
-            total_duration += dur;
+            let dur_lbl = gtk4::Label::builder()
+                .label(format_time(dur))
+                .halign(gtk4::Align::End)
+                .valign(gtk4::Align::End)
+                .margin_end(6)
+                .margin_bottom(8)
+                .build();
+            dur_lbl.add_css_class("badge-pill");
+            dur_lbl.add_css_class("badge-duration");
+            dur_lbl.add_css_class("numeric-tabular");
+            overlay.add_overlay(&dur_lbl);
+            overlay.set_measure_overlay(&dur_lbl, false);
         }
-        if item.primary_funscript.is_some()
-            || item.edge_funscript.is_some()
-            || item.gush_funscript.is_some()
-        {
-            synced_count += 1;
-        }
-    }
-    (count, total_duration, synced_count)
-}
 
-fn format_total_duration(seconds: f64) -> String {
-    let secs = seconds.round() as u64;
-    let hours = secs / 3600;
-    let mins = (secs % 3600) / 60;
-    if hours > 0 {
-        format!("{}h {}m", hours, mins)
-    } else {
-        format!("{}m", mins)
-    }
-}
-
-fn format_file_size(bytes: u64) -> String {
-    let mb = bytes as f64 / (1024.0 * 1024.0);
-    if mb >= 1024.0 {
-        format!("{:.1} GB", mb / 1024.0)
-    } else {
-        format!("{:.0} MB", mb)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_folders_grid_no_overlap() {
-        let ctx = egui::Context::default();
-        let full_output = ctx.run(Default::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.set_width(1000.0);
-                let folders = vec![
-                    FolderItem {
-                        name: "$RECYCLE.BIN".to_string(),
-                        path: PathBuf::from("/test/$RECYCLE.BIN"),
-                        video_count: Some(0),
-                        is_hidden: true,
-                    },
-                    FolderItem {
-                        name: "msdownld.tmp".to_string(),
-                        path: PathBuf::from("/test/msdownld.tmp"),
-                        video_count: Some(0),
-                        is_hidden: false,
-                    },
-                    FolderItem {
-                        name: "Other".to_string(),
-                        path: PathBuf::from("/test/Other"),
-                        video_count: Some(0),
-                        is_hidden: false,
-                    },
-                    FolderItem {
-                        name: "System Volume Information".to_string(),
-                        path: PathBuf::from("/test/System Volume Information"),
-                        video_count: Some(0),
-                        is_hidden: true,
-                    },
-                    FolderItem {
-                        name: "Torrent".to_string(),
-                        path: PathBuf::from("/test/Torrent"),
-                        video_count: Some(271),
-                        is_hidden: false,
-                    },
-                    FolderItem {
-                        name: "WD_BLACK".to_string(),
-                        path: PathBuf::from("/test/WD_BLACK"),
-                        video_count: Some(0),
-                        is_hidden: false,
-                    },
-                ];
-                let mut events = Vec::new();
-                render_folders_grid(ui, &folders, &mut events);
-            });
-        });
-
-        // Find all Rect shapes painted as card backgrounds (rounding 6.0)
-        let mut card_rects = Vec::new();
-        for shape in &full_output.shapes {
-            if let egui::epaint::Shape::Rect(rect_shape) = &shape.shape {
-                if rect_shape.rounding == Rounding::same(6.0)
-                    && (rect_shape.fill == Color32::from_rgb(18, 24, 38)
-                        || rect_shape.fill == Color32::from_rgb(26, 36, 56))
-                {
-                    card_rects.push(rect_shape.rect);
-                }
+        // Bottom Resume progress bar
+        if let Some(res) = resume {
+            if res.duration_secs > 1.0 {
+                let prog = gtk4::ProgressBar::builder()
+                    .fraction((res.position_secs / res.duration_secs).clamp(0.0, 1.0))
+                    .valign(gtk4::Align::End)
+                    .hexpand(true)
+                    .build();
+                overlay.add_overlay(&prog);
+                overlay.set_measure_overlay(&prog, false);
             }
         }
 
-        assert_eq!(card_rects.len(), 6, "Expected 6 folder card rects");
+        thumb_aspect.set_child(Some(&overlay));
+        card.append(&thumb_aspect);
 
-        // Verify row 1 (cards 0..5): every card must have min.x >= previous card's max.x
-        for i in 0..4 {
-            let cur = card_rects[i];
-            let next = card_rects[i + 1];
-            assert!(
-                next.min.x >= cur.max.x + 9.5,
-                "Card {} overlaps Card {}! Card {}: {:?}, Card {}: {:?}",
-                i + 1,
-                i,
-                i,
-                cur,
-                i + 1,
-                next
-            );
+        // Title + Metadata Caption
+        let title_lbl = gtk4::Label::builder()
+            .label(&item.title)
+            .halign(gtk4::Align::Fill)
+            .xalign(0.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .single_line_mode(true)
+            .width_chars(1)
+            .max_width_chars(20)
+            .hexpand(fixed_width.is_none())
+            .build();
+        title_lbl.add_css_class("heading");
+        card.append(&title_lbl);
+
+        let sub_text = if let Some(res) = resume {
+            format!("Resume at {}", format_time(res.position_secs))
+        } else {
+            format_file_size(item.file_size_bytes)
+        };
+        let sub_lbl = gtk4::Label::builder()
+            .label(&sub_text)
+            .halign(gtk4::Align::Fill)
+            .xalign(0.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .single_line_mode(true)
+            .width_chars(1)
+            .max_width_chars(20)
+            .hexpand(fixed_width.is_none())
+            .build();
+        sub_lbl.add_css_class("dim-caption");
+        card.append(&sub_lbl);
+
+        // Live 10-second Video Preview Playback on pointer enter/leave
+        if !is_audio_file(&item.video_path) {
+            let motion = gtk4::EventControllerMotion::new();
+            let hovered = Rc::new(Cell::new(false));
+            let hover_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+            let last_frame = Rc::new(Cell::new(usize::MAX));
+            let clip_started_at: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+            let frame_cache: Rc<RefCell<std::collections::HashMap<usize, gdk::MemoryTexture>>> =
+                Rc::new(RefCell::new(std::collections::HashMap::new()));
+
+            {
+                let hovered = hovered.clone();
+                let hover_timer = hover_timer.clone();
+                let last_frame = last_frame.clone();
+                let clip_started_at = clip_started_at.clone();
+                let frame_cache = frame_cache.clone();
+                let pic_weak = picture.downgrade();
+                let thumbs = self.thumbnails.clone();
+                let video_path = item.video_path.clone();
+                let dur = item.duration_secs;
+                motion.connect_enter(move |_, _, _| {
+                    hovered.set(true);
+                    thumbs.ensure_hover_previews(&video_path, dur);
+                    last_frame.set(usize::MAX);
+                    clip_started_at.set(None);
+                    frame_cache.borrow_mut().clear();
+
+                    let hovered_in = hovered.clone();
+                    let pic_in = pic_weak.clone();
+                    let thumbs_in = thumbs.clone();
+                    let path_in = video_path.clone();
+                    let frame_in = last_frame.clone();
+                    let started_in = clip_started_at.clone();
+                    let cache_in = frame_cache.clone();
+                    let timer_weak = Rc::downgrade(&hover_timer);
+
+                    let id = glib::timeout_add_local(Duration::from_millis(90), move || {
+                        if !hovered_in.get() {
+                            if let Some(t) = timer_weak.upgrade() {
+                                *t.borrow_mut() = None;
+                            }
+                            return glib::ControlFlow::Break;
+                        }
+                        let Some(pic) = pic_in.upgrade() else {
+                            if let Some(t) = timer_weak.upgrade() {
+                                *t.borrow_mut() = None;
+                            }
+                            return glib::ControlFlow::Break;
+                        };
+                        let elapsed = match started_in.get() {
+                            Some(t) => t.elapsed(),
+                            None => Duration::ZERO,
+                        };
+                        if let Some((img, uv, frame_idx)) =
+                            thumbs_in.get_hover_clip_frame_uv_mem(&path_in, elapsed)
+                        {
+                            if started_in.get().is_none() {
+                                started_in.set(Some(Instant::now()));
+                            }
+                            if frame_idx != frame_in.get() {
+                                let tex = cache_in
+                                    .borrow_mut()
+                                    .entry(frame_idx)
+                                    .or_insert_with(|| cropped_texture_from_decoded_image(&img, uv))
+                                    .clone();
+                                pic.set_paintable(Some(&tex));
+                                frame_in.set(frame_idx);
+                            }
+                        }
+                        glib::ControlFlow::Continue
+                    });
+                    if let Some(old) = hover_timer.borrow_mut().replace(id) {
+                        old.remove();
+                    }
+                });
+            }
+
+            {
+                let hovered = hovered.clone();
+                let hover_timer = hover_timer.clone();
+                let clip_started_at = clip_started_at.clone();
+                let frame_cache = frame_cache.clone();
+                let pic_weak = picture.downgrade();
+                let thumbs = self.thumbnails.clone();
+                let video_path = item.video_path.clone();
+                let dur = item.duration_secs;
+                motion.connect_leave(move |_| {
+                    hovered.set(false);
+                    clip_started_at.set(None);
+                    frame_cache.borrow_mut().clear();
+                    if let Some(id) = hover_timer.borrow_mut().take() {
+                        id.remove();
+                    }
+                    if let Some(pic) = pic_weak.upgrade() {
+                        if let Some(img) = thumbs
+                            .get_poster_texture_mem(&video_path)
+                            .or_else(|| thumbs.get_poster_texture(&video_path))
+                        {
+                            let tex = texture_from_decoded_image(&img);
+                            pic.set_paintable(Some(&tex));
+                        } else {
+                            thumbs.ensure_thumbnails(&video_path, dur);
+                        }
+                    }
+                });
+            }
+            overlay.add_controller(motion);
         }
-    }
 
-    #[test]
-    fn test_video_cards_no_overlap() {
-        let ctx = egui::Context::default();
-        let cfg = AppConfig::default();
-        let thumbnails = ThumbnailManager::new();
-        let mut state = LibraryViewState::default();
-        let mut events = Vec::new();
+        // Left-Click Play
+        let item_play = item.clone();
+        let queue_play = queue.to_vec();
+        let resume_pos = resume.map(|r| r.position_secs);
+        let weak = Rc::downgrade(self);
+        let lclick = gtk4::GestureClick::builder().button(1).build();
+        lclick.connect_released(move |_, _, _, _| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(LibraryEvent::PlayItem {
+                    item: item_play.clone(),
+                    queue: queue_play.clone(),
+                    resume_pos,
+                });
+            }
+        });
+        card.add_controller(lclick);
 
-        let items = vec![
-            MediaItem {
-                id: "1".into(),
-                title: "Short".into(),
-                video_path: PathBuf::from("/v1.mp4"),
-                primary_funscript: None,
-                edge_funscript: None,
-                gush_funscript: None,
-                subtitle_path: None,
-                file_size_bytes: 1024,
-                modified_time_ms: 0,
-                duration_secs: Some(60.0),
-                available_funscripts: vec![],
-                axis_scripts: std::collections::HashMap::new(),
-                is_hidden: false,
-            },
-            MediaItem {
-                id: "2".into(),
-                title: "A Very Long Video Title That Truncates".into(),
-                video_path: PathBuf::from("/v2.mp4"),
-                primary_funscript: None,
-                edge_funscript: None,
-                gush_funscript: None,
-                subtitle_path: None,
-                file_size_bytes: 2048,
-                modified_time_ms: 0,
-                duration_secs: Some(120.0),
-                available_funscripts: vec![],
-                axis_scripts: std::collections::HashMap::new(),
-                is_hidden: false,
-            },
-        ];
-
-        let full_output = ctx.run(Default::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.set_width(1000.0);
-                render_grid(
-                    ctx,
-                    ui,
-                    &mut state,
-                    &[],
-                    &items,
-                    &cfg,
-                    &thumbnails,
-                    None,
-                    &mut events,
+        // Right-Click Context Popover
+        let item_ctx = item.clone();
+        let queue_ctx = queue.to_vec();
+        let playlist_ctx = active_playlist.map(|s| s.to_string());
+        let card_weak = card.downgrade();
+        let weak = Rc::downgrade(self);
+        let rclick = gtk4::GestureClick::builder().button(3).build();
+        rclick.connect_released(move |_, _, x, y| {
+            if let (Some(this), Some(w)) = (weak.upgrade(), card_weak.upgrade()) {
+                this.show_media_context_menu(
+                    w.upcast_ref::<gtk4::Widget>(),
+                    x,
+                    y,
+                    &item_ctx,
+                    &queue_ctx,
+                    resume_pos,
+                    playlist_ctx.as_deref(),
                 );
-            });
-        });
-
-        let mut card_rects = Vec::new();
-        for shape in &full_output.shapes {
-            if let egui::epaint::Shape::Rect(rect_shape) = &shape.shape {
-                if rect_shape.rounding == Rounding::same(8.0)
-                    && (rect_shape.fill == COLOR_CARD || rect_shape.fill == COLOR_SURFACE_HOVER)
-                {
-                    card_rects.push(rect_shape.rect);
-                }
             }
-        }
+        });
+        card.add_controller(rclick);
 
-        assert_eq!(card_rects.len(), 2, "Expected 2 video card rects");
-        assert!(
-            card_rects[1].min.x >= card_rects[0].max.x + 11.5,
-            "Video Card 2 overlaps Video Card 1! Card 0: {:?}, Card 1: {:?}",
-            card_rects[0],
-            card_rects[1]
+        card
+    }
+
+    fn build_list_row(
+        self: &Rc<Self>,
+        cfg: &AppConfig,
+        item: &MediaItem,
+        queue: &[MediaItem],
+        active_playlist: Option<&str>,
+    ) -> adw::ActionRow {
+        let dur_str = item
+            .duration_secs
+            .map(format_time)
+            .unwrap_or_else(|| "--:--".to_string());
+        let sub = format!(
+            "{dur_str} • {}{}",
+            format_file_size(item.file_size_bytes),
+            if item.primary_funscript.is_some() {
+                " • Scripted"
+            } else {
+                ""
+            }
         );
-    }
+        let row = adw::ActionRow::builder()
+            .title(gtk4::glib::markup_escape_text(&item.title).as_str())
+            .subtitle(sub)
+            .activatable(true)
+            .build();
+        let icon = gtk4::Image::from_icon_name(if item.primary_funscript.is_some() {
+            "funsync-script-symbolic"
+        } else {
+            "video-x-generic-symbolic"
+        });
+        row.add_prefix(&icon);
 
-    #[test]
-    fn test_monitored_collection_view_renders_without_panic() {
-        let temp_dir = std::env::temp_dir().join("funsync_test_ui_monitored_col");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let vid = temp_dir.join("clip.mp4");
-        std::fs::write(&vid, b"dummy").unwrap();
+        if cfg.favorites.contains(&item.video_path) {
+            row.add_suffix(&gtk4::Image::from_icon_name("emblem-favorite-symbolic"));
+        }
 
-        let library = LibraryManager::new(temp_dir.clone(), false, None);
-        let mut cfg = AppConfig::default();
-        cfg.create_monitored_collection("Inbox".to_string());
-        cfg.add_folder_to_collection("Inbox", temp_dir.clone());
-        library.load_monitored_collection(Some("Inbox"), std::slice::from_ref(&temp_dir), true);
-
-        let config = Arc::new(RwLock::new(cfg));
-        let thumbnails = ThumbnailManager::new();
-        let metrics = LivePlaybackMetrics::default();
-        let mpv_stat = MpvStatus::default();
-        let mut state = LibraryViewState::default();
-        let mut search = String::new();
-        let mut filter_scripts = false;
-        let mut filter_favs = false;
-        let mut selected_pl: Option<String> = None;
-        let mut selected_col: Option<String> = Some("Inbox".to_string());
-
-        let ctx = egui::Context::default();
-        let _ = ctx.run(Default::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.set_width(1100.0);
-                let _events = LibraryView::render(
-                    ctx,
-                    ui,
-                    &mut state,
-                    &library,
-                    &config,
-                    &thumbnails,
-                    &metrics,
-                    &mpv_stat,
-                    &mut search,
-                    &mut filter_scripts,
-                    &mut filter_favs,
-                    &mut selected_pl,
-                    &mut selected_col,
-                );
-            });
+        let item_p = item.clone();
+        let queue_p = queue.to_vec();
+        let resume_pos = cfg
+            .resume_history
+            .get(&item.video_path)
+            .map(|r| r.position_secs);
+        let weak = Rc::downgrade(self);
+        row.connect_activated(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(LibraryEvent::PlayItem {
+                    item: item_p.clone(),
+                    queue: queue_p.clone(),
+                    resume_pos,
+                });
+            }
         });
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let item_c = item.clone();
+        let queue_c = queue.to_vec();
+        let pl_c = active_playlist.map(|s| s.to_string());
+        let row_weak = row.downgrade();
+        let weak = Rc::downgrade(self);
+        let rclick = gtk4::GestureClick::builder().button(3).build();
+        rclick.connect_released(move |_, _, x, y| {
+            if let (Some(this), Some(rw)) = (weak.upgrade(), row_weak.upgrade()) {
+                this.show_media_context_menu(
+                    rw.upcast_ref::<gtk4::Widget>(),
+                    x,
+                    y,
+                    &item_c,
+                    &queue_c,
+                    resume_pos,
+                    pl_c.as_deref(),
+                );
+            }
+        });
+        row.add_controller(rclick);
+
+        row
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_media_context_menu(
+        self: &Rc<Self>,
+        parent: &gtk4::Widget,
+        x: f64,
+        y: f64,
+        item: &MediaItem,
+        queue: &[MediaItem],
+        resume_pos: Option<f64>,
+        active_playlist: Option<&str>,
+    ) {
+        let vbox = make_menu_vbox();
+
+        let play_btn = flat_menu_btn("Play Now");
+        let queue_btn = flat_menu_btn("Play Next in Queue");
+        let is_fav = self.last_favorites_snapshot.borrow().contains(&item.video_path);
+        let fav_btn = flat_menu_btn(if is_fav {
+            "Remove from Favorites"
+        } else {
+            "Add to Favorites"
+        });
+        let ai_btn = flat_menu_btn("Generate AI Funscript…");
+        let reveal_btn = flat_menu_btn("Show in File Manager");
+
+        vbox.append(&play_btn);
+        vbox.append(&queue_btn);
+        vbox.append(&fav_btn);
+        vbox.append(&ai_btn);
+
+        let pl_names = self.last_playlists_snapshot.borrow().clone();
+        let mut pl_buttons: Vec<(String, gtk4::Button)> = Vec::new();
+        if !pl_names.is_empty() {
+            vbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+            let hdr = gtk4::Label::builder()
+                .label("Add to Playlist")
+                .halign(gtk4::Align::Start)
+                .margin_start(8)
+                .build();
+            hdr.add_css_class("dim-caption");
+            vbox.append(&hdr);
+            for pl in pl_names {
+                let btn = flat_menu_btn(&format!("+ {pl}"));
+                vbox.append(&btn);
+                pl_buttons.push((pl, btn));
+            }
+        }
+
+        let remove_pl_btn = active_playlist.map(|pl| {
+            vbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+            let btn = flat_menu_btn(&format!("Remove from \"{pl}\""));
+            btn.add_css_class("destructive-action");
+            vbox.append(&btn);
+            (pl.to_string(), btn)
+        });
+
+        vbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        vbox.append(&reveal_btn);
+
+        let pop = popup_at(parent, x, y, vbox);
+
+        {
+            let p = pop.clone();
+            let w = Rc::downgrade(self);
+            let it = item.clone();
+            let q = queue.to_vec();
+            play_btn.connect_clicked(move |_| {
+                p.popdown();
+                if let Some(this) = w.upgrade() {
+                    this.emit(LibraryEvent::PlayItem {
+                        item: it.clone(),
+                        queue: q.clone(),
+                        resume_pos,
+                    });
+                }
+            });
+        }
+        {
+            let p = pop.clone();
+            let w = Rc::downgrade(self);
+            let it = item.clone();
+            queue_btn.connect_clicked(move |_| {
+                p.popdown();
+                if let Some(this) = w.upgrade() {
+                    this.emit(LibraryEvent::EnqueueNext(it.clone()));
+                }
+            });
+        }
+        {
+            let p = pop.clone();
+            let w = Rc::downgrade(self);
+            let path = item.video_path.clone();
+            fav_btn.connect_clicked(move |_| {
+                p.popdown();
+                if let Some(this) = w.upgrade() {
+                    this.emit(LibraryEvent::ToggleFavorite(path.clone()));
+                }
+            });
+        }
+        {
+            let p = pop.clone();
+            let w = Rc::downgrade(self);
+            let it = item.clone();
+            ai_btn.connect_clicked(move |_| {
+                p.popdown();
+                if let Some(this) = w.upgrade() {
+                    this.emit(LibraryEvent::OpenAiDialogFor(it.clone()));
+                }
+            });
+        }
+        for (pl, btn) in pl_buttons {
+            let p = pop.clone();
+            let w = Rc::downgrade(self);
+            let path = item.video_path.clone();
+            btn.connect_clicked(move |_| {
+                p.popdown();
+                if let Some(this) = w.upgrade() {
+                    this.emit(LibraryEvent::AddToPlaylist(pl.clone(), path.clone()));
+                }
+            });
+        }
+        if let Some((pl, btn)) = remove_pl_btn {
+            let p = pop.clone();
+            let w = Rc::downgrade(self);
+            let path = item.video_path.clone();
+            btn.connect_clicked(move |_| {
+                p.popdown();
+                if let Some(this) = w.upgrade() {
+                    this.emit(LibraryEvent::RemoveFromPlaylist(pl.clone(), path.clone()));
+                }
+            });
+        }
+        {
+            let path = item.video_path.clone();
+            let w = Rc::downgrade(self);
+            reveal_btn.connect_clicked(move |_| {
+                pop.popdown();
+                if let Some(this) = w.upgrade() {
+                    this.emit(LibraryEvent::RevealInFileManager(path.clone()));
+                }
+            });
+        }
+    }
+}
+
+type SidebarContextFn = Box<dyn Fn(&gtk4::Widget, f64, f64)>;
+
+fn make_menu_vbox() -> gtk4::Box {
+    gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(2)
+        .margin_start(6)
+        .margin_end(6)
+        .margin_top(6)
+        .margin_bottom(6)
+        .build()
+}
+
+fn flat_menu_btn(label: &str) -> gtk4::Button {
+    let lbl = gtk4::Label::builder()
+        .label(label)
+        .halign(gtk4::Align::Start)
+        .build();
+    let btn = gtk4::Button::builder().child(&lbl).build();
+    btn.add_css_class("flat");
+    btn
+}
+
+fn popup_at(parent: &gtk4::Widget, x: f64, y: f64, child: gtk4::Box) -> gtk4::Popover {
+    let pop = gtk4::Popover::builder()
+        .child(&child)
+        .has_arrow(false)
+        .build();
+    pop.set_parent(parent);
+    pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    pop.connect_closed(|p| {
+        p.unparent();
+    });
+    pop.popup();
+    pop
 }

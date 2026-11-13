@@ -1,1239 +1,1467 @@
-use crate::config::{AspectRatioMode, PlaybackRepeatMode};
-use crate::embedded_player::EmbeddedPlayer;
-use crate::intiface::{ConnectionStatus, IntifaceState};
-use crate::mpv_controller::MpvStatus;
+use crate::config::{AppConfig, AspectRatioMode};
+use crate::embedded_player::{EmbeddedPlayer, MediaTrack, PlayerSnapshot};
+use crate::intiface::IntifaceState;
 use crate::sync_worker::LivePlaybackMetrics;
 use crate::thumbnails::ThumbnailManager;
+use crate::ui::calibration_drawer::{CalibrationInspector, RightDrawerTab};
+use crate::ui::debug_console::{log, LogLevel, LogSubsystem};
 use crate::ui::osd::OsdController;
-use crate::ui::theme::{COLOR_AMBER, COLOR_CYAN, COLOR_ROSE};
-use crate::ui::timeline::{format_time, TimelineWidget};
-use egui::{Color32, Context, Pos2, Rect, RichText, Rounding, Stroke, Ui, Vec2};
-use std::path::PathBuf;
+use crate::ui::timeline::{format_time, TimelineAction, TimelineWidget};
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::prelude::*;
+use libadwaita as adw;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
 
-/// Texture UV coordinates for libmpv OpenGL FBO rendering into egui.
-/// Vertically inverted to align OpenGL bottom-left origin with egui top-left origin.
-const VIDEO_TEXTURE_UV: Rect = Rect::from_min_max(egui::pos2(0.0, 1.0), egui::pos2(1.0, 0.0));
+thread_local! {
+    static WAKE_GL_AREA: RefCell<Option<glib::WeakRef<gtk4::GLArea>>> = const { RefCell::new(None) };
+}
 
+/// Actions emitted by [`PlayerView`] to the central window controller.
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
-    ReturnToLibrary,
+    BackToLibrary,
     TogglePause,
-    CanvasSingleClick,
-    SeekAbsolute(f64),
+    PrevTrack,
+    NextTrack,
+    SeekRelative(f64),
+    ScrubStarted(f64),
+    ScrubMoved(f64),
+    ScrubEnded(f64),
+    ScrubCancelled,
     SetVolume(f64),
-    AdjustVolume(f64),
-    ToggleFullscreen,
-    PlayNext,
-    PlayPrev,
-    ToggleShuffle,
-    CycleRepeatMode,
-    SetSpeed(f64),
-    ToggleToysDrawer,
-    ToggleShadersDrawer,
-    OpenAiDialog(PathBuf),
-    TogglePanic,
-    SwitchScript(PathBuf),
-    SetScrubbing(bool),
     ToggleMute,
+    SetSpeed(f64),
+    ToggleFullscreen,
     CycleAspectRatio,
-    ToggleQueueDrawer,
-    SetLoopA(f64),
-    SetLoopB(f64),
-    ClearLoop,
-    SetAudioTrack(i64),
-    AdjustAudioDelay(f64),
-    SetSubtitleTrack(i64),
-    AdjustSubtitleDelay(f64),
-    PickExternalSubtitle,
-    PickExternalFunscript,
+    SetAspectRatio(AspectRatioMode),
+    SelectAudioTrack(i64),
+    SelectSubtitleTrack(i64),
+    DisableSubtitles,
+    SetAudioDelay(f64),
+    SetSubtitleDelay(f64),
+    LoadExternalSubtitle,
     FrameStepForward,
     FrameStepBack,
     TakeScreenshot,
+    CycleRepeatMode,
+    ToggleShuffle,
+    OpenAiDialog,
+    OpenCommandPalette,
     OpenSettings,
+    TogglePanic,
 }
 
-fn render_audio_menu_contents(
-    ui: &mut Ui,
-    player: &EmbeddedPlayer,
-    events: &mut Vec<PlayerEvent>,
-    close_on_pick: bool,
-) {
-    let audio_tracks = player.get_audio_tracks();
-    if audio_tracks.is_empty() {
-        ui.label(RichText::new("No selectable audio streams").size(11.0).color(Color32::GRAY));
-    } else {
-        for track in audio_tracks {
-            if ui.selectable_label(track.is_selected, track.display_name()).clicked() {
-                events.push(PlayerEvent::SetAudioTrack(track.id));
-                if close_on_pick {
-                    ui.close_menu();
-                }
-            }
-        }
-    }
-    ui.separator();
-    let cur_audio_delay = player.get_audio_delay();
-    ui.label(
-        RichText::new(format!("Audio Delay: {:+.2}s", cur_audio_delay))
-            .size(11.0)
-            .color(Color32::from_rgb(148, 163, 184)),
-    );
-    ui.horizontal(|ui| {
-        if ui.small_button("-100ms").clicked() {
-            events.push(PlayerEvent::AdjustAudioDelay(-0.100));
-        }
-        if ui.small_button("+100ms").clicked() {
-            events.push(PlayerEvent::AdjustAudioDelay(0.100));
-        }
-        if cur_audio_delay.abs() > 0.001 && ui.small_button("Reset").clicked() {
-            events.push(PlayerEvent::AdjustAudioDelay(-cur_audio_delay));
-        }
-    });
-}
+type PlayerCallback = Rc<RefCell<Option<Box<dyn Fn(PlayerEvent)>>>>;
+type TracksSignature = (Vec<(i64, String, bool)>, f64, f64, AspectRatioMode);
 
-fn render_subtitle_menu_contents(
-    ui: &mut Ui,
-    player: &EmbeddedPlayer,
-    events: &mut Vec<PlayerEvent>,
-    close_on_pick: bool,
-) {
-    let sub_tracks = player.get_subtitle_tracks();
-    let has_selected_sub = sub_tracks.iter().any(|t| t.is_selected);
-    if ui.selectable_label(!has_selected_sub, "Disable Subtitles").clicked() {
-        events.push(PlayerEvent::SetSubtitleTrack(0));
-        if close_on_pick {
-            ui.close_menu();
-        }
-    }
-    if !sub_tracks.is_empty() {
-        ui.separator();
-        for track in sub_tracks {
-            if ui.selectable_label(track.is_selected, track.display_name()).clicked() {
-                events.push(PlayerEvent::SetSubtitleTrack(track.id));
-                if close_on_pick {
-                    ui.close_menu();
-                }
-            }
-        }
-    }
-    ui.separator();
-    if ui.button("📂 Load Subtitle...").clicked() {
-        events.push(PlayerEvent::PickExternalSubtitle);
-        if close_on_pick {
-            ui.close_menu();
-        }
-    }
-    ui.separator();
-    let cur_sub_delay = player.get_subtitle_delay();
-    ui.label(
-        RichText::new(format!("Sub Delay: {:+.2}s", cur_sub_delay))
-            .size(11.0)
-            .color(Color32::from_rgb(148, 163, 184)),
-    );
-    ui.horizontal(|ui| {
-        if ui.small_button("-100ms").clicked() {
-            events.push(PlayerEvent::AdjustSubtitleDelay(-0.100));
-        }
-        if ui.small_button("+100ms").clicked() {
-            events.push(PlayerEvent::AdjustSubtitleDelay(0.100));
-        }
-        if cur_sub_delay.abs() > 0.001 && ui.small_button("Reset").clicked() {
-            events.push(PlayerEvent::AdjustSubtitleDelay(-cur_sub_delay));
-        }
-    });
-}
+/// Minimal Floating OSD + Full-Bleed Cinema Stage + Slide-Over Inspector (`AdwOverlaySplitView`).
+pub struct PlayerView {
+    split_view: adw::OverlaySplitView,
+    gl_area: gtk4::GLArea,
+    buffering_spinner: adw::Spinner,
+    hud_revealer: gtk4::Revealer,
+    hud_label: gtk4::Label,
 
-pub struct PlayerView;
+    // Top Auto-Hiding Bar
+    top_revealer: gtk4::Revealer,
+    top_motion: gtk4::EventControllerMotion,
+    title_label: gtk4::Label,
+    script_pill: gtk4::Box,
+    intiface_dot: gtk4::Label,
+    panic_chip_btn: gtk4::Button,
 
-/// Sleek top-bar dropdown menu button matching the standard 26px pill button aesthetic.
-fn top_bar_dropdown_button(
-    ui: &mut Ui,
-    id_salt: &str,
-    label: &str,
-    tooltip: &str,
-    menu_contents: impl FnOnce(&mut Ui),
-) -> egui::Response {
-    let popup_id = ui.make_persistent_id(id_salt);
-    let is_open = ui.memory(|mem| mem.is_popup_open(popup_id));
-    let color = if is_open { Color32::from_rgb(0, 240, 255) } else { Color32::from_rgb(180, 195, 215) };
-    let bg = if is_open { Color32::from_rgba_unmultiplied(0, 240, 255, 30) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 12) };
-    let stroke = Stroke::new(1.0_f32, if is_open { Color32::from_rgb(0, 240, 255) } else { Color32::from_white_alpha(25) });
+    // Bottom Auto-Hiding OSD Capsule
+    bottom_revealer: gtk4::Revealer,
+    bottom_motion: gtk4::EventControllerMotion,
+    timeline: Rc<TimelineWidget>,
+    play_btn: gtk4::Button,
+    time_label: gtk4::Label,
+    mute_btn: gtk4::Button,
+    volume_scale: gtk4::Scale,
+    speed_btn: gtk4::MenuButton,
+    tracks_btn: gtk4::MenuButton,
+    fullscreen_btn: gtk4::Button,
 
-    let btn = egui::Button::new(
-        RichText::new(format!("{} 🔻", label)).color(color).size(11.0).strong()
-    )
-    .fill(bg)
-    .stroke(stroke)
-    .rounding(Rounding::same(8.0));
+    // Inside Playback & Tracks Popover
+    audio_tracks_box: gtk4::Box,
+    sub_tracks_box: gtk4::Box,
+    audio_delay_label: gtk4::Label,
+    sub_delay_label: gtk4::Label,
+    repeat_item_btn: gtk4::Button,
+    shuffle_item_btn: gtk4::ToggleButton,
 
-    let resp = ui.add_sized([0.0, 26.0], btn).on_hover_text(tooltip);
-    if resp.clicked() {
-        ui.memory_mut(|mem| mem.toggle_popup(popup_id));
-    }
-    egui::popup::popup_below_widget(ui, popup_id, &resp, egui::popup::PopupCloseBehavior::CloseOnClick, |ui| {
-        ui.set_min_width(180.0);
-        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-            menu_contents(ui);
-        });
-    });
-    resp
+    inspector: Rc<CalibrationInspector>,
+    osd: RefCell<OsdController>,
+    context_menu_open: Rc<Cell<bool>>,
+    sync_guard: Rc<Cell<bool>>,
+    on_event: PlayerCallback,
+
+    current_pos_secs: Cell<f64>,
+    current_dur_secs: Cell<f64>,
+    last_tracks_sig: RefCell<TracksSignature>,
+    last_cursor_hidden: Cell<bool>,
+    last_title: RefCell<String>,
+    last_script_sig: RefCell<(bool, Option<String>)>,
+    last_panic: Cell<Option<bool>>,
+    last_intiface_sig: Cell<Option<(bool, usize)>>,
+    last_paused: Cell<Option<bool>>,
+    last_time_text: RefCell<String>,
+    last_mute_icon: Cell<&'static str>,
+    last_speed_text: RefCell<String>,
+    last_fullscreen: Cell<Option<bool>>,
+    last_repeat_text: Cell<&'static str>,
+    last_buffering: Cell<Option<bool>>,
 }
 
 impl PlayerView {
-    #[allow(clippy::too_many_arguments)]
-    pub fn render(
-        ctx: &Context,
-        ui: &mut Ui,
-        cur_secs: f64,
-        dur_secs: f64,
-        volume: f64,
-        last_volume_hud: Option<(Instant, f64)>,
-        watermark_hud: Option<(Instant, bool)>,
-        is_fullscreen: bool,
-        aspect_mode: AspectRatioMode,
-        embedded_player: &mut Option<EmbeddedPlayer>,
-        gl: Option<&glow::Context>,
-        metrics: &LivePlaybackMetrics,
-        mpv_stat: &MpvStatus,
-        intiface_stat: &IntifaceState,
-        is_panic: bool,
-        shuffle_mode: bool,
-        repeat_mode: PlaybackRepeatMode,
-        calibration_drawer_open: bool,
-        osd: &mut OsdController,
-        thumbnails: &Arc<ThumbnailManager>,
-        ai_generating_video: Option<&PathBuf>,
-    ) -> Vec<PlayerEvent> {
-        let mut events = Vec::new();
+    pub fn new(
+        initial_cfg: &AppConfig,
+        embedded_player: Rc<RefCell<Option<EmbeddedPlayer>>>,
+        thumbnails: Arc<ThumbnailManager>,
+        inspector: Rc<CalibrationInspector>,
+    ) -> Rc<Self> {
+        let sync_guard = Rc::new(Cell::new(false));
+        let on_event: PlayerCallback = Rc::new(RefCell::new(None));
+        let fbo_size = Rc::new(Cell::new((1280, 720)));
+        let has_resized = Rc::new(Cell::new(false));
+        let context_menu_open = Rc::new(Cell::new(false));
 
-        let screen_rect = ui.available_rect_before_wrap();
+        // ===== FULL-BLEED OPENGL STAGE =====
+        let stage_overlay = gtk4::Overlay::new();
+        stage_overlay.add_css_class("video-stage");
+        stage_overlay.set_hexpand(true);
+        stage_overlay.set_vexpand(true);
 
-        // 1. Edge-to-edge obsidian letterbox background
-        ui.painter().rect_filled(screen_rect, 0.0, Color32::from_rgb(8, 11, 18));
+        let gl_area = gtk4::GLArea::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .auto_render(true)
+            .build();
+        gl_area.set_allowed_apis(gdk::GLAPI::GL | gdk::GLAPI::GLES);
 
-        // 2. Aspect-ratio preserved video frame geometry with selectable modes
-        let aspect = match aspect_mode {
-            AspectRatioMode::Auto => {
-                if let Some(player) = embedded_player.as_ref() {
-                    player.video_aspect_ratio()
-                } else {
-                    16.0 / 9.0
+        WAKE_GL_AREA.with(|cell| {
+            *cell.borrow_mut() = Some(gl_area.downgrade());
+        });
+
+        {
+            let emp = embedded_player.clone();
+            let sz = fbo_size.clone();
+            let resized = has_resized.clone();
+            gl_area.connect_realize(move |area| {
+                area.make_current();
+                if let Some(err) = area.error() {
+                    let msg = format!("GtkGLArea realize error: {err}");
+                    eprintln!("{msg}");
+                    log(LogSubsystem::Mpv, LogLevel::Error, msg);
+                    return;
                 }
-            }
-            AspectRatioMode::Ratio16x9 => 16.0 / 9.0,
-            AspectRatioMode::Ratio4x3 => 4.0 / 3.0,
-            AspectRatioMode::Ratio21x9 => 21.0 / 9.0,
-            AspectRatioMode::FillCrop => {
-                if let Some(player) = embedded_player.as_ref() {
-                    player.video_aspect_ratio()
-                } else {
-                    16.0 / 9.0
+                if !resized.get() && area.width() > 0 && area.height() > 0 {
+                    let scale = area.scale_factor().max(1);
+                    sz.set((
+                        (area.width() * scale).max(1),
+                        (area.height() * scale).max(1),
+                    ));
                 }
-            }
-        };
 
-        let video_rect = if aspect_mode == AspectRatioMode::FillCrop {
-            let screen_aspect = screen_rect.width() / screen_rect.height().max(1.0);
-            let (vid_w, vid_h) = if aspect > screen_aspect {
-                (screen_rect.height() * aspect, screen_rect.height())
-            } else {
-                (screen_rect.width(), screen_rect.width() / aspect)
-            };
-            Rect::from_center_size(screen_rect.center(), Vec2::new(vid_w, vid_h))
+                if let Some(ref mut player) = *emp.borrow_mut() {
+                    if let Err(e) = player.init_gl() {
+                        let msg = format!("Failed to initialize libmpv OpenGL context: {e}");
+                        eprintln!("{msg}");
+                        log(LogSubsystem::Mpv, LogLevel::Error, msg);
+                        return;
+                    }
+                    let queued = Arc::new(AtomicBool::new(false));
+                    player.set_wakeup_callback(move || {
+                        if !queued.swap(true, Ordering::AcqRel) {
+                            let q_in = queued.clone();
+                            glib::MainContext::default().invoke(move || {
+                                q_in.store(false, Ordering::Release);
+                                WAKE_GL_AREA.with(|cell| {
+                                    if let Some(w) = &*cell.borrow() {
+                                        if let Some(gl_w) = w.upgrade() {
+                                            gl_w.queue_render();
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                    });
+                    area.queue_render();
+                }
+            });
+        }
+
+        {
+            let sz = fbo_size.clone();
+            let resized = has_resized.clone();
+            gl_area.connect_resize(move |_, w, h| {
+                resized.set(true);
+                sz.set((w.max(1), h.max(1)));
+            });
+        }
+
+        {
+            let emp = embedded_player.clone();
+            let sz = fbo_size.clone();
+            let resized = has_resized.clone();
+            let logged_render_err = Cell::new(false);
+            gl_area.connect_render(move |area, _gl_ctx| {
+                if let Ok(mut guard) = emp.try_borrow_mut() {
+                    if let Some(ref mut player) = *guard {
+                        let (w, h) = if resized.get() {
+                            sz.get()
+                        } else {
+                            let scale = area.scale_factor().max(1);
+                            ((area.width() * scale).max(1), (area.height() * scale).max(1))
+                        };
+                        if let Err(e) = player.render_into_current_fbo(w, h) {
+                            if !logged_render_err.replace(true) {
+                                let msg = format!("libmpv OpenGL render failed: {e}");
+                                eprintln!("{msg}");
+                                log(LogSubsystem::Mpv, LogLevel::Error, msg);
+                            }
+                        } else {
+                            logged_render_err.set(false);
+                        }
+                    }
+                }
+                glib::Propagation::Stop
+            });
+        }
+
+        {
+            let emp = embedded_player.clone();
+            gl_area.connect_unrealize(move |area| {
+                area.make_current();
+                if let Some(ref mut player) = *emp.borrow_mut() {
+                    player.deinit_gl();
+                }
+            });
+        }
+
+        stage_overlay.set_child(Some(&gl_area));
+
+        // Center Buffering Spinner
+        let buffering_spinner = adw::Spinner::builder()
+            .width_request(44)
+            .height_request(44)
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::Center)
+            .visible(false)
+            .can_target(false)
+            .build();
+        stage_overlay.add_overlay(&buffering_spinner);
+
+        // Top-Center Transient HUD Pill
+        let hud_label = gtk4::Label::builder().label("").build();
+        hud_label.add_css_class("osd-hud-pill");
+        hud_label.add_css_class("numeric-tabular");
+        let hud_revealer = gtk4::Revealer::builder()
+            .child(&hud_label)
+            .transition_type(gtk4::RevealerTransitionType::Crossfade)
+            .transition_duration(150)
+            .reveal_child(false)
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::Start)
+            .margin_top(68)
+            .can_target(false)
+            .build();
+        stage_overlay.add_overlay(&hud_revealer);
+
+        // ===== TOP FLOATING TRANSLUCENT BAR =====
+        let top_bar = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(10)
+            .hexpand(true)
+            .build();
+        top_bar.add_css_class("osd-top-bar");
+
+        let back_btn = gtk4::Button::builder()
+            .icon_name("go-previous-symbolic")
+            .tooltip_text("Back to Library (Esc)")
+            .build();
+        back_btn.add_css_class("circular");
+        back_btn.add_css_class("flat");
+
+        let title_label = gtk4::Label::builder()
+            .label("No Media Loaded")
+            .halign(gtk4::Align::Start)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .hexpand(false)
+            .build();
+        title_label.add_css_class("title-4");
+
+        let script_pill = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(4)
+            .valign(gtk4::Align::Center)
+            .visible(false)
+            .build();
+        script_pill.add_css_class("badge-pill");
+        script_pill.add_css_class("badge-script");
+        script_pill.append(&gtk4::Image::from_icon_name("funsync-script-symbolic"));
+        script_pill.append(&gtk4::Label::new(Some("SYNC")));
+
+        let spacer = gtk4::Box::builder().hexpand(true).build();
+
+        let panic_chip_btn = gtk4::Button::builder()
+            .icon_name("funsync-panic-symbolic")
+            .label("PANIC ACTIVE")
+            .tooltip_text("Click or Shift+Esc / X to resume")
+            .visible(false)
+            .build();
+        panic_chip_btn.add_css_class("panic-active-button");
+
+        let intiface_dot = gtk4::Label::builder()
+            .label("• Offline")
+            .valign(gtk4::Align::Center)
+            .margin_end(4)
+            .build();
+        intiface_dot.add_css_class("dim-caption");
+
+        let haptics_btn = gtk4::Button::builder()
+            .icon_name("funsync-haptic-symbolic")
+            .tooltip_text("Haptics Inspector")
+            .build();
+        haptics_btn.add_css_class("flat");
+        haptics_btn.add_css_class("circular");
+
+        let picture_btn = gtk4::Button::builder()
+            .icon_name("preferences-color-symbolic")
+            .tooltip_text("Picture & Shaders")
+            .build();
+        picture_btn.add_css_class("flat");
+        picture_btn.add_css_class("circular");
+
+        let queue_btn = gtk4::Button::builder()
+            .icon_name("view-list-symbolic")
+            .tooltip_text("Playlist Queue (Q)")
+            .build();
+        queue_btn.add_css_class("flat");
+        queue_btn.add_css_class("circular");
+
+        let ai_btn = gtk4::Button::builder()
+            .icon_name("funsync-ai-symbolic")
+            .tooltip_text("AI Funscript Generator")
+            .build();
+        ai_btn.add_css_class("flat");
+        ai_btn.add_css_class("circular");
+
+        let palette_btn = gtk4::Button::builder()
+            .icon_name("edit-find-symbolic")
+            .tooltip_text("Command Palette (Ctrl+K)")
+            .build();
+        palette_btn.add_css_class("flat");
+        palette_btn.add_css_class("circular");
+
+        let settings_btn = gtk4::Button::builder()
+            .icon_name("preferences-system-symbolic")
+            .tooltip_text("Preferences (Ctrl+,)")
+            .build();
+        settings_btn.add_css_class("flat");
+        settings_btn.add_css_class("circular");
+
+        top_bar.append(&back_btn);
+        top_bar.append(&title_label);
+        top_bar.append(&script_pill);
+        top_bar.append(&spacer);
+        top_bar.append(&panic_chip_btn);
+        top_bar.append(&intiface_dot);
+        top_bar.append(&haptics_btn);
+        top_bar.append(&picture_btn);
+        top_bar.append(&queue_btn);
+        top_bar.append(&ai_btn);
+        top_bar.append(&palette_btn);
+        top_bar.append(&settings_btn);
+
+        let top_revealer = gtk4::Revealer::builder()
+            .child(&top_bar)
+            .transition_type(gtk4::RevealerTransitionType::Crossfade)
+            .transition_duration(200)
+            .reveal_child(true)
+            .valign(gtk4::Align::Start)
+            .hexpand(true)
+            .build();
+        let top_motion = gtk4::EventControllerMotion::new();
+        top_bar.add_controller(top_motion.clone());
+        stage_overlay.add_overlay(&top_revealer);
+
+        // ===== BOTTOM FLOATING OSD CAPSULE =====
+        let capsule = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(8)
+            .hexpand(true)
+            .build();
+        capsule.add_css_class("osd-capsule");
+
+        let timeline = TimelineWidget::new(thumbnails);
+        capsule.append(timeline.widget());
+
+        let controls_row = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(8)
+            .build();
+
+        let prev_btn = gtk4::Button::builder()
+            .icon_name("media-skip-backward-symbolic")
+            .tooltip_text("Previous Track (P / Mouse Back)")
+            .build();
+        prev_btn.add_css_class("flat");
+        prev_btn.add_css_class("circular");
+
+        let play_btn = gtk4::Button::builder()
+            .icon_name("media-playback-start-symbolic")
+            .tooltip_text("Play / Pause (Space)")
+            .build();
+        play_btn.add_css_class("circular");
+        play_btn.add_css_class("suggested-action");
+
+        let next_btn = gtk4::Button::builder()
+            .icon_name("media-skip-forward-symbolic")
+            .tooltip_text("Next Track (N / Mouse Forward)")
+            .build();
+        next_btn.add_css_class("flat");
+        next_btn.add_css_class("circular");
+
+        let time_label = gtk4::Label::builder()
+            .label("0:00 / 0:00")
+            .margin_start(6)
+            .build();
+        time_label.add_css_class("numeric-tabular");
+        time_label.add_css_class("caption-heading");
+
+        let bottom_spacer = gtk4::Box::builder().hexpand(true).build();
+
+        let mute_btn = gtk4::Button::builder()
+            .icon_name("audio-volume-high-symbolic")
+            .tooltip_text("Mute (M)")
+            .build();
+        mute_btn.add_css_class("flat");
+        mute_btn.add_css_class("circular");
+
+        let volume_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 100.0, 2.0);
+        volume_scale.set_value(initial_cfg.volume);
+        volume_scale.set_width_request(92);
+        volume_scale.set_draw_value(false);
+        volume_scale.set_tooltip_text(Some("Volume"));
+
+        // Speed Popover MenuButton
+        let speed_btn = gtk4::MenuButton::builder()
+            .label("1.0×")
+            .tooltip_text("Playback Speed")
+            .build();
+        speed_btn.add_css_class("flat");
+        speed_btn.add_css_class("numeric-tabular");
+
+        // Unified Playback & Tracks Popover MenuButton
+        let tracks_btn = gtk4::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("Playback, Audio, Subtitles & Tools")
+            .build();
+        tracks_btn.add_css_class("flat");
+        tracks_btn.add_css_class("circular");
+
+        let fullscreen_btn = gtk4::Button::builder()
+            .icon_name("view-fullscreen-symbolic")
+            .tooltip_text("Toggle Fullscreen (F)")
+            .build();
+        fullscreen_btn.add_css_class("flat");
+        fullscreen_btn.add_css_class("circular");
+
+        let inspector_toggle_btn = gtk4::Button::builder()
+            .icon_name("sidebar-show-right-symbolic")
+            .tooltip_text("Toggle Haptics / Picture / Queue Inspector")
+            .build();
+        inspector_toggle_btn.add_css_class("flat");
+        inspector_toggle_btn.add_css_class("circular");
+
+        controls_row.append(&prev_btn);
+        controls_row.append(&play_btn);
+        controls_row.append(&next_btn);
+        controls_row.append(&time_label);
+        controls_row.append(&bottom_spacer);
+        controls_row.append(&mute_btn);
+        controls_row.append(&volume_scale);
+        controls_row.append(&speed_btn);
+        controls_row.append(&tracks_btn);
+        controls_row.append(&fullscreen_btn);
+        controls_row.append(&inspector_toggle_btn);
+        capsule.append(&controls_row);
+
+        let bottom_revealer = gtk4::Revealer::builder()
+            .child(&capsule)
+            .transition_type(gtk4::RevealerTransitionType::Crossfade)
+            .transition_duration(200)
+            .reveal_child(true)
+            .valign(gtk4::Align::End)
+            .halign(gtk4::Align::Fill)
+            .margin_start(22)
+            .margin_end(22)
+            .margin_bottom(18)
+            .build();
+        let bottom_motion = gtk4::EventControllerMotion::new();
+        capsule.add_controller(bottom_motion.clone());
+        stage_overlay.add_overlay(&bottom_revealer);
+
+        // ===== OVERLAY SPLIT VIEW (STAGE + SLIDE-OVER INSPECTOR) =====
+        let split_view = adw::OverlaySplitView::builder()
+            .content(&stage_overlay)
+            .sidebar(inspector.widget())
+            .sidebar_position(gtk4::PackType::End)
+            .collapsed(true)
+            .show_sidebar(false)
+            .enable_show_gesture(false)
+            .enable_hide_gesture(true)
+            .max_sidebar_width(390.0)
+            .min_sidebar_width(340.0)
+            .build();
+
+        // Playback & Tracks Popover containers
+        let audio_tracks_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(2)
+            .build();
+        let sub_tracks_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(2)
+            .build();
+        let audio_delay_label = gtk4::Label::builder().label("0 ms").build();
+        audio_delay_label.add_css_class("numeric-tabular");
+        let sub_delay_label = gtk4::Label::builder().label("0 ms").build();
+        sub_delay_label.add_css_class("numeric-tabular");
+        let repeat_item_btn = gtk4::Button::builder().label("Repeat: All").build();
+        repeat_item_btn.add_css_class("flat");
+        let shuffle_item_btn = gtk4::ToggleButton::builder().label("Shuffle").build();
+
+        let view = Rc::new(Self {
+            split_view,
+            gl_area,
+            buffering_spinner,
+            hud_revealer,
+            hud_label,
+            top_revealer,
+            top_motion,
+            title_label,
+            script_pill,
+            intiface_dot,
+            panic_chip_btn,
+            bottom_revealer,
+            bottom_motion,
+            timeline,
+            play_btn,
+            time_label,
+            mute_btn,
+            volume_scale,
+            speed_btn,
+            tracks_btn,
+            fullscreen_btn,
+            audio_tracks_box,
+            sub_tracks_box,
+            audio_delay_label,
+            sub_delay_label,
+            repeat_item_btn,
+            shuffle_item_btn,
+            inspector,
+            osd: RefCell::new(
+                OsdController::new().with_auto_hide(initial_cfg.osd_auto_hide_secs),
+            ),
+            context_menu_open,
+            sync_guard,
+            on_event,
+            current_pos_secs: Cell::new(0.0),
+            current_dur_secs: Cell::new(0.0),
+            last_tracks_sig: RefCell::new((
+                Vec::new(),
+                0.0,
+                0.0,
+                initial_cfg.aspect_ratio,
+            )),
+            last_cursor_hidden: Cell::new(false),
+            last_title: RefCell::new(String::new()),
+            last_script_sig: RefCell::new((false, None)),
+            last_panic: Cell::new(None),
+            last_intiface_sig: Cell::new(None),
+            last_paused: Cell::new(None),
+            last_time_text: RefCell::new(String::new()),
+            last_mute_icon: Cell::new(""),
+            last_speed_text: RefCell::new(String::new()),
+            last_fullscreen: Cell::new(None),
+            last_repeat_text: Cell::new(""),
+            last_buffering: Cell::new(None),
+        });
+
+        view.setup_speed_popover();
+        view.setup_tracks_popover();
+        view.wire_signals(
+            back_btn,
+            prev_btn,
+            next_btn,
+            haptics_btn,
+            picture_btn,
+            queue_btn,
+            ai_btn,
+            palette_btn,
+            settings_btn,
+            inspector_toggle_btn,
+        );
+        view.setup_stage_gestures();
+        let w_unmap = Rc::downgrade(&view);
+        view.split_view.connect_unmap(move |_| {
+            if let Some(this) = w_unmap.upgrade() {
+                this.reset_pointer_state();
+            }
+        });
+        view
+    }
+
+    pub fn refresh_timeline_hover(&self, thumbnails: &ThumbnailManager) {
+        self.timeline.refresh_hover_preview(thumbnails);
+    }
+
+    pub fn widget(&self) -> &adw::OverlaySplitView {
+        &self.split_view
+    }
+
+    pub fn connect_event<F>(&self, cb: F)
+    where
+        F: Fn(PlayerEvent) + 'static,
+    {
+        *self.on_event.borrow_mut() = Some(Box::new(cb));
+    }
+
+    pub fn show_hud(&self, message: impl Into<String>) {
+        let msg = message.into();
+        self.osd.borrow_mut().show_hud(msg.clone());
+        self.hud_label.set_text(&msg);
+        self.hud_revealer.set_reveal_child(true);
+    }
+
+    pub fn record_activity(&self) {
+        self.osd.borrow_mut().record_activity();
+    }
+
+    pub fn reset_pointer_state(&self) {
+        self.osd.borrow_mut().reset_pointer_state();
+        self.context_menu_open.set(false);
+        if self.last_cursor_hidden.replace(false) {
+            self.gl_area.set_cursor_from_name(None);
+        }
+    }
+
+    pub fn open_inspector_tab(&self, tab: RightDrawerTab) {
+        if self.split_view.shows_sidebar() && self.inspector.active_tab() == tab {
+            self.split_view.set_show_sidebar(false);
         } else {
-            let mut vid_w = screen_rect.width();
-            let mut vid_h = vid_w / aspect;
-            if vid_h > screen_rect.height() {
-                vid_h = screen_rect.height();
-                vid_w = vid_h * aspect;
+            self.inspector.set_tab(tab);
+            self.split_view.set_show_sidebar(true);
+        }
+    }
+
+    pub fn close_inspector(&self) {
+        self.split_view.set_show_sidebar(false);
+    }
+
+    pub fn is_inspector_open(&self) -> bool {
+        self.split_view.shows_sidebar()
+    }
+
+    pub fn queue_gl_render(&self) {
+        self.gl_area.queue_render();
+    }
+
+    fn emit(&self, ev: PlayerEvent) {
+        if self.sync_guard.get() {
+            return;
+        }
+        if let Some(ref cb) = *self.on_event.borrow() {
+            cb(ev);
+        }
+    }
+
+    fn setup_speed_popover(self: &Rc<Self>) {
+        let vbox = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(4)
+            .margin_start(8)
+            .margin_end(8)
+            .margin_top(8)
+            .margin_bottom(8)
+            .build();
+        let pop = gtk4::Popover::builder().child(&vbox).build();
+        for spd in [0.5_f64, 0.75, 1.0, 1.25, 1.5, 2.0] {
+            let btn = gtk4::Button::builder()
+                .label(format!("{spd:.2}×"))
+                .build();
+            btn.add_css_class("flat");
+            let p = pop.clone();
+            let weak = Rc::downgrade(self);
+            btn.connect_clicked(move |_| {
+                p.popdown();
+                if let Some(this) = weak.upgrade() {
+                    this.emit(PlayerEvent::SetSpeed(spd));
+                }
+            });
+            vbox.append(&btn);
+        }
+        let weak = Rc::downgrade(self);
+        pop.connect_visible_notify(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.record_activity();
             }
-            Rect::from_center_size(screen_rect.center(), Vec2::new(vid_w, vid_h))
+        });
+        self.speed_btn.set_popover(Some(&pop));
+    }
+
+    fn setup_tracks_popover(self: &Rc<Self>) {
+        let scroll = gtk4::ScrolledWindow::builder()
+            .max_content_height(460)
+            .min_content_width(290)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .propagate_natural_height(true)
+            .build();
+        let vbox = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(10)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(12)
+            .margin_bottom(12)
+            .build();
+
+        // Quick playback tools row (Frame Step, Screenshot, Repeat, Shuffle)
+        let tools_lbl = gtk4::Label::builder()
+            .label("PLAYBACK TOOLS")
+            .halign(gtk4::Align::Start)
+            .build();
+        tools_lbl.add_css_class("dim-caption");
+        tools_lbl.add_css_class("caption-heading");
+        vbox.append(&tools_lbl);
+
+        let step_row = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        let step_back_btn = gtk4::Button::builder().label("-1 Frame (,)").hexpand(true).build();
+        let step_fwd_btn = gtk4::Button::builder().label("+1 Frame (.)").hexpand(true).build();
+        let shot_btn = gtk4::Button::builder()
+            .icon_name("camera-photo-symbolic")
+            .tooltip_text("Capture Screenshot (S)")
+            .build();
+        step_row.append(&step_back_btn);
+        step_row.append(&step_fwd_btn);
+        step_row.append(&shot_btn);
+        vbox.append(&step_row);
+
+        let mode_row = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        self.repeat_item_btn.set_hexpand(true);
+        self.shuffle_item_btn.set_hexpand(true);
+        mode_row.append(&self.repeat_item_btn);
+        mode_row.append(&self.shuffle_item_btn);
+        vbox.append(&mode_row);
+
+        vbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+
+        // Audio Delay
+        let a_lbl = gtk4::Label::builder()
+            .label("AUDIO TRACKS & SYNC")
+            .halign(gtk4::Align::Start)
+            .build();
+        a_lbl.add_css_class("dim-caption");
+        a_lbl.add_css_class("caption-heading");
+        vbox.append(&a_lbl);
+        vbox.append(&self.audio_tracks_box);
+
+        let a_delay_row = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        a_delay_row.append(&gtk4::Label::builder().label("Audio Delay").hexpand(true).halign(gtk4::Align::Start).build());
+        let a_minus = gtk4::Button::with_label("-50ms");
+        a_minus.add_css_class("flat");
+        let a_plus = gtk4::Button::with_label("+50ms");
+        a_plus.add_css_class("flat");
+        a_delay_row.append(&a_minus);
+        a_delay_row.append(&self.audio_delay_label);
+        a_delay_row.append(&a_plus);
+        vbox.append(&a_delay_row);
+
+        vbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+
+        // Subtitles & Delay
+        let s_hdr = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        let s_lbl = gtk4::Label::builder()
+            .label("SUBTITLES")
+            .halign(gtk4::Align::Start)
+            .hexpand(true)
+            .build();
+        s_lbl.add_css_class("dim-caption");
+        s_lbl.add_css_class("caption-heading");
+        let load_sub_btn = gtk4::Button::builder().label("Load .srt…").build();
+        load_sub_btn.add_css_class("flat");
+        s_hdr.append(&s_lbl);
+        s_hdr.append(&load_sub_btn);
+        vbox.append(&s_hdr);
+        vbox.append(&self.sub_tracks_box);
+
+        let s_delay_row = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        s_delay_row.append(&gtk4::Label::builder().label("Subtitle Delay").hexpand(true).halign(gtk4::Align::Start).build());
+        let s_minus = gtk4::Button::with_label("-100ms");
+        s_minus.add_css_class("flat");
+        let s_plus = gtk4::Button::with_label("+100ms");
+        s_plus.add_css_class("flat");
+        s_delay_row.append(&s_minus);
+        s_delay_row.append(&self.sub_delay_label);
+        s_delay_row.append(&s_plus);
+        vbox.append(&s_delay_row);
+
+        scroll.set_child(Some(&vbox));
+        let pop = gtk4::Popover::builder().child(&scroll).build();
+
+        let weak = Rc::downgrade(self);
+        pop.connect_visible_notify(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.record_activity();
+            }
+        });
+        self.tracks_btn.set_popover(Some(&pop));
+
+        let bind_click = |btn: &gtk4::Button, ev: PlayerEvent| {
+            let w = Rc::downgrade(self);
+            btn.connect_clicked(move |_| {
+                if let Some(this) = w.upgrade() {
+                    this.emit(ev.clone());
+                }
+            });
+        };
+        bind_click(&step_back_btn, PlayerEvent::FrameStepBack);
+        bind_click(&step_fwd_btn, PlayerEvent::FrameStepForward);
+        bind_click(&shot_btn, PlayerEvent::TakeScreenshot);
+        bind_click(&self.repeat_item_btn, PlayerEvent::CycleRepeatMode);
+        bind_click(&load_sub_btn, PlayerEvent::LoadExternalSubtitle);
+
+        let w = Rc::downgrade(self);
+        self.shuffle_item_btn.connect_toggled(move |_| {
+            if let Some(this) = w.upgrade() {
+                this.emit(PlayerEvent::ToggleShuffle);
+            }
+        });
+
+        let w = Rc::downgrade(self);
+        a_minus.connect_clicked(move |_| {
+            if let Some(this) = w.upgrade() {
+                let cur = this.last_tracks_sig.borrow().1;
+                this.emit(PlayerEvent::SetAudioDelay(cur - 0.05));
+            }
+        });
+        let w = Rc::downgrade(self);
+        a_plus.connect_clicked(move |_| {
+            if let Some(this) = w.upgrade() {
+                let cur = this.last_tracks_sig.borrow().1;
+                this.emit(PlayerEvent::SetAudioDelay(cur + 0.05));
+            }
+        });
+        let w = Rc::downgrade(self);
+        s_minus.connect_clicked(move |_| {
+            if let Some(this) = w.upgrade() {
+                let cur = this.last_tracks_sig.borrow().2;
+                this.emit(PlayerEvent::SetSubtitleDelay(cur - 0.1));
+            }
+        });
+        let w = Rc::downgrade(self);
+        s_plus.connect_clicked(move |_| {
+            if let Some(this) = w.upgrade() {
+                let cur = this.last_tracks_sig.borrow().2;
+                this.emit(PlayerEvent::SetSubtitleDelay(cur + 0.1));
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wire_signals(
+        self: &Rc<Self>,
+        back_btn: gtk4::Button,
+        prev_btn: gtk4::Button,
+        next_btn: gtk4::Button,
+        haptics_btn: gtk4::Button,
+        picture_btn: gtk4::Button,
+        queue_btn: gtk4::Button,
+        ai_btn: gtk4::Button,
+        palette_btn: gtk4::Button,
+        settings_btn: gtk4::Button,
+        inspector_toggle_btn: gtk4::Button,
+    ) {
+        let bind_simple = |btn: &gtk4::Button, ev: PlayerEvent| {
+            let w = Rc::downgrade(self);
+            btn.connect_clicked(move |_| {
+                if let Some(this) = w.upgrade() {
+                    this.record_activity();
+                    this.emit(ev.clone());
+                }
+            });
         };
 
-        // 3. Render hardware-accelerated frame to FBO
-        if let (Some(gl_ctx), Some(player)) = (gl, embedded_player.as_mut()) {
-            let p_w = (video_rect.width() * ctx.pixels_per_point()).round() as u32;
-            let p_h = (video_rect.height() * ctx.pixels_per_point()).round() as u32;
-            let _ = player.render_frame(gl_ctx, p_w, p_h);
-        }
+        bind_simple(&back_btn, PlayerEvent::BackToLibrary);
+        bind_simple(&self.play_btn, PlayerEvent::TogglePause);
+        bind_simple(&prev_btn, PlayerEvent::PrevTrack);
+        bind_simple(&next_btn, PlayerEvent::NextTrack);
+        bind_simple(&self.mute_btn, PlayerEvent::ToggleMute);
+        bind_simple(&self.fullscreen_btn, PlayerEvent::ToggleFullscreen);
+        bind_simple(&ai_btn, PlayerEvent::OpenAiDialog);
+        bind_simple(&palette_btn, PlayerEvent::OpenCommandPalette);
+        bind_simple(&settings_btn, PlayerEvent::OpenSettings);
+        bind_simple(&self.panic_chip_btn, PlayerEvent::TogglePanic);
 
-        // Draw video texture clipped to screen
-        if let Some(player) = embedded_player.as_ref() {
-            if let Some(tex_id) = player.egui_texture_id {
-                ui.painter().with_clip_rect(screen_rect).image(tex_id, video_rect, VIDEO_TEXTURE_UV, Color32::WHITE);
+        let w = Rc::downgrade(self);
+        haptics_btn.connect_clicked(move |_| {
+            if let Some(this) = w.upgrade() {
+                this.open_inspector_tab(RightDrawerTab::Haptics);
             }
-        }
-
-        // 4. Geometry calculation for top & bottom OSD bars (needed for hover keep-alive)
-        let top_bar_margin = if is_fullscreen { 20.0 } else { 12.0 };
-        let top_w = (screen_rect.width() - 40.0).clamp(400.0, 1300.0);
-        let top_h = 44.0;
-        let top_rect = Rect::from_center_size(
-            Pos2::new(screen_rect.center().x, screen_rect.min.y + top_bar_margin + top_h / 2.0),
-            Vec2::new(top_w, top_h),
-        );
-
-        let bot_margin = if is_fullscreen { 24.0 } else { 14.0 };
-        let bot_w = (screen_rect.width() - 40.0).clamp(400.0, 1300.0);
-        let bot_h = 96.0;
-        let bot_rect = Rect::from_center_size(
-            Pos2::new(screen_rect.center().x, screen_rect.max.y - bot_margin - bot_h / 2.0),
-            Vec2::new(bot_w, bot_h),
-        );
-
-        // Keep OSD visible if calibration drawer is open, OR if mouse is hovering top or bottom bar
-        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-        let hovering_bars = pointer_pos.map_or(false, |p| top_rect.contains(p) || bot_rect.contains(p));
-        let is_interacting = calibration_drawer_open || hovering_bars;
-        osd.is_interacting = is_interacting;
-        let osd_alpha = osd.update(ctx, metrics.is_playing, is_fullscreen, pointer_pos.is_some());
-
-        // Mouse Gestures on Video Canvas
-        let response = ui.interact(screen_rect, ui.id().with("video_canvas_interaction"), egui::Sense::click());
-        let is_double = response.double_clicked()
-            || (response.hovered() && ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)));
-
-        if is_double {
-            events.push(PlayerEvent::ToggleFullscreen);
-        } else if response.clicked_by(egui::PointerButton::Middle) {
-            // Middle mouse click instantly toggles pause
-            events.push(PlayerEvent::TogglePause);
-        } else if response.clicked() {
-            events.push(PlayerEvent::CanvasSingleClick);
-        }
-
-        // Right-Click Context Menu on Video Canvas
-        response.context_menu(|ui| {
-            ui.set_min_width(210.0);
-            let pause_label = if mpv_stat.paused { "▶ Play [Space]" } else { "⏸ Pause [Space]" };
-            if ui.button(pause_label).clicked() {
-                events.push(PlayerEvent::TogglePause);
-                ui.close_menu();
+        });
+        let w = Rc::downgrade(self);
+        picture_btn.connect_clicked(move |_| {
+            if let Some(this) = w.upgrade() {
+                this.open_inspector_tab(RightDrawerTab::Picture);
             }
-            if ui.button("◀| Step Back [,]").clicked() {
-                events.push(PlayerEvent::FrameStepBack);
-                ui.close_menu();
+        });
+        let w = Rc::downgrade(self);
+        queue_btn.connect_clicked(move |_| {
+            if let Some(this) = w.upgrade() {
+                this.open_inspector_tab(RightDrawerTab::Queue);
             }
-            if ui.button("|▶ Step Forward [.]").clicked() {
-                events.push(PlayerEvent::FrameStepForward);
-                ui.close_menu();
-            }
-            let fs_label = if is_fullscreen { "⛶ Exit Fullscreen [F]" } else { "⛶ Fullscreen [F]" };
-            if ui.button(fs_label).clicked() {
-                events.push(PlayerEvent::ToggleFullscreen);
-                ui.close_menu();
-            }
-            if ui.button("🖥 Save Screenshot [S]").clicked() {
-                events.push(PlayerEvent::TakeScreenshot);
-                ui.close_menu();
-            }
-            ui.separator();
-
-            // A-B Loop Controls (F-16)
-            ui.menu_button("🔁 A-B Loop", |ui| {
-                if ui.button(format!("Set Loop Point A ({:.2}s) [ [ ]", cur_secs)).clicked() {
-                    events.push(PlayerEvent::SetLoopA(cur_secs));
-                    ui.close_menu();
-                }
-                if ui.button(format!("Set Loop Point B ({:.2}s) [ ] ]", cur_secs)).clicked() {
-                    events.push(PlayerEvent::SetLoopB(cur_secs));
-                    ui.close_menu();
-                }
-                if metrics.a_b_loop.is_some() {
-                    ui.separator();
-                    if ui.button("Clear Loop [ \\ ]").clicked() {
-                        events.push(PlayerEvent::ClearLoop);
-                        ui.close_menu();
-                    }
-                }
-            });
-
-            if ui.button("📂 Load Funscript...").clicked() {
-                events.push(PlayerEvent::PickExternalFunscript);
-                ui.close_menu();
-            }
-
-            // Audio Track Selection & Delay
-            if let Some(player) = embedded_player.as_ref() {
-                ui.menu_button("🔊 Audio Stream", |ui| {
-                    render_audio_menu_contents(ui, player, &mut events, true);
-                });
-
-                // Subtitle Track Selection, External Load & Sync Delay
-                ui.menu_button("💬 Subtitles", |ui| {
-                    render_subtitle_menu_contents(ui, player, &mut events, true);
-                });
-            }
-
-            ui.separator();
-            if ui.button(format!("📐 Aspect: {} [A]", aspect_mode.display_name())).clicked() {
-                events.push(PlayerEvent::CycleAspectRatio);
-                ui.close_menu();
-            }
-            if ui.button(format!("🔁 Repeat: {} [R]", repeat_mode.display_name())).clicked() {
-                events.push(PlayerEvent::CycleRepeatMode);
-                ui.close_menu();
-            }
-            ui.menu_button("⏱ Playback Speed", |ui| {
-                for spd in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
-                    if ui.selectable_label((mpv_stat.speed - spd).abs() < 0.05, format!("{:.2}x", spd)).clicked() {
-                        events.push(PlayerEvent::SetSpeed(spd));
-                        ui.close_menu();
-                    }
-                }
-            });
-            ui.separator();
-            if ui.button("⚡ Toys & Calibration Drawer").clicked() {
-                events.push(PlayerEvent::ToggleToysDrawer);
-                ui.close_menu();
-            }
-            if ui.button("🎨 Video Shaders").clicked() {
-                events.push(PlayerEvent::ToggleShadersDrawer);
-                ui.close_menu();
-            }
-            if ui.button("⚙ Application Settings...").clicked() {
-                events.push(PlayerEvent::OpenSettings);
-                ui.close_menu();
-            }
-            ui.separator();
-            if ui.button(RichText::new("⏹ EMERGENCY STOP [Shift+Esc / X]").color(Color32::from_rgb(239, 68, 68)).strong()).clicked() {
-                events.push(PlayerEvent::TogglePanic);
-                ui.close_menu();
+        });
+        let w = Rc::downgrade(self);
+        inspector_toggle_btn.connect_clicked(move |_| {
+            if let Some(this) = w.upgrade() {
+                let open = this.split_view.shows_sidebar();
+                this.split_view.set_show_sidebar(!open);
             }
         });
 
-        // Centered Animated Watermark HUD Badge (Play / Pause pulses)
-        if let Some((hud_time, is_paused)) = watermark_hud {
-            let elapsed = hud_time.elapsed().as_secs_f32();
-            if elapsed < 0.45 {
-                ctx.request_repaint();
-                let alpha = (1.0 - elapsed / 0.45).clamp(0.0, 1.0);
-                let scale = 1.0 + elapsed * 0.35;
-                let size = 70.0 * scale;
-                let bg_col = Color32::from_rgba_unmultiplied(12, 18, 30, (190.0 * alpha) as u8);
-                ui.painter().circle_filled(screen_rect.center(), size / 2.0, bg_col);
-                ui.painter().circle_stroke(
-                    screen_rect.center(),
-                    size / 2.0,
-                    Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(0, 240, 255, (220.0 * alpha) as u8)),
-                );
-                let icon = if is_paused { "⏸" } else { "▶" };
-                let font_size = 30.0 * scale;
-                ui.painter().text(
-                    screen_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    icon,
-                    egui::FontId::proportional(font_size),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, (240.0 * alpha) as u8),
-                );
+        let w = Rc::downgrade(self);
+        self.volume_scale.connect_value_changed(move |s| {
+            if let Some(this) = w.upgrade() {
+                if this.sync_guard.get() {
+                    return;
+                }
+                this.record_activity();
+                this.emit(PlayerEvent::SetVolume(s.value()));
+            }
+        });
+
+        let w = Rc::downgrade(self);
+        self.timeline.connect_action(move |act| {
+            if let Some(this) = w.upgrade() {
+                this.record_activity();
+                let dur = this.current_dur_secs.get();
+                match act {
+                    TimelineAction::ScrubStarted(secs)
+                    | TimelineAction::ScrubMoved(secs)
+                    | TimelineAction::ScrubEnded(secs) => {
+                        let txt = format!("{} / {}", format_time(secs), format_time(dur));
+                        if *this.last_time_text.borrow() != txt {
+                            this.time_label.set_text(&txt);
+                            *this.last_time_text.borrow_mut() = txt;
+                        }
+                        let ev = match act {
+                            TimelineAction::ScrubStarted(s) => PlayerEvent::ScrubStarted(s),
+                            TimelineAction::ScrubMoved(s) => PlayerEvent::ScrubMoved(s),
+                            TimelineAction::ScrubEnded(s) => PlayerEvent::ScrubEnded(s),
+                            _ => unreachable!(),
+                        };
+                        this.emit(ev);
+                    }
+                    TimelineAction::ScrubCancelled => {
+                        this.emit(PlayerEvent::ScrubCancelled);
+                    }
+                    TimelineAction::PointerHovering => {}
+                }
+            }
+        });
+
+        // Keep OSD alive when entering or hovering top bar or bottom capsule
+        for mot in [&self.top_motion, &self.bottom_motion] {
+            let w_enter = Rc::downgrade(self);
+            mot.connect_enter(move |_, _, _| {
+                if let Some(this) = w_enter.upgrade() {
+                    this.record_activity();
+                }
+            });
+        }
+    }
+
+    fn setup_stage_gestures(self: &Rc<Self>) {
+        // Motion tracking for OSD wake-up
+        let motion = gtk4::EventControllerMotion::new();
+        {
+            let w = Rc::downgrade(self);
+            motion.connect_enter(move |_, x, y| {
+                if let Some(this) = w.upgrade() {
+                    this.osd.borrow_mut().on_viewport_enter(x, y);
+                }
+            });
+        }
+        {
+            let w = Rc::downgrade(self);
+            motion.connect_motion(move |_, x, y| {
+                if let Some(this) = w.upgrade() {
+                    this.osd.borrow_mut().on_viewport_motion(x, y);
+                }
+            });
+        }
+        {
+            let w = Rc::downgrade(self);
+            motion.connect_leave(move |_| {
+                if let Some(this) = w.upgrade() {
+                    this.osd.borrow_mut().on_viewport_leave();
+                }
+            });
+        }
+        self.gl_area.add_controller(motion);
+
+        // Scroll wheel volume adjustment over video stage
+        let scroll =
+            gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+        let w = Rc::downgrade(self);
+        scroll.connect_scroll(move |_, _dx, dy| {
+            if let Some(this) = w.upgrade() {
+                this.record_activity();
+                let delta = -dy * 5.0;
+                let next_vol = (this.volume_scale.value() + delta).clamp(0.0, 100.0);
+                this.emit(PlayerEvent::SetVolume(next_vol));
+                this.show_hud(format!("Volume {:.0}%", next_vol));
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        self.gl_area.add_controller(scroll);
+
+        // Left-click (single = Play/Pause after double-click grace delay, double = Fullscreen)
+        let lclick = gtk4::GestureClick::builder().button(1).build();
+        let click_seq = Rc::new(Cell::new(0_u64));
+        let w = Rc::downgrade(self);
+        lclick.connect_released(move |_, n_press, _, _| {
+            let Some(this) = w.upgrade() else {
+                return;
+            };
+            this.record_activity();
+            if n_press >= 2 {
+                click_seq.set(click_seq.get().wrapping_add(1));
+                this.emit(PlayerEvent::ToggleFullscreen);
+            } else if n_press == 1 {
+                let seq = click_seq.get().wrapping_add(1);
+                click_seq.set(seq);
+                let seq_ref = click_seq.clone();
+                let w2 = Rc::downgrade(&this);
+                glib::timeout_add_local_once(Duration::from_millis(210), move || {
+                    if seq_ref.get() == seq {
+                        if let Some(this2) = w2.upgrade() {
+                            this2.emit(PlayerEvent::TogglePause);
+                        }
+                    }
+                });
+            }
+        });
+        self.gl_area.add_controller(lclick);
+
+        // Right-click stage context menu
+        let rclick = gtk4::GestureClick::builder().button(3).build();
+        let w = Rc::downgrade(self);
+        rclick.connect_released(move |_, _, x, y| {
+            if let Some(this) = w.upgrade() {
+                this.record_activity();
+                this.show_stage_context_menu(x, y);
+            }
+        });
+        self.gl_area.add_controller(rclick);
+
+        // Mouse thumb buttons (button 8 = Back/Prev, button 9 = Forward/Next) anywhere in PlayerView
+        let add_thumb_btn = |button: u32, ev: PlayerEvent| {
+            let gesture = gtk4::GestureClick::builder().button(button).build();
+            gesture.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            let w = Rc::downgrade(self);
+            gesture.connect_pressed(move |g, _, _, _| {
+                if let Some(this) = w.upgrade() {
+                    g.set_state(gtk4::EventSequenceState::Claimed);
+                    this.record_activity();
+                    this.emit(ev.clone());
+                }
+            });
+            self.split_view.add_controller(gesture);
+        };
+        add_thumb_btn(8, PlayerEvent::PrevTrack);
+        add_thumb_btn(9, PlayerEvent::NextTrack);
+    }
+
+    fn show_stage_context_menu(self: &Rc<Self>, x: f64, y: f64) {
+        let vbox = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(2)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_top(6)
+            .margin_bottom(6)
+            .build();
+        let pop = gtk4::Popover::builder().child(&vbox).has_arrow(false).build();
+        pop.set_parent(&self.gl_area);
+        pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        self.context_menu_open.set(true);
+        let w = Rc::downgrade(self);
+        pop.connect_closed(move |p| {
+            if let Some(this) = w.upgrade() {
+                this.context_menu_open.set(false);
+                this.record_activity();
+            }
+            p.unparent();
+        });
+
+        let add_item = |label: &str, ev: PlayerEvent| {
+            let lbl = gtk4::Label::builder()
+                .label(label)
+                .halign(gtk4::Align::Start)
+                .build();
+            let btn = gtk4::Button::builder().child(&lbl).build();
+            btn.add_css_class("flat");
+            let p = pop.clone();
+            let w = Rc::downgrade(self);
+            btn.connect_clicked(move |_| {
+                p.popdown();
+                if let Some(this) = w.upgrade() {
+                    this.emit(ev.clone());
+                }
+            });
+            vbox.append(&btn);
+        };
+
+        add_item("Play / Pause", PlayerEvent::TogglePause);
+        add_item("Seek -10s", PlayerEvent::SeekRelative(-10.0));
+        add_item("Seek +10s", PlayerEvent::SeekRelative(10.0));
+        vbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        add_item("Cycle Aspect Ratio", PlayerEvent::CycleAspectRatio);
+        add_item("Capture Screenshot (S)", PlayerEvent::TakeScreenshot);
+        add_item("Generate AI Funscript…", PlayerEvent::OpenAiDialog);
+        add_item("Toggle Fullscreen (F)", PlayerEvent::ToggleFullscreen);
+
+        pop.popup();
+    }
+
+    /// Updates player OSD, timeline, HUD pill, buffering spinner, and track popover at up to 60Hz.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh(
+        self: &Rc<Self>,
+        cfg: &AppConfig,
+        snapshot: Option<&PlayerSnapshot>,
+        intiface: &IntifaceState,
+        metrics: &LivePlaybackMetrics,
+        is_panic: bool,
+        is_fullscreen: bool,
+    ) {
+        self.sync_guard.set(true);
+
+        let (pos, dur, paused, buffering, speed, volume, tracks, a_delay, s_delay) =
+            if let Some(s) = snapshot {
+                (
+                    s.position_secs,
+                    s.duration_secs,
+                    s.paused,
+                    s.buffering,
+                    s.speed,
+                    s.volume,
+                    s.tracks.as_slice(),
+                    s.audio_delay,
+                    s.subtitle_delay,
+                )
+            } else {
+                (0.0, 0.0, true, false, 1.0, cfg.volume, &[][..], 0.0, 0.0)
+            };
+
+        self.current_pos_secs.set(pos);
+        self.current_dur_secs.set(dur);
+
+        // Title & script status
+        let title = if !metrics.current_title.is_empty() {
+            metrics.current_title.clone()
+        } else if let Some(ref path) = metrics.current_video_path {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Media")
+                .to_string()
+        } else {
+            "FunSync Cinema".to_string()
+        };
+        if *self.last_title.borrow() != title {
+            self.title_label.set_text(&title);
+            *self.last_title.borrow_mut() = title;
+        }
+        let script_name = metrics
+            .current_primary_script_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(str::to_string);
+        let script_sig = (metrics.has_primary_script, script_name);
+        if *self.last_script_sig.borrow() != script_sig {
+            self.script_pill.set_visible(script_sig.0);
+            self.script_pill.set_tooltip_text(script_sig.1.as_deref());
+            *self.last_script_sig.borrow_mut() = script_sig;
+        }
+
+        // Intiface compact status pill
+        if self.last_panic.get() != Some(is_panic) {
+            self.panic_chip_btn.set_visible(is_panic);
+            self.last_panic.set(Some(is_panic));
+        }
+        let intiface_sig = (intiface.connected, intiface.devices.len());
+        if self.last_intiface_sig.get() != Some(intiface_sig) {
+            if intiface.connected {
+                self.intiface_dot
+                    .set_text(&format!("• {} device(s)", intiface.devices.len()));
+                self.intiface_dot.remove_css_class("dim-caption");
+                self.intiface_dot.add_css_class("haptic-gush-label");
+            } else {
+                self.intiface_dot.set_text("• Offline");
+                self.intiface_dot.remove_css_class("haptic-gush-label");
+                self.intiface_dot.add_css_class("dim-caption");
+            }
+            self.last_intiface_sig.set(Some(intiface_sig));
+        }
+
+        // Transport controls
+        if self.last_paused.get() != Some(paused) {
+            self.play_btn.set_icon_name(if paused {
+                "media-playback-start-symbolic"
+            } else {
+                "media-playback-pause-symbolic"
+            });
+            self.last_paused.set(Some(paused));
+        }
+        if !self.timeline.is_dragging() {
+            let time_text = format!("{} / {}", format_time(pos), format_time(dur));
+            if *self.last_time_text.borrow() != time_text {
+                self.time_label.set_text(&time_text);
+                *self.last_time_text.borrow_mut() = time_text;
             }
         }
 
-        // Mouse wheel volume control on video canvas (playing or paused)
-        // Active whenever hovering the video, excluding floating top/bottom bars when visible and open popovers/drawers
-        let is_over_bars = osd_alpha > 0.05 && pointer_pos.map_or(false, |p| top_rect.contains(p) || bot_rect.contains(p));
-        let is_over_drawers = calibration_drawer_open
-            && pointer_pos.map_or(false, |p| p.x > screen_rect.max.x - 560.0 && p.y < screen_rect.min.y + 800.0);
-        let in_screen = pointer_pos.map_or(false, |p| screen_rect.contains(p));
-        if (response.hovered() || in_screen) && !is_over_bars && !is_over_drawers {
-            let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
-            if scroll_y.abs() > 0.5 {
-                let delta = if scroll_y.abs() >= 8.0 {
-                    scroll_y.signum() as f64 * 5.0
+        let mute_icon = if volume <= 0.5 {
+            "audio-volume-muted-symbolic"
+        } else if volume < 50.0 {
+            "audio-volume-low-symbolic"
+        } else {
+            "audio-volume-high-symbolic"
+        };
+        if self.last_mute_icon.get() != mute_icon {
+            self.mute_btn.set_icon_name(mute_icon);
+            self.last_mute_icon.set(mute_icon);
+        }
+        if (self.volume_scale.value() - volume).abs() > 0.4 {
+            let prev_guard = self.sync_guard.replace(true);
+            self.volume_scale.set_value(volume);
+            self.sync_guard.set(prev_guard);
+        }
+        let speed_text = format!("{speed:.2}×");
+        if *self.last_speed_text.borrow() != speed_text {
+            self.speed_btn.set_label(&speed_text);
+            *self.last_speed_text.borrow_mut() = speed_text;
+        }
+        if self.last_fullscreen.get() != Some(is_fullscreen) {
+            self.fullscreen_btn.set_icon_name(if is_fullscreen {
+                "view-restore-symbolic"
+            } else {
+                "view-fullscreen-symbolic"
+            });
+            self.last_fullscreen.set(Some(is_fullscreen));
+        }
+
+        let repeat_text = cfg.repeat_mode.display_name();
+        if self.last_repeat_text.get() != repeat_text {
+            self.repeat_item_btn.set_label(repeat_text);
+            self.last_repeat_text.set(repeat_text);
+        }
+        if self.shuffle_item_btn.is_active() != cfg.shuffle_mode {
+            let prev_guard = self.sync_guard.replace(true);
+            self.shuffle_item_btn.set_active(cfg.shuffle_mode);
+            self.sync_guard.set(prev_guard);
+        }
+
+        // Buffering spinner
+        if self.last_buffering.get() != Some(buffering) {
+            self.buffering_spinner.set_visible(buffering);
+            self.last_buffering.set(Some(buffering));
+        }
+
+        // Timeline Cairo state update
+        self.timeline.update(
+            pos,
+            dur,
+            &metrics.heatmap,
+            &metrics.curve_points,
+            metrics.current_video_path.as_ref(),
+            cfg.theme_preset,
+        );
+
+        // OSD visibility & HUD pill expiry
+        {
+            let osd_hovered =
+                self.top_motion.contains_pointer() || self.bottom_motion.contains_pointer();
+            let is_interacting = self.timeline.is_dragging()
+                || self.speed_btn.popover().is_some_and(|p| p.is_visible())
+                || self.tracks_btn.popover().is_some_and(|p| p.is_visible())
+                || self.context_menu_open.get()
+                || self
+                    .volume_scale
+                    .state_flags()
+                    .contains(gtk4::StateFlags::ACTIVE);
+
+            let mut osd = self.osd.borrow_mut();
+            osd.auto_hide_secs = cfg.osd_auto_hide_secs;
+            osd.osd_hovered = osd_hovered;
+            osd.is_interacting = is_interacting;
+            if osd_hovered || is_interacting {
+                osd.record_activity();
+            }
+
+            let hud_active = osd.active_hud_text().map(|s| s.to_string());
+            if let Some(txt) = hud_active {
+                if self.hud_label.text() != txt {
+                    self.hud_label.set_text(&txt);
+                }
+                if !self.hud_revealer.reveals_child() {
+                    self.hud_revealer.set_reveal_child(true);
+                }
+            } else if self.hud_revealer.reveals_child() {
+                self.hud_revealer.set_reveal_child(false);
+            }
+
+            let vis = osd.evaluate(!paused, is_fullscreen);
+            osd.note_visibility(vis);
+            if self.top_revealer.reveals_child() != vis.show_chrome {
+                self.top_revealer.set_reveal_child(vis.show_chrome);
+            }
+            let top_can_target = vis.show_chrome || self.top_revealer.is_child_revealed();
+            if self.top_revealer.can_target() != top_can_target {
+                self.top_revealer.set_can_target(top_can_target);
+            }
+            if self.bottom_revealer.reveals_child() != vis.show_chrome {
+                self.bottom_revealer.set_reveal_child(vis.show_chrome);
+            }
+            let bottom_can_target = vis.show_chrome || self.bottom_revealer.is_child_revealed();
+            if self.bottom_revealer.can_target() != bottom_can_target {
+                self.bottom_revealer.set_can_target(bottom_can_target);
+            }
+            if self.last_cursor_hidden.get() != vis.hide_cursor {
+                self.last_cursor_hidden.set(vis.hide_cursor);
+                self.gl_area.set_cursor_from_name(if vis.hide_cursor {
+                    Some("none")
                 } else {
-                    (scroll_y as f64 * 0.4).clamp(-2.5, 2.5)
-                };
-                events.push(PlayerEvent::AdjustVolume(delta));
+                    None
+                });
             }
         }
 
-        // Floating Volume HUD overlay
-        if let Some((hud_time, hud_vol)) = last_volume_hud {
-            if hud_time.elapsed().as_secs_f32() < 1.5 {
-                ctx.request_repaint();
+        // Tracks & delays inside Unified Popover (diff-gated)
+        let tracks_sig = (
+            tracks
+                .iter()
+                .map(|t| (t.id, t.display_name(), t.is_selected))
+                .collect::<Vec<_>>(),
+            a_delay,
+            s_delay,
+            cfg.aspect_ratio,
+        );
+        if *self.last_tracks_sig.borrow() != tracks_sig {
+            *self.last_tracks_sig.borrow_mut() = tracks_sig;
+            self.audio_delay_label
+                .set_text(&format!("{:+.0} ms", a_delay * 1000.0));
+            self.sub_delay_label
+                .set_text(&format!("{:+.0} ms", s_delay * 1000.0));
+            self.rebuild_track_lists(tracks);
+        }
+
+        self.sync_guard.set(false);
+    }
+
+    fn rebuild_track_lists(self: &Rc<Self>, tracks: &[MediaTrack]) {
+        while let Some(c) = self.audio_tracks_box.first_child() {
+            self.audio_tracks_box.remove(&c);
+        }
+        while let Some(c) = self.sub_tracks_box.first_child() {
+            self.sub_tracks_box.remove(&c);
+        }
+
+        let audio: Vec<&MediaTrack> = tracks.iter().filter(|t| t.track_type == "audio").collect();
+        if audio.is_empty() {
+            let lbl = gtk4::Label::builder()
+                .label("No audio tracks")
+                .halign(gtk4::Align::Start)
+                .build();
+            lbl.add_css_class("dim-caption");
+            self.audio_tracks_box.append(&lbl);
+        } else {
+            for t in audio {
+                let prefix = if t.is_selected { "✔ " } else { "" };
+                let lbl = gtk4::Label::builder()
+                    .label(format!("{prefix}{}", t.display_name()))
+                    .halign(gtk4::Align::Start)
+                    .ellipsize(gtk4::pango::EllipsizeMode::End)
+                    .build();
+                let btn = gtk4::Button::builder().child(&lbl).build();
+                btn.add_css_class("flat");
+                let tid = t.id;
+                let w = Rc::downgrade(self);
+                btn.connect_clicked(move |_| {
+                    if let Some(this) = w.upgrade() {
+                        this.emit(PlayerEvent::SelectAudioTrack(tid));
+                    }
+                });
+                self.audio_tracks_box.append(&btn);
             }
-            render_volume_hud(&ui.painter(), video_rect, hud_time, hud_vol);
         }
 
-        // Overlays: drag-and-drop
-        osd.render_drag_drop_overlay(ctx, video_rect);
-
-        // 5. Floating Top OSD Bar
-        if osd_alpha > 0.01 {
-            let bg_a = (220.0 * osd_alpha) as u8;
-            let stroke_a = (50.0 * osd_alpha) as u8;
-            ui.painter().rect_filled(top_rect, 12.0, Color32::from_rgba_unmultiplied(10, 14, 24, bg_a));
-            ui.painter().rect_stroke(top_rect, 12.0, Stroke::new(1.0_f32, Color32::from_white_alpha(stroke_a)));
-
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top_rect.shrink(6.0)), |top_ui| {
-                top_ui.horizontal_centered(|ui| {
-                    // Left: Back to Library Pill
-                    let back_btn = egui::Button::new(
-                        RichText::new("◀ Library")
-                            .color(Color32::WHITE)
-                            .strong()
-                            .size(11.5),
-                    )
-                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
-                    .rounding(Rounding::same(8.0));
-
-                    if ui.add_sized([0.0, 26.0], back_btn).on_hover_text("Return to Media Library").clicked() {
-                        events.push(PlayerEvent::ReturnToLibrary);
-                    }
-
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    // Video Title
-                    let is_compact = screen_rect.width() < 960.0;
-                    let title_reserved = if is_compact { 380.0 } else { 520.0 };
-                    let avail_title_w = (ui.available_width() - title_reserved).clamp(60.0, 320.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(avail_title_w, ui.available_height()),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(egui::Label::new(
-                                RichText::new(&metrics.current_title).strong().size(13.0).color(Color32::WHITE)
-                            ).truncate())
-                            .on_hover_text(&metrics.current_title);
-                        },
-                    );
-
-                    if metrics.has_primary_script || metrics.available_scripts.len() > 1 {
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                    }
-
-                    // Script Selector / Badge (also allows loading external funscript)
-                    if !metrics.available_scripts.is_empty() || metrics.has_primary_script {
-                        let cur_name = metrics
-                            .current_primary_script_path
-                            .as_ref()
-                            .and_then(|p| p.file_name())
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Script");
-
-                        let mut switch_to = None;
-                        let mut pick_ext = false;
-                        top_bar_dropdown_button(
-                            ui,
-                            "player_top_script_dropdown",
-                            &format!("⚡ {}", cur_name),
-                            "Switch or load funscript",
-                            |ui| {
-                                for script in &metrics.available_scripts {
-                                    let s_name = script.file_name().and_then(|s| s.to_str()).unwrap_or("script.funscript");
-                                    let is_current = metrics.current_primary_script_path.as_ref() == Some(script);
-                                    let tag = if s_name.ends_with(".ai.funscript") {
-                                        "✨ AI"
-                                    } else if s_name.ends_with(".edge.funscript") {
-                                        "⚡ Edge"
-                                    } else if s_name.ends_with(".gush.funscript") {
-                                        "⚡ Gush"
-                                    } else {
-                                        "⚡ Primary"
-                                    };
-                                    if ui.selectable_label(is_current, format!("{} ({})", s_name, tag)).clicked() {
-                                        switch_to = Some(script.clone());
-                                    }
-                                }
-                                ui.separator();
-                                if ui.button("📂 Load Funscript...").clicked() {
-                                    pick_ext = true;
-                                }
-                            },
-                        );
-
-                        if let Some(new_s) = switch_to {
-                            events.push(PlayerEvent::SwitchScript(new_s));
-                        }
-                        if pick_ext {
-                            events.push(PlayerEvent::PickExternalFunscript);
-                        }
-                    } else if !is_compact {
-                        let script_btn = egui::Button::new(
-                            RichText::new("📂 Script").color(Color32::from_rgb(180, 195, 215)).size(11.0).strong(),
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
-                        .rounding(Rounding::same(8.0));
-                        if ui.add_sized([0.0, 26.0], script_btn).on_hover_text("Load an external .funscript file").clicked() {
-                            events.push(PlayerEvent::PickExternalFunscript);
-                        }
-                    }
-
-                    // Active Multi-Axis Live Telemetry Badges (F-21, hidden on compact displays)
-                    if !is_compact {
-                        for (axis_name, &pos_pct) in &metrics.axis_positions {
-                            let pct_100 = (pos_pct * 100.0).round() as u8;
-                            let badge_txt = format!("{}: {}%", axis_name.to_uppercase(), pct_100);
-                            let badge_col = match axis_name.as_str() {
-                                "roll" => Color32::from_rgb(0, 240, 255),
-                                "pitch" => Color32::from_rgb(245, 158, 11),
-                                "surge" => Color32::from_rgb(168, 85, 247),
-                                "sway" => Color32::from_rgb(52, 211, 153),
-                                _ => Color32::from_rgb(244, 63, 94),
-                            };
-                            ui.label(RichText::new(badge_txt).size(10.5).color(badge_col).strong());
-                        }
-                    }
-
-                    // Right Actions
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Emergency Panic Stop Button (using ⏹ to avoid □ tofu boxes)
-                        let (panic_txt, panic_bg, panic_border) = if is_panic {
-                            ("⚠ RESUME", Color32::from_rgb(180, 83, 9), Color32::from_rgb(245, 158, 11))
-                        } else {
-                            ("⏹ STOP", Color32::from_rgb(185, 28, 28), Color32::from_rgb(239, 68, 68))
-                        };
-
-                        let panic_btn = egui::Button::new(
-                            RichText::new(panic_txt).color(Color32::WHITE).strong().size(11.0)
-                        )
-                        .fill(panic_bg)
-                        .stroke(Stroke::new(1.0_f32, panic_border))
-                        .rounding(Rounding::same(8.0));
-
-                        if ui.add_sized([0.0, 26.0], panic_btn).on_hover_text("Emergency stop all haptic toys [Shift+Esc / X]").clicked() {
-                            events.push(PlayerEvent::TogglePanic);
-                        }
-
-                        ui.add_space(3.0);
-                        ui.separator();
-                        ui.add_space(3.0);
-
-                        // Settings Page Button
-                        let settings_btn = egui::Button::new(
-                            RichText::new("⚙").color(Color32::from_rgb(180, 195, 215)).size(12.0).strong()
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
-                        .rounding(Rounding::same(8.0));
-
-                        if ui.add_sized([28.0, 26.0], settings_btn).on_hover_text("Open Application Settings").clicked() {
-                            events.push(PlayerEvent::OpenSettings);
-                        }
-
-                        ui.add_space(3.0);
-
-                        if is_compact {
-                            // Responsive compact collapse menu for smaller viewports (< 960px)
-                            let mut compact_events: Vec<PlayerEvent> = Vec::new();
-                            top_bar_dropdown_button(
-                                ui,
-                                "player_top_more_dropdown",
-                                "» More",
-                                "Queue, Subtitles, Audio, Shaders, Aspect Ratio, Screenshot & Script tools",
-                                |ui| {
-                                    if ui.button("📑 Queue [Q]").clicked() {
-                                        compact_events.push(PlayerEvent::ToggleQueueDrawer);
-                                    }
-                                    if ui.button("🎨 Video Shaders").clicked() {
-                                        compact_events.push(PlayerEvent::ToggleShadersDrawer);
-                                    }
-                                    if ui.button(format!("📐 Aspect: {} [A]", aspect_mode.display_name())).clicked() {
-                                        compact_events.push(PlayerEvent::CycleAspectRatio);
-                                    }
-                                    if ui.button(format!("🔁 Repeat: {} [R]", repeat_mode.display_name())).clicked() {
-                                        compact_events.push(PlayerEvent::CycleRepeatMode);
-                                    }
-                                    if ui.button("🖥 Save Screenshot [S]").clicked() {
-                                        compact_events.push(PlayerEvent::TakeScreenshot);
-                                    }
-                                    if ui.button("📂 Load Funscript...").clicked() {
-                                        compact_events.push(PlayerEvent::PickExternalFunscript);
-                                    }
-                                    if let Some(player) = embedded_player.as_ref() {
-                                        ui.separator();
-                                        ui.menu_button("💬 Subtitles", |ui| {
-                                            render_subtitle_menu_contents(ui, player, &mut compact_events, true);
-                                        });
-                                        ui.menu_button("🔊 Audio Stream", |ui| {
-                                            render_audio_menu_contents(ui, player, &mut compact_events, true);
-                                        });
-                                    }
-                                },
-                            );
-                            events.extend(compact_events);
-                            ui.add_space(3.0);
-                        } else {
-                            // In-Player Queue Drawer Button
-                            let q_btn = egui::Button::new(
-                                RichText::new("📑 Queue").color(Color32::from_rgb(180, 195, 215)).size(11.0).strong()
-                            )
-                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
-                            .rounding(Rounding::same(8.0));
-
-                            if ui.add_sized([0.0, 26.0], q_btn).on_hover_text("Open In-Player Queue Drawer [Q]").clicked() {
-                                events.push(PlayerEvent::ToggleQueueDrawer);
-                            }
-
-                            ui.add_space(3.0);
-
-                            // Subtitle & Audio Selectors in Top Bar
-                            if let Some(player) = embedded_player.as_ref() {
-                                let sub_tracks = player.get_subtitle_tracks();
-                                let sel_sub = sub_tracks.iter().find(|t| t.is_selected);
-                                let sub_title = sel_sub.map(|s| s.display_name()).unwrap_or_else(|| "Off".to_string());
-
-                                let mut sub_events: Vec<PlayerEvent> = Vec::new();
-                                top_bar_dropdown_button(
-                                    ui,
-                                    "top_osd_sub_dropdown",
-                                    &format!("💬 Subs: {}", sub_title),
-                                    "Subtitles, external load & sync delay",
-                                    |ui| {
-                                        render_subtitle_menu_contents(ui, player, &mut sub_events, false);
-                                    },
-                                );
-                                events.extend(sub_events);
-
-                                ui.add_space(3.0);
-
-                                let audio_tracks = player.get_audio_tracks();
-                                let sel_audio = audio_tracks.iter().find(|t| t.is_selected);
-                                let audio_title = sel_audio.map(|a| a.display_name()).unwrap_or_else(|| "Default".to_string());
-
-                                let mut audio_events: Vec<PlayerEvent> = Vec::new();
-                                top_bar_dropdown_button(
-                                    ui,
-                                    "top_osd_audio_dropdown",
-                                    &format!("🔊 Audio: {}", audio_title),
-                                    "Audio stream & sync delay",
-                                    |ui| {
-                                        render_audio_menu_contents(ui, player, &mut audio_events, false);
-                                    },
-                                );
-                                events.extend(audio_events);
-
-                                ui.add_space(3.0);
-                            }
-
-                            // Aspect Ratio Toggle Button
-                            let ar_btn = egui::Button::new(
-                                RichText::new(format!("📐 {}", aspect_mode.display_name())).color(Color32::from_rgb(180, 195, 215)).size(11.0).strong()
-                            )
-                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
-                            .rounding(Rounding::same(8.0));
-
-                            if ui.add_sized([0.0, 26.0], ar_btn).on_hover_text("Cycle Aspect Ratio Mode [A]").clicked() {
-                                events.push(PlayerEvent::CycleAspectRatio);
-                            }
-
-                            ui.add_space(3.0);
-
-                            // Shaders Tab Toggle Button inside Live Tuning Drawer
-                            let shaders_btn = egui::Button::new(
-                                RichText::new("🎨 Shaders").color(Color32::from_rgb(180, 195, 215)).size(11.5).strong()
-                            )
-                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
-                            .rounding(Rounding::same(8.0));
-
-                            if ui.add_sized([0.0, 26.0], shaders_btn).on_hover_text("Open video picture & shader controls").clicked() {
-                                events.push(PlayerEvent::ToggleShadersDrawer);
-                            }
-
-                            ui.add_space(3.0);
-                        }
-
-                        // Toy Calibration Drawer Toggle Button
-                        let dev_badge = format!("⚡ Toys ({})", intiface_stat.devices.len());
-                        let calib_color = if calibration_drawer_open { Color32::from_rgb(0, 240, 255) } else { Color32::from_rgb(180, 195, 215) };
-                        let calib_btn = egui::Button::new(
-                            RichText::new(dev_badge).color(calib_color).size(11.5).strong()
-                        )
-                        .fill(if calibration_drawer_open { Color32::from_rgba_unmultiplied(0, 240, 255, 30) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 12) })
-                        .stroke(Stroke::new(1.0_f32, if calibration_drawer_open { Color32::from_rgb(0, 240, 255) } else { Color32::from_white_alpha(25) }))
-                        .rounding(Rounding::same(8.0));
-
-                        if ui.add_sized([0.0, 26.0], calib_btn).on_hover_text("Open Live Haptic & Motor Calibration Drawer").clicked() {
-                            events.push(PlayerEvent::ToggleToysDrawer);
-                        }
-
-                        ui.add_space(3.0);
-
-                        // Intiface Connection Pill
-                        let (pill_txt, pill_col, pill_bg) = match intiface_stat.status {
-                            ConnectionStatus::Connected => {
-                                let ping = match intiface_stat.ping_ms {
-                                    Some(p) => format!(" • {}ms", p),
-                                    None => String::new(),
-                                };
-                                (format!("• Synced{}", ping), Color32::from_rgb(52, 211, 153), Color32::from_rgb(6, 78, 59))
-                            }
-                            ConnectionStatus::Connecting => ("• Connecting...".to_string(), Color32::from_rgb(250, 204, 21), Color32::from_rgb(113, 63, 18)),
-                            ConnectionStatus::Reconnecting => ("• Reconnecting...".to_string(), Color32::from_rgb(251, 146, 60), Color32::from_rgb(124, 45, 18)),
-                            ConnectionStatus::Disconnected => ("• Offline".to_string(), Color32::from_rgb(248, 113, 113), Color32::from_rgb(127, 29, 29)),
-                        };
-
-                        let pill_btn = egui::Button::new(
-                            RichText::new(pill_txt).color(pill_col).strong().size(11.0)
-                        )
-                        .fill(pill_bg)
-                        .stroke(Stroke::new(1.0_f32, pill_col.gamma_multiply(0.4)))
-                        .rounding(Rounding::same(8.0));
-
-                        if ui.add_sized([0.0, 26.0], pill_btn).on_hover_text("Toggle Hardware Calibration").clicked() {
-                            events.push(PlayerEvent::ToggleToysDrawer);
-                        }
-
-                        ui.add_space(3.0);
-
-                        // AI Generation shortcut / Live background indicator
-                        if let Some(ref vid_path) = metrics.current_video_path {
-                            let is_generating_this = ai_generating_video == Some(vid_path);
-                            let (btn_txt, btn_bg, btn_stroke, tooltip) = if is_generating_this {
-                                let time = ctx.input(|i| i.time);
-                                let pulse = ((time * 4.0).sin() * 0.5 + 0.5) as f32;
-                                let a = (40.0 + 50.0 * pulse) as u8;
-                                (
-                                    "⏱ Generating AI...",
-                                    Color32::from_rgba_unmultiplied(0, 240, 255, a),
-                                    Color32::from_rgb(0, 240, 255),
-                                    "AI funscript generation in progress in background... Click to view details",
-                                )
-                            } else {
-                                (
-                                    "✨ AI",
-                                    Color32::from_rgba_unmultiplied(0, 240, 255, 20),
-                                    Color32::from_rgba_unmultiplied(0, 240, 255, 60),
-                                    "Generate AI funscript for this video",
-                                )
-                            };
-
-                            let ai_btn = egui::Button::new(
-                                RichText::new(btn_txt).color(Color32::from_rgb(0, 240, 255)).size(11.0).strong()
-                            )
-                            .fill(btn_bg)
-                            .stroke(Stroke::new(1.0_f32, btn_stroke))
-                            .rounding(Rounding::same(8.0));
-
-                            if ui.add_sized([0.0, 26.0], ai_btn).on_hover_text(tooltip).clicked() {
-                                events.push(PlayerEvent::OpenAiDialog(vid_path.clone()));
-                            }
-                        }
-                    });
-                });
-            });
-        }
-
-        // 7. Floating Bottom OSD Bar (Full-width Timeline + Controls)
-        if osd_alpha > 0.01 {
-            let bot_margin = if is_fullscreen { 24.0 } else { 14.0 };
-            let bot_w = (screen_rect.width() - 40.0).clamp(400.0, 1300.0);
-            let bot_h = 96.0;
-            let bot_rect = Rect::from_center_size(
-                Pos2::new(screen_rect.center().x, screen_rect.max.y - bot_margin - bot_h / 2.0),
-                Vec2::new(bot_w, bot_h),
-            );
-
-            let bg_a = (225.0 * osd_alpha) as u8;
-            let stroke_a = (55.0 * osd_alpha) as u8;
-            ui.painter().rect_filled(bot_rect, 14.0, Color32::from_rgba_unmultiplied(10, 14, 24, bg_a));
-            ui.painter().rect_stroke(bot_rect, 14.0, Stroke::new(1.0_f32, Color32::from_white_alpha(stroke_a)));
-
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bot_rect.shrink(10.0)), |bot_ui| {
-                // ROW 1: Heatmap Timeline Widget
-                let cache_secs = embedded_player.as_ref().and_then(|p| p.get_demuxer_cache_time());
-                let current_video_path = metrics.current_video_path.as_deref();
-                let timeline = TimelineWidget::new(cur_secs, dur_secs, metrics)
-                    .buffer_secs(cache_secs)
-                    .track_height(30.0)
-                    .thumbnail_manager(Some(thumbnails), current_video_path);
-
-                let action = timeline.show(bot_ui);
-                if action.drag_started {
-                    events.push(PlayerEvent::SetScrubbing(true));
-                }
-                if let Some(seek_s) = action.seek_to_sec {
-                    events.push(PlayerEvent::SeekAbsolute(seek_s));
-                }
-                if action.drag_stopped {
-                    events.push(PlayerEvent::SetScrubbing(false));
-                }
-
-                bot_ui.add_space(4.0);
-
-                // ROW 2: Playback Transport Controls
-                bot_ui.horizontal_centered(|ui| {
-                    let nav_btn = |icon: &'static str| {
-                        egui::Button::new(RichText::new(icon).size(13.0).color(Color32::from_rgb(220, 230, 245)))
-                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
-                            .rounding(Rounding::same(8.0))
-                    };
-
-                    // Left Transport Controls
-                    if ui.add_sized([28.0, 28.0], nav_btn("⏮")).on_hover_text("Previous video [P]").clicked() {
-                        events.push(PlayerEvent::PlayPrev);
-                    }
-                    if ui.add_sized([28.0, 28.0], nav_btn("◀|")).on_hover_text("Step backward 1 frame [,]").clicked() {
-                        events.push(PlayerEvent::FrameStepBack);
-                    }
-
-                    // Primary Play/Pause Button with glowing accent
-                    let (play_icon, play_bg, play_border) = if mpv_stat.paused {
-                        ("▶ Play", Color32::from_rgb(2, 132, 199), Color32::from_rgb(0, 240, 255))
-                    } else {
-                        ("⏸ Pause", Color32::from_rgb(180, 83, 9), Color32::from_rgb(245, 158, 11))
-                    };
-
-                    let play_btn = egui::Button::new(
-                        RichText::new(play_icon).color(Color32::WHITE).strong().size(13.0)
-                    )
-                    .fill(play_bg)
-                    .stroke(Stroke::new(1.2_f32, play_border))
-                    .rounding(Rounding::same(10.0));
-
-                    if ui.add_sized([0.0, 28.0], play_btn).on_hover_text("Play/Pause [Space]").clicked() {
-                        events.push(PlayerEvent::TogglePause);
-                    }
-
-                    if ui.add_sized([28.0, 28.0], nav_btn("|▶")).on_hover_text("Step forward 1 frame [.]").clicked() {
-                        events.push(PlayerEvent::FrameStepForward);
-                    }
-                    if ui.add_sized([28.0, 28.0], nav_btn("⏭")).on_hover_text("Next video [N]").clicked() {
-                        events.push(PlayerEvent::PlayNext);
-                    }
-
-                    ui.add_space(6.0);
-
-                    // Timecode display
-                    let cur_str = format_time(cur_secs);
-                    let dur_str = format_time(dur_secs);
-                    let rem_str = format!("-{}", format_time((dur_secs - cur_secs).max(0.0)));
-                    ui.label(RichText::new(cur_str).size(12.5).strong().color(Color32::from_rgb(0, 240, 255)));
-                    ui.label(RichText::new(format!("/ {} ({})", dur_str, rem_str)).size(11.0).color(Color32::from_rgb(148, 163, 184)));
-
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    let is_compact = screen_rect.width() < 960.0;
-
-                    // Volume slider & speaker mute toggle with hover scroll wheel support
-                    let vol_ui_response = ui.horizontal(|ui| {
-                        let vol_icon = if volume <= 0.0 { "🔇" } else if volume < 50.0 { "🔉" } else { "🔊" };
-                        let vol_btn = egui::Button::new(RichText::new(vol_icon).size(12.5).color(Color32::from_rgb(220, 230, 245)))
-                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
-                            .rounding(Rounding::same(8.0));
-                        if ui.add_sized([28.0, 28.0], vol_btn).on_hover_text("Click to mute/unmute [M]").clicked() {
-                            events.push(PlayerEvent::ToggleMute);
-                        }
-
-                        let mut vol = volume;
-                        let vol_slider = egui::Slider::new(&mut vol, 0.0..=100.0)
-                            .show_value(false)
-                            .trailing_fill(true);
-                        let slider_w = if is_compact { 50.0 } else { 70.0 };
-                        if ui.add_sized([slider_w, 20.0], vol_slider).changed() {
-                            events.push(PlayerEvent::SetVolume(vol));
-                        }
-
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(format!("{:.0}%", volume)).size(11.0).strong().color(Color32::from_rgb(180, 195, 215)));
-                    }).response;
-
-                    let is_vol_hovered = vol_ui_response.hovered()
-                        || pointer_pos.map_or(false, |p| vol_ui_response.rect.expand(4.0).contains(p));
-                    if is_vol_hovered {
-                        let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
-                        if scroll_y.abs() > 0.5 {
-                            let delta = if scroll_y.abs() >= 8.0 {
-                                scroll_y.signum() as f64 * 5.0
-                            } else {
-                                (scroll_y as f64 * 0.4).clamp(-2.5, 2.5)
-                            };
-                            events.push(PlayerEvent::AdjustVolume(delta));
-                        }
-                    }
-
-                    // Center: Live Mini Motor Status Badges (hidden on compact displays)
-                    if !is_compact {
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(8.0);
-
-                        let e1_pct = (metrics.edge_m1_power * 100.0).round() as u8;
-                        let e2_pct = (metrics.edge_m2_power * 100.0).round() as u8;
-                        let g1_pct = (metrics.gush_m1_power * 100.0).round() as u8;
-
-                        let telemetry_pill = |ui: &mut Ui, text: &str, bg: Color32, fg: Color32, tip: &str| {
-                            egui::Frame::none()
-                                .fill(bg)
-                                .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.35)))
-                                .rounding(Rounding::same(6.0))
-                                .inner_margin(egui::Margin::symmetric(7.0, 3.5))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(text).color(fg).strong().size(10.5))
-                                })
-                                .response
-                                .on_hover_text(tip);
-                        };
-
-                        telemetry_pill(
-                            ui,
-                            &format!("E1: {}%", e1_pct),
-                            Color32::from_rgba_unmultiplied(0, 240, 255, 25),
-                            COLOR_CYAN,
-                            "Edge Motor 1 (Prostate Tip)",
-                        );
-
-                        ui.add_space(4.0);
-
-                        telemetry_pill(
-                            ui,
-                            &format!("E2: {}%", e2_pct),
-                            Color32::from_rgba_unmultiplied(245, 158, 11, 25),
-                            COLOR_AMBER,
-                            "Edge Motor 2 (Perineum Base)",
-                        );
-
-                        ui.add_space(4.0);
-
-                        telemetry_pill(
-                            ui,
-                            &format!("G: {}%", g1_pct),
-                            Color32::from_rgba_unmultiplied(244, 63, 94, 25),
-                            COLOR_ROSE,
-                            "Gush Motor (Suction / Thrust)",
-                        );
-                    }
-
-                    // Right Actions: Fullscreen, Speed Slider, Shuffle, Loop
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Fullscreen button
-                        let fs_icon = if is_compact {
-                            "⛶"
-                        } else if is_fullscreen {
-                            "⛶ Exit"
-                        } else {
-                            "⛶ Fullscreen"
-                        };
-                        let fs_btn = egui::Button::new(RichText::new(fs_icon).size(11.5).strong().color(Color32::from_rgb(220, 230, 245)))
-                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
-                            .rounding(Rounding::same(8.0));
-                        if ui.add_sized([0.0, 28.0], fs_btn).on_hover_text("Toggle fullscreen [F]").clicked() {
-                            events.push(PlayerEvent::ToggleFullscreen);
-                        }
-
-                        ui.add_space(4.0);
-
-                        // Screenshot button (non-compact bar; also available in » More & Context Menu)
-                        if !is_compact {
-                            let shot_btn = egui::Button::new(
-                                RichText::new("🖥").size(12.0).color(Color32::from_rgb(220, 230, 245)),
-                            )
-                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
-                            .rounding(Rounding::same(8.0));
-                            if ui.add_sized([28.0, 28.0], shot_btn).on_hover_text("Save Screenshot [S]").clicked() {
-                                events.push(PlayerEvent::TakeScreenshot);
-                            }
-                            ui.add_space(4.0);
-                        }
-
-                        // Speed slider (0.25x to 2.50x in 0.05 steps)
-                        let mut spd = mpv_stat.speed;
-                        let spd_slider = egui::Slider::new(&mut spd, 0.25..=2.50)
-                            .step_by(0.05)
-                            .custom_formatter(|n, _| format!("{:.2}x", n))
-                            .trailing_fill(true);
-                        let spd_w = if is_compact { 65.0 } else { 80.0 };
-                        let spd_resp = ui.add_sized([spd_w, 20.0], spd_slider).on_hover_text("Playback speed (0.25x - 2.50x). Secondary click to reset to 1.0x.");
-                        if spd_resp.changed() {
-                            events.push(PlayerEvent::SetSpeed(spd));
-                        }
-                        if spd_resp.secondary_clicked() {
-                            events.push(PlayerEvent::SetSpeed(1.0));
-                        }
-
-                        ui.add_space(4.0);
-
-                        // Repeat mode toggle (Off -> All -> 1)
-                        let rep_active = repeat_mode != PlaybackRepeatMode::Off;
-                        let (rep_bg, rep_stroke, rep_col) = if rep_active {
-                            (
-                                Color32::from_rgba_unmultiplied(0, 240, 255, 30),
-                                Stroke::new(1.0_f32, Color32::from_rgb(0, 240, 255)),
-                                Color32::from_rgb(0, 240, 255),
-                            )
-                        } else {
-                            (
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 12),
-                                Stroke::new(1.0_f32, Color32::from_white_alpha(25)),
-                                Color32::from_rgb(148, 163, 184),
-                            )
-                        };
-                        let rep_label = format!("🔁 {}", repeat_mode.short_label());
-                        let rep_btn = egui::Button::new(RichText::new(rep_label).color(rep_col).size(11.0).strong())
-                            .fill(rep_bg)
-                            .stroke(rep_stroke)
-                            .rounding(Rounding::same(8.0));
-                        if ui
-                            .add_sized([0.0, 28.0], rep_btn)
-                            .on_hover_text(format!("Repeat mode: {} [R]", repeat_mode.display_name()))
-                            .clicked()
-                        {
-                            events.push(PlayerEvent::CycleRepeatMode);
-                        }
-
-                        ui.add_space(4.0);
-
-                        // Shuffle toggle with active highlight
-                        let (shuf_bg, shuf_stroke, shuf_col) = if shuffle_mode {
-                            (
-                                Color32::from_rgba_unmultiplied(52, 211, 153, 30),
-                                Stroke::new(1.0_f32, Color32::from_rgb(52, 211, 153)),
-                                Color32::from_rgb(52, 211, 153),
-                            )
-                        } else {
-                            (
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 12),
-                                Stroke::new(1.0_f32, Color32::from_white_alpha(25)),
-                                Color32::from_rgb(148, 163, 184),
-                            )
-                        };
-                        let shuf_btn = egui::Button::new(RichText::new("🔀").color(shuf_col).size(12.0).strong())
-                            .fill(shuf_bg)
-                            .stroke(shuf_stroke)
-                            .rounding(Rounding::same(8.0));
-                        if ui.add_sized([28.0, 28.0], shuf_btn).on_hover_text("Toggle shuffle mode").clicked() {
-                            events.push(PlayerEvent::ToggleShuffle);
-                        }
-
-                        ui.add_space(4.0);
-
-                        // A-B Loop Toggle Button (F-16)
-                        let loop_active = metrics.a_b_loop.is_some();
-                        let loop_col = if loop_active { Color32::from_rgb(0, 240, 255) } else { Color32::from_rgb(148, 163, 184) };
-                        let loop_label = match metrics.a_b_loop {
-                            Some((a, b)) => format!("🔁 [{:.1}s-{:.1}s]", a, b),
-                            None => "🔁 Loop".to_string(),
-                        };
-                        let loop_btn = egui::Button::new(RichText::new(loop_label).color(loop_col).size(11.5).strong())
-                            .fill(if loop_active { Color32::from_rgba_unmultiplied(0, 240, 255, 30) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 12) })
-                            .stroke(Stroke::new(1.0_f32, if loop_active { Color32::from_rgb(0, 240, 255) } else { Color32::from_white_alpha(25) }))
-                            .rounding(Rounding::same(8.0));
-                        let loop_resp = ui.add_sized([0.0, 28.0], loop_btn).on_hover_text("A-B Loop (Click to set A / clear. Right-click for options. [ [ / ] / \\ ])");
-                        if loop_resp.clicked() {
-                            if loop_active {
-                                events.push(PlayerEvent::ClearLoop);
-                            } else {
-                                events.push(PlayerEvent::SetLoopA(cur_secs));
-                            }
-                        }
-                        loop_resp.context_menu(|ui| {
-                            if ui.button(format!("Set Loop Point A ({:.2}s) [ [ ]", cur_secs)).clicked() {
-                                events.push(PlayerEvent::SetLoopA(cur_secs));
-                                ui.close_menu();
-                            }
-                            if ui.button(format!("Set Loop Point B ({:.2}s) [ ] ]", cur_secs)).clicked() {
-                                events.push(PlayerEvent::SetLoopB(cur_secs));
-                                ui.close_menu();
-                            }
-                            if loop_active {
-                                ui.separator();
-                                if ui.button("Clear Loop [ \\ ]").clicked() {
-                                    events.push(PlayerEvent::ClearLoop);
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                    });
-                });
-            });
-        }
-
-        events
-    }
-}
-
-fn render_volume_hud(painter: &egui::Painter, video_rect: Rect, hud_time: Instant, hud_vol: f64) {
-    let elapsed = hud_time.elapsed().as_secs_f32();
-    if elapsed < 1.5 {
-        let alpha = ((1.5 - elapsed) / 0.3).clamp(0.0, 1.0);
-        let hud_w = 170.0;
-        let hud_h = 38.0;
-        let hud_rect = Rect::from_center_size(
-            Pos2::new(video_rect.center().x, video_rect.min.y + 86.0),
-            Vec2::new(hud_w, hud_h),
-        );
-        let bg_col = Color32::from_black_alpha((220.0 * alpha) as u8);
-        painter.rect_filled(hud_rect, 8.0, bg_col);
-        painter.rect_stroke(hud_rect, 8.0, Stroke::new(1.0_f32, Color32::from_white_alpha((70.0 * alpha) as u8)));
-
-        let text_col = Color32::from_white_alpha((255.0 * alpha) as u8);
-        let vol_icon = if hud_vol <= 0.0 { "🔇" } else if hud_vol < 50.0 { "🔉" } else { "🔊" };
-        painter.text(
-            Pos2::new(hud_rect.min.x + 14.0, hud_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            format!("{} {:.0}%", vol_icon, hud_vol),
-            egui::FontId::proportional(13.5),
-            text_col,
-        );
-
-        let bar_bg = Rect::from_min_max(
-            Pos2::new(hud_rect.min.x + 85.0, hud_rect.center().y - 3.5),
-            Pos2::new(hud_rect.max.x - 14.0, hud_rect.center().y + 3.5),
-        );
-        painter.rect_filled(bar_bg, 3.0, Color32::from_black_alpha((160.0 * alpha) as u8));
-        let fill_w = bar_bg.width() * (hud_vol as f32 / 100.0).clamp(0.0, 1.0);
-        let bar_fill = Rect::from_min_max(bar_bg.min, Pos2::new(bar_bg.min.x + fill_w, bar_bg.max.y));
-        painter.rect_filled(bar_fill, 3.0, Color32::from_rgba_unmultiplied(0, 240, 255, (255.0 * alpha) as u8));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use egui::Context;
-
-    #[test]
-    fn test_player_view_renders_without_panic() {
-        let ctx = Context::default();
-        let _ = ctx.run(Default::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let metrics = LivePlaybackMetrics::default();
-                let mpv_stat = MpvStatus::default();
-                let intiface_stat = IntifaceState::default();
-                let mut osd = OsdController::new();
-                let thumbs = ThumbnailManager::new();
-                let events = PlayerView::render(
-                    ctx,
-                    ui,
-                    10.0,
-                    100.0,
-                    100.0,
-                    None,
-                    None,
-                    false,
-                    AspectRatioMode::Auto,
-                    &mut None,
-                    None,
-                    &metrics,
-                    &mpv_stat,
-                    &intiface_stat,
-                    false,
-                    false,
-                    PlaybackRepeatMode::Off,
-                    false,
-                    &mut osd,
-                    &thumbs,
-                    None,
-                );
-                assert!(events.is_empty());
-            });
+        let subs: Vec<&MediaTrack> = tracks.iter().filter(|t| t.track_type == "sub").collect();
+        let none_selected = subs.iter().all(|t| !t.is_selected);
+        let off_btn = gtk4::Button::builder()
+            .label(if none_selected { "✔ Off" } else { "Off" })
+            .build();
+        off_btn.add_css_class("flat");
+        let w = Rc::downgrade(self);
+        off_btn.connect_clicked(move |_| {
+            if let Some(this) = w.upgrade() {
+                this.emit(PlayerEvent::DisableSubtitles);
+            }
         });
+        self.sub_tracks_box.append(&off_btn);
+
+        for t in subs {
+            let prefix = if t.is_selected { "✔ " } else { "" };
+            let lbl = gtk4::Label::builder()
+                .label(format!("{prefix}{}", t.display_name()))
+                .halign(gtk4::Align::Start)
+                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                .build();
+            let btn = gtk4::Button::builder().child(&lbl).build();
+            btn.add_css_class("flat");
+            let tid = t.id;
+            let w = Rc::downgrade(self);
+            btn.connect_clicked(move |_| {
+                if let Some(this) = w.upgrade() {
+                    this.emit(PlayerEvent::SelectSubtitleTrack(tid));
+                }
+            });
+            self.sub_tracks_box.append(&btn);
+        }
     }
 }

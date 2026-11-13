@@ -1,9 +1,12 @@
+pub mod ai_dialog;
 pub mod app;
 pub mod calibration_drawer;
+pub mod command_palette;
 pub mod debug_console;
 pub mod library_view;
 pub mod osd;
 pub mod player_view;
 pub mod settings_view;
+pub mod shortcuts_window;
 pub mod theme;
 pub mod timeline;

@@ -1,593 +1,1531 @@
-use crate::config::AppConfig;
-use crate::embedded_player::EmbeddedPlayer;
-use crate::intiface::{ConnectionStatus, IntifaceClient};
-use crate::sync_worker::{LivePlaybackMetrics, SyncWorker};
+use crate::config::{AppConfig, AspectRatioMode, MpvQualityPreset};
+use crate::intiface::{ConnectionStatus, DiscoveredDevice, IntifaceState};
+use crate::library::MediaItem;
+use crate::sync_worker::LivePlaybackMetrics;
+use crate::ui::timeline::format_time;
 use crate::vibration_mapper::{MotorConfig, VibrationMode};
-use egui::{Color32, Context, Frame, Id, RichText, Rounding, Stroke, Ui, Vec2};
-use parking_lot::RwLock;
-use std::sync::Arc;
+use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
 
+/// Active tab inside the Player right-side slide-over inspector (`AdwOverlaySplitView`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightDrawerTab {
     #[default]
-    Toys,
-    Shaders,
+    Haptics,
+    Picture,
+    Queue,
 }
 
-pub struct CalibrationDrawer;
-
-impl CalibrationDrawer {
-    /// Renders the live in-player calibration drawer. Returns `true` if the user requested opening the full Settings page.
-    pub fn render(
-        ctx: &Context,
-        open: &mut bool,
-        active_tab: &mut RightDrawerTab,
-        intiface: &Arc<IntifaceClient>,
-        config: &Arc<RwLock<AppConfig>>,
-        worker: &Arc<SyncWorker>,
-        metrics: &LivePlaybackMetrics,
-        embedded_player: &mut Option<EmbeddedPlayer>,
-    ) -> bool {
-        if !*open {
-            return false;
+impl RightDrawerTab {
+    pub fn stack_name(&self) -> &'static str {
+        match self {
+            Self::Haptics => "haptics",
+            Self::Picture => "picture",
+            Self::Queue => "queue",
         }
-
-        let mut is_open = *open;
-        let mut close_drawer = false;
-        let mut open_settings_page = false;
-        let stat = intiface.get_state();
-
-        egui::Window::new("⚡ Live Tuning")
-            .open(&mut is_open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(450.0)
-            .min_width(380.0)
-            .max_width(550.0)
-            .anchor(egui::Align2::RIGHT_TOP, [-8.0, 48.0])
-            .frame(
-                Frame::window(&ctx.style())
-                    .fill(Color32::from_rgba_unmultiplied(12, 16, 26, 248))
-                    .stroke(Stroke::new(1.2_f32, Color32::from_rgb(30, 45, 68)))
-                    .rounding(Rounding::same(12.0))
-                    .inner_margin(14.0),
-            )
-            .show(ctx, |ui| {
-                // Tab Header Navigation + Link to Full Settings Page
-                ui.horizontal(|ui| {
-                    let toys_sel = *active_tab == RightDrawerTab::Toys;
-                    if ui.selectable_label(toys_sel, RichText::new("⚡ Toys").strong().size(12.0)).clicked() {
-                        *active_tab = RightDrawerTab::Toys;
-                    }
-                    let shaders_sel = *active_tab == RightDrawerTab::Shaders;
-                    if ui.selectable_label(shaders_sel, RichText::new("🎨 Shaders").strong().size(12.0)).clicked() {
-                        *active_tab = RightDrawerTab::Shaders;
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("⚙ Settings ↗")
-                            .on_hover_text("Open dedicated Application Settings page")
-                            .clicked()
-                        {
-                            open_settings_page = true;
-                            close_drawer = true;
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                egui::ScrollArea::vertical()
-                    .max_height(ui.available_height().min(760.0))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        match *active_tab {
-                            RightDrawerTab::Shaders => {
-                                Self::render_shaders_tab(ui, config, embedded_player);
-                            }
-                            RightDrawerTab::Toys => {
-                                // 1. Header: Intiface Connection & Scan
-                        ui.horizontal_wrapped(|ui| {
-                            let (status_text, status_col) = match stat.status {
-                                ConnectionStatus::Connected => {
-                                    let ping_info = match (stat.ping_ms, stat.jitter_ms) {
-                                        (Some(p), Some(j)) => format!(" (RTT: {}ms, ±{}ms)", p, j),
-                                        (Some(p), None) => format!(" (RTT: {}ms)", p),
-                                        _ => String::new(),
-                                    };
-                                    (format!("• Connected{}", ping_info), Color32::from_rgb(74, 222, 128))
-                                }
-                                ConnectionStatus::Connecting => ("• Connecting...".to_string(), Color32::from_rgb(250, 204, 21)),
-                                ConnectionStatus::Reconnecting => ("• Reconnecting...".to_string(), Color32::from_rgb(251, 146, 60)),
-                                ConnectionStatus::Disconnected => ("• Offline".to_string(), Color32::from_rgb(248, 113, 113)),
-                            };
-                            ui.label(RichText::new(status_text).color(status_col).strong());
-
-                            ui.separator();
-                            let scan_label = if stat.is_scanning { "🔄 Scanning..." } else { "🔍 Scan" };
-                            if ui.add_enabled(stat.connected && !stat.is_scanning, egui::Button::new(scan_label)).clicked() {
-                                intiface.start_scanning();
-                            }
-                        });
-
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-
-                        // 2. Visual Rhythm Sync Guide
-                        Frame::none()
-                            .fill(Color32::from_rgb(18, 24, 38))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 45, 68)))
-                            .rounding(Rounding::same(8.0))
-                            .inner_margin(10.0)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("🎯 Rhythm Sync Guide:").strong().size(12.0));
-
-                                    let (circle_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
-                                    let painter = ui.painter();
-
-                                    let is_extrema = metrics.extrema_locked;
-                                    let pulse_val = ctx.animate_bool_with_time(Id::new("calib_sync_guide_pulse"), is_extrema, 0.12);
-
-                                    let base_col = Color32::from_rgb(30, 45, 68);
-                                    let flash_col = Color32::from_rgb(0, 240, 255);
-                                    let pulse_r = 5.0 + 4.0 * pulse_val;
-
-                                    painter.circle_filled(circle_rect.center(), 8.0, base_col);
-                                    painter.circle_filled(circle_rect.center(), pulse_r, flash_col.gamma_multiply(0.4 + 0.6 * pulse_val));
-                                    painter.circle_stroke(circle_rect.center(), pulse_r, Stroke::new(1.5_f32, flash_col));
-
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new("Flashes on stroke turnarounds.")
-                                            .size(10.5)
-                                            .color(Color32::from_rgb(148, 163, 184)),
-                                    );
-                                });
-                            });
-
-                        ui.add_space(6.0);
-
-                        // 3. Global Latency Offset
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Global Sync Offset:").strong());
-
-                            let mut global_offset = config.read().global_offset_ms;
-                            if ui.add(egui::Slider::new(&mut global_offset, -250..=250).suffix(" ms")).changed() {
-                                config.write().global_offset_ms = global_offset;
-                                let _ = config.write().save();
-                            }
-
-                            if ui.small_button("-10ms").clicked() {
-                                config.write().global_offset_ms = (global_offset - 10).clamp(-500, 500);
-                                let _ = config.write().save();
-                            }
-                            if ui.small_button("+10ms").clicked() {
-                                config.write().global_offset_ms = (global_offset + 10).clamp(-500, 500);
-                                let _ = config.write().save();
-                            }
-                            if global_offset != 0 && ui.small_button("↺ 0ms").clicked() {
-                                config.write().global_offset_ms = 0;
-                                let _ = config.write().save();
-                            }
-                        });
-
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-
-                        // 4. Hardware Toy Assignment
-                        ui.collapsing("🔌 Hardware Toy Assignment", |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Edge 2:");
-                                let edge_text = match stat.edge_device_index {
-                                    Some(idx) => {
-                                        let name = stat.devices.iter().find(|d| d.index == idx)
-                                            .map(|d| d.name.as_str()).unwrap_or("Unknown");
-                                        format!("#{} ({})", idx, name)
-                                    }
-                                    None => "None Detected".to_string(),
-                                };
-
-                                egui::ComboBox::from_id_salt("drawer_edge_dev_combo")
-                                    .selected_text(edge_text)
-                                    .show_ui(ui, |ui| {
-                                        if ui.selectable_label(stat.user_assigned_edge.is_none(), "Auto-Detect").clicked() {
-                                            intiface.set_user_assigned_edge(None);
-                                        }
-                                        for dev in &stat.devices {
-                                            let label = format!("#{} {}", dev.index, dev.name);
-                                            if ui.selectable_label(stat.user_assigned_edge == Some(dev.index), label).clicked() {
-                                                intiface.set_user_assigned_edge(Some(dev.index));
-                                            }
-                                        }
-                                    });
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label("Gush 2:");
-                                let gush_text = match stat.gush_device_index {
-                                    Some(idx) => {
-                                        let name = stat.devices.iter().find(|d| d.index == idx)
-                                            .map(|d| d.name.as_str()).unwrap_or("Unknown");
-                                        format!("#{} ({})", idx, name)
-                                    }
-                                    None => "None Detected".to_string(),
-                                };
-
-                                egui::ComboBox::from_id_salt("drawer_gush_dev_combo")
-                                    .selected_text(gush_text)
-                                    .show_ui(ui, |ui| {
-                                        if ui.selectable_label(stat.user_assigned_gush.is_none(), "Auto-Detect").clicked() {
-                                            intiface.set_user_assigned_gush(None);
-                                        }
-                                        for dev in &stat.devices {
-                                            let label = format!("#{} {}", dev.index, dev.name);
-                                            if ui.selectable_label(stat.user_assigned_gush == Some(dev.index), label).clicked() {
-                                                intiface.set_user_assigned_gush(Some(dev.index));
-                                            }
-                                        }
-                                    });
-                            });
-
-                            if !stat.devices.is_empty() {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new("Connected Devices & Per-Toy Offsets:").strong().size(11.5));
-                                for dev in &stat.devices {
-                                    Frame::none()
-                                        .fill(Color32::from_rgb(20, 27, 42))
-                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(35, 48, 70)))
-                                        .rounding(Rounding::same(6.0))
-                                        .inner_margin(8.0)
-                                        .show(ui, |ui| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                let mut enabled = dev.enabled;
-                                                if ui.checkbox(&mut enabled, "").changed() {
-                                                    intiface.set_device_enabled(dev.index, enabled);
-                                                    let mut cfg = config.write();
-                                                    if enabled {
-                                                        cfg.disabled_devices.remove(&dev.name);
-                                                    } else {
-                                                        cfg.disabled_devices.insert(dev.name.clone());
-                                                    }
-                                                    let _ = cfg.save();
-                                                }
-
-                                                let title_col = if enabled { Color32::WHITE } else { Color32::GRAY };
-                                                ui.label(RichText::new(format!("#{} {}", dev.index, dev.display_name)).strong().color(title_col).size(11.5));
-
-                                                if dev.supports_linear {
-                                                    ui.label(RichText::new("[LINEAR]").size(9.5).color(Color32::from_rgb(0, 240, 255)));
-                                                }
-                                                if dev.supports_vibrate || dev.supports_scalar {
-                                                    ui.label(RichText::new("[VIBRATE]").size(9.5).color(Color32::from_rgb(168, 85, 247)));
-                                                }
-                                                if dev.supports_battery {
-                                                    let batt_text = match dev.battery_level {
-                                                        Some(b) => format!("🔋 {:.0}%", b * 100.0),
-                                                        None => "🔋 --%".to_string(),
-                                                    };
-                                                    ui.label(RichText::new(batt_text).size(9.5).color(Color32::from_rgb(52, 211, 153)).strong());
-                                                }
-
-                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                    if ui.small_button("⚡ Buzz").clicked() {
-                                                        if dev.supports_linear {
-                                                            intiface.send_linear(dev.index, 300, 1.0);
-                                                        } else if dev.supports_scalar || dev.supports_vibrate {
-                                                            intiface.send_vibrate_single(dev.index, 0, 0.6);
-                                                        }
-                                                    }
-                                                });
-                                            });
-
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new("Offset:").size(10.5).color(Color32::from_rgb(148, 163, 184)));
-                                                let mut dev_offset = dev.latency_offset_ms;
-                                                if ui.add(egui::Slider::new(&mut dev_offset, -250..=250).suffix(" ms")).changed() {
-                                                    intiface.set_device_latency_offset(dev.index, dev_offset);
-                                                    config.write().device_offsets_ms.insert(dev.name.clone(), dev_offset);
-                                                    let _ = config.write().save();
-                                                }
-                                                if dev_offset != 0 && ui.small_button("↺").clicked() {
-                                                    intiface.set_device_latency_offset(dev.index, 0);
-                                                    config.write().device_offsets_ms.remove(&dev.name);
-                                                    let _ = config.write().save();
-                                                }
-                                            });
-                                        });
-                                    ui.add_space(3.0);
-                                }
-                            } else {
-                                ui.label(
-                                    RichText::new("No toys detected via ws://127.0.0.1:12345. Turn toys on and click Scan.")
-                                        .size(10.5)
-                                        .color(Color32::from_rgb(245, 158, 11)),
-                                );
-                            }
-                        });
-
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-
-                        // 5. Motor Configurations
-                        let mut cfg = config.read().clone();
-                        let mut changed = false;
-
-                        // Edge 2 Motor 1 (Tip / Prostate)
-                        ui.collapsing("⚡ Edge 2: Motor 1 (Prostate Tip)", |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(format!("Live Power: {:.0}%", metrics.edge_m1_power * 100.0));
-                                if cfg.edge_m1.inverted {
-                                    ui.label(RichText::new("🔄 Inverted").size(11.0).color(Color32::from_rgb(255, 170, 0)));
-                                }
-                            });
-                            ui.add(egui::ProgressBar::new(metrics.edge_m1_power).animate(true).fill(Color32::from_rgb(0, 240, 255)));
-                            ui.add_space(4.0);
-                            changed |= Self::render_motor_controls(ui, &mut cfg.edge_m1, 0, 0, worker);
-                        });
-
-                        ui.add_space(4.0);
-
-                        // Edge 2 Motor 2 (Base / Body)
-                        ui.collapsing("⚡ Edge 2: Motor 2 (Perineum Base)", |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(format!("Live Power: {:.0}%", metrics.edge_m2_power * 100.0));
-                                if cfg.edge_m2.inverted {
-                                    ui.label(RichText::new("🔄 Inverted").size(11.0).color(Color32::from_rgb(255, 170, 0)));
-                                }
-                            });
-                            ui.add(egui::ProgressBar::new(metrics.edge_m2_power).animate(true).fill(Color32::from_rgb(41, 121, 255)));
-                            ui.add_space(4.0);
-                            changed |= Self::render_motor_controls(ui, &mut cfg.edge_m2, 0, 1, worker);
-                        });
-
-                        ui.add_space(4.0);
-
-                        // Gush 2 Motor 1
-                        ui.collapsing("🌸 Gush 2: Motor 1 (Stroker Vibration)", |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(format!("Live Power: {:.0}%", metrics.gush_m1_power * 100.0));
-                                if cfg.gush_m1.inverted {
-                                    ui.label(RichText::new("🔄 Inverted").size(11.0).color(Color32::from_rgb(255, 170, 0)));
-                                }
-                            });
-                            ui.add(egui::ProgressBar::new(metrics.gush_m1_power).animate(true).fill(Color32::from_rgb(244, 63, 94)));
-                            ui.add_space(4.0);
-                            changed |= Self::render_motor_controls(ui, &mut cfg.gush_m1, 1, 0, worker);
-                        });
-
-                        if changed {
-                            *config.write() = cfg.clone();
-                            let _ = cfg.save();
-                        }
-
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-
-                        // 6. Footer: Emergency Stop & Close
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("⛔ STOP ALL TOYS")
-                                            .color(Color32::WHITE)
-                                            .strong(),
-                                    )
-                                    .fill(Color32::from_rgb(220, 38, 38)),
-                                )
-                                .clicked()
-                            {
-                                intiface.emergency_stop_all();
-                            }
-
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("Close ×").clicked() {
-                                    close_drawer = true;
-                                }
-                            });
-                        });
-                    }
-                }
-            });
-        });
-
-        if close_drawer {
-            is_open = false;
-        }
-        *open = is_open;
-        open_settings_page
     }
+}
 
-    fn render_shaders_tab(
-        ui: &mut Ui,
-        config: &Arc<RwLock<AppConfig>>,
-        embedded_player: &mut Option<EmbeddedPlayer>,
-    ) {
-        ui.heading(RichText::new("Video Picture & Shaders").size(14.0).strong());
-        ui.label(
-            RichText::new("Real-time GPU color correction & anti-banding filters.")
-                .size(11.0)
-                .color(Color32::from_rgb(148, 163, 184)),
-        );
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
+/// Actions emitted by [`CalibrationInspector`] back to the main window controller.
+#[derive(Debug, Clone)]
+pub enum InspectorEvent {
+    TogglePanic,
+    ScanDevices,
+    OpenIntifaceSettings,
+    SetGlobalOffset(i64),
+    AssignEdgeDevice(Option<u32>),
+    AssignGushDevice(Option<u32>),
+    SetDeviceEnabled(u32, bool),
+    SetDeviceOffset(u32, i64),
+    TestPulseDevice(u32),
+    TestPulseMotor(u8, u32),
+    MotorConfigChanged(usize, MotorConfig),
+    SelectFunscript(PathBuf),
+    GenerateAiForCurrent,
+    SetAspectRatio(AspectRatioMode),
+    SetQualityPreset(MpvQualityPreset),
+    SetDeband(bool),
+    SetBrightness(f64),
+    SetContrast(f64),
+    SetGamma(f64),
+    SetSaturation(f64),
+    ResetPicture,
+    PlayQueueIndex(usize),
+    ToggleShuffle,
+    CycleRepeatMode,
+    ClearQueue,
+    CloseInspector,
+}
 
-        let mut changed = false;
-        let (mut bright, mut contrast, mut gamma, mut sat, mut deband) = {
-            let cfg = config.read();
-            (
-                cfg.video_brightness,
-                cfg.video_contrast,
-                cfg.video_gamma,
-                cfg.video_saturation,
-                cfg.video_deband,
-            )
+struct ChannelMeta {
+    channel_idx: usize,
+    dev_type: u8,
+    motor_idx: u32,
+    title: &'static str,
+    badge_css: &'static str,
+}
+
+type InspectorCallback = Rc<RefCell<Option<Box<dyn Fn(InspectorEvent)>>>>;
+type DeviceSig = (u32, bool, i64, Option<u32>, Option<u32>);
+
+struct MotorChannelCard {
+    row: adw::ExpanderRow,
+    enabled_switch: gtk4::Switch,
+    mute_btn: gtk4::ToggleButton,
+    solo_btn: gtk4::ToggleButton,
+    mode_combo: adw::ComboRow,
+    floor_spin: adw::SpinRow,
+    ceiling_spin: adw::SpinRow,
+    gamma_spin: adw::SpinRow,
+    offset_spin: adw::SpinRow,
+    smoothing_spin: adw::SpinRow,
+    prespin_spin: adw::SpinRow,
+    smooth_curves_switch: adw::SwitchRow,
+    extrema_switch: adw::SwitchRow,
+    invert_switch: adw::SwitchRow,
+    current_cfg: Rc<RefCell<MotorConfig>>,
+}
+
+impl MotorChannelCard {
+    fn new(
+        meta: ChannelMeta,
+        initial: &MotorConfig,
+        sync_guard: Rc<Cell<bool>>,
+        on_event: InspectorCallback,
+    ) -> Self {
+        let ChannelMeta {
+            channel_idx,
+            dev_type,
+            motor_idx,
+            title,
+            badge_css,
+        } = meta;
+        let current_cfg = Rc::new(RefCell::new(initial.clone()));
+        let row = adw::ExpanderRow::builder().title(title).build();
+        row.set_subtitle(initial.mode.display_name());
+
+        let dot = gtk4::Label::builder().label("•").build();
+        dot.add_css_class(badge_css);
+        row.add_prefix(&dot);
+
+        // Quick header controls (Enable / Mute / Solo / Pulse)
+        let mute_btn = gtk4::ToggleButton::builder()
+            .label("M")
+            .tooltip_text("Mute channel")
+            .valign(gtk4::Align::Center)
+            .active(initial.mute)
+            .build();
+        mute_btn.add_css_class("flat");
+        mute_btn.add_css_class("circular");
+
+        let solo_btn = gtk4::ToggleButton::builder()
+            .label("S")
+            .tooltip_text("Solo channel")
+            .valign(gtk4::Align::Center)
+            .active(initial.solo)
+            .build();
+        solo_btn.add_css_class("flat");
+        solo_btn.add_css_class("circular");
+
+        let pulse_btn = gtk4::Button::builder()
+            .icon_name("media-playback-start-symbolic")
+            .tooltip_text("Send 350ms test pulse")
+            .valign(gtk4::Align::Center)
+            .build();
+        pulse_btn.add_css_class("flat");
+        pulse_btn.add_css_class("circular");
+
+        let enabled_switch = gtk4::Switch::builder()
+            .active(initial.enabled)
+            .valign(gtk4::Align::Center)
+            .tooltip_text("Enable motor output")
+            .build();
+
+        row.add_suffix(&mute_btn);
+        row.add_suffix(&solo_btn);
+        row.add_suffix(&pulse_btn);
+        row.add_suffix(&enabled_switch);
+
+        // Mode ComboRow
+        let mode_names: Vec<&str> = VibrationMode::ALL.iter().map(|m| m.display_name()).collect();
+        let mode_model = gtk4::StringList::new(&mode_names);
+        let initial_mode_idx = VibrationMode::ALL
+            .iter()
+            .position(|m| *m == initial.mode)
+            .unwrap_or(0) as u32;
+        let mode_combo = adw::ComboRow::builder()
+            .title("Mapping Mode")
+            .subtitle(initial.mode.description())
+            .model(&mode_model)
+            .selected(initial_mode_idx)
+            .build();
+        row.add_row(&mode_combo);
+
+        let floor_spin = adw::SpinRow::with_range(0.0, 95.0, 1.0);
+        floor_spin.set_title("Min Floor (%)");
+        floor_spin.set_value((initial.floor * 100.0) as f64);
+        row.add_row(&floor_spin);
+
+        let ceiling_spin = adw::SpinRow::with_range(5.0, 100.0, 1.0);
+        ceiling_spin.set_title("Max Ceiling (%)");
+        ceiling_spin.set_value((initial.ceiling * 100.0) as f64);
+        row.add_row(&ceiling_spin);
+
+        let gamma_spin = adw::SpinRow::with_range(0.4, 3.0, 0.1);
+        gamma_spin.set_digits(2);
+        gamma_spin.set_title("Response Gamma");
+        gamma_spin.set_value(initial.gamma as f64);
+        row.add_row(&gamma_spin);
+
+        let offset_spin = adw::SpinRow::with_range(-300.0, 300.0, 5.0);
+        offset_spin.set_title("Channel Latency Offset (ms)");
+        offset_spin.set_value(initial.offset_ms as f64);
+        row.add_row(&offset_spin);
+
+        let smoothing_spin = adw::SpinRow::with_range(0.0, 400.0, 10.0);
+        smoothing_spin.set_title("Glide Smoothing (ms)");
+        smoothing_spin.set_value(initial.smoothing_ms as f64);
+        row.add_row(&smoothing_spin);
+
+        let prespin_spin = adw::SpinRow::with_range(0.0, 150.0, 5.0);
+        prespin_spin.set_title("Rotor Pre-Spin Lead (ms)");
+        prespin_spin.set_value(initial.pre_spin_ms as f64);
+        row.add_row(&prespin_spin);
+
+        let smooth_curves_switch = adw::SwitchRow::builder()
+            .title("Smooth Cosine Curves")
+            .active(initial.smooth_curves)
+            .build();
+        row.add_row(&smooth_curves_switch);
+
+        let extrema_switch = adw::SwitchRow::builder()
+            .title("Extrema Sync Scheduling")
+            .active(initial.extrema_sync)
+            .build();
+        row.add_row(&extrema_switch);
+
+        let invert_switch = adw::SwitchRow::builder()
+            .title("Invert Position / Stroke")
+            .active(initial.inverted)
+            .build();
+        row.add_row(&invert_switch);
+
+        // Emit helper
+        let emit_cfg = {
+            let sync_guard = sync_guard.clone();
+            let current_cfg = current_cfg.clone();
+            let on_event = on_event.clone();
+            Rc::new(move |mutate: &dyn Fn(&mut MotorConfig)| {
+                if sync_guard.get() {
+                    return;
+                }
+                let updated = {
+                    let mut c = current_cfg.borrow_mut();
+                    mutate(&mut c);
+                    c.clone()
+                };
+                if let Some(ref cb) = *on_event.borrow() {
+                    cb(InspectorEvent::MotorConfigChanged(channel_idx, updated));
+                }
+            })
         };
 
-        // Brightness
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Brightness:").strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:+.0}", bright)).color(Color32::from_rgb(0, 240, 255)));
-            });
-        });
-        changed |= ui.add(egui::Slider::new(&mut bright, -50.0..=50.0).show_value(false)).changed();
-        ui.add_space(4.0);
-
-        // Contrast
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Contrast:").strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:+.0}", contrast)).color(Color32::from_rgb(0, 240, 255)));
-            });
-        });
-        changed |= ui.add(egui::Slider::new(&mut contrast, -50.0..=50.0).show_value(false)).changed();
-        ui.add_space(4.0);
-
-        // Gamma
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Gamma (Shadows):").strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:+.0}", gamma)).color(Color32::from_rgb(0, 240, 255)));
-            });
-        });
-        changed |= ui.add(egui::Slider::new(&mut gamma, -50.0..=50.0).show_value(false)).changed();
-        ui.add_space(4.0);
-
-        // Saturation
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Saturation:").strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:+.0}", sat)).color(Color32::from_rgb(0, 240, 255)));
-            });
-        });
-        changed |= ui.add(egui::Slider::new(&mut sat, -50.0..=50.0).show_value(false)).changed();
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        // Deband filter
-        changed |= ui
-            .checkbox(&mut deband, RichText::new("✨ Anti-Banding Filter (Deband)").strong())
-            .on_hover_text("Removes color banding and compression artifacts in gradients and dark scenes")
-            .changed();
-
-        ui.add_space(10.0);
-
-        // Reset to Defaults
-        if ui
-            .button(RichText::new("↺ Reset Defaults").size(11.5))
-            .on_hover_text("Reset all picture tuning values to default 0 and deband on")
-            .clicked()
         {
-            bright = 0.0;
-            contrast = 0.0;
-            gamma = 0.0;
-            sat = 0.0;
-            deband = true;
-            changed = true;
+            let on_event = on_event.clone();
+            pulse_btn.connect_clicked(move |_| {
+                if let Some(ref cb) = *on_event.borrow() {
+                    cb(InspectorEvent::TestPulseMotor(dev_type, motor_idx));
+                }
+            });
+        }
+        {
+            let emit = emit_cfg.clone();
+            enabled_switch.connect_active_notify(move |sw| {
+                let val = sw.is_active();
+                emit(&|c| c.enabled = val);
+            });
+        }
+        {
+            let emit = emit_cfg.clone();
+            mute_btn.connect_toggled(move |btn| {
+                let val = btn.is_active();
+                emit(&|c| c.mute = val);
+            });
+        }
+        {
+            let emit = emit_cfg.clone();
+            solo_btn.connect_toggled(move |btn| {
+                let val = btn.is_active();
+                emit(&|c| c.solo = val);
+            });
+        }
+        {
+            let emit = emit_cfg.clone();
+            let row_ref = row.clone();
+            mode_combo.connect_selected_notify(move |combo| {
+                let idx = combo.selected() as usize;
+                if let Some(&mode) = VibrationMode::ALL.get(idx) {
+                    row_ref.set_subtitle(mode.display_name());
+                    combo.set_subtitle(mode.description());
+                    emit(&|c| c.mode = mode);
+                }
+            });
+        }
+        {
+            let emit = emit_cfg.clone();
+            floor_spin.connect_value_notify(move |s| {
+                let v = (s.value() / 100.0) as f32;
+                emit(&|c| c.floor = v.clamp(0.0, c.ceiling.max(0.05) - 0.01));
+            });
+        }
+        {
+            let emit = emit_cfg.clone();
+            ceiling_spin.connect_value_notify(move |s| {
+                let v = (s.value() / 100.0) as f32;
+                emit(&|c| c.ceiling = v.clamp(c.floor + 0.05, 1.0));
+            });
+        }
+        {
+            let emit = emit_cfg.clone();
+            gamma_spin.connect_value_notify(move |s| {
+                let v = s.value() as f32;
+                emit(&|c| c.gamma = v);
+            });
+        }
+        {
+            let emit = emit_cfg.clone();
+            offset_spin.connect_value_notify(move |s| {
+                let v = s.value().round() as i64;
+                emit(&|c| c.offset_ms = v);
+            });
+        }
+        {
+            let emit = emit_cfg.clone();
+            smoothing_spin.connect_value_notify(move |s| {
+                let v = s.value().round().max(0.0) as u32;
+                emit(&|c| c.smoothing_ms = v);
+            });
+        }
+        {
+            let emit = emit_cfg.clone();
+            prespin_spin.connect_value_notify(move |s| {
+                let v = s.value().round().max(0.0) as u32;
+                emit(&|c| c.pre_spin_ms = v);
+            });
+        }
+        {
+            let emit = emit_cfg.clone();
+            smooth_curves_switch.connect_active_notify(move |sw| {
+                let v = sw.is_active();
+                emit(&|c| c.smooth_curves = v);
+            });
+        }
+        {
+            let emit = emit_cfg.clone();
+            extrema_switch.connect_active_notify(move |sw| {
+                let v = sw.is_active();
+                emit(&|c| c.extrema_sync = v);
+            });
+        }
+        {
+            let emit = emit_cfg.clone();
+            invert_switch.connect_active_notify(move |sw| {
+                let v = sw.is_active();
+                emit(&|c| c.inverted = v);
+            });
         }
 
-        if changed {
-            {
-                let mut cfg = config.write();
-                cfg.video_brightness = bright;
-                cfg.video_contrast = contrast;
-                cfg.video_gamma = gamma;
-                cfg.video_saturation = sat;
-                cfg.video_deband = deband;
-                let _ = cfg.save();
-            }
-            if let Some(player) = embedded_player {
-                player.set_brightness(bright);
-                player.set_contrast(contrast);
-                player.set_gamma(gamma);
-                player.set_saturation(sat);
-                player.set_deband(deband);
-            }
+        Self {
+            row,
+            enabled_switch,
+            mute_btn,
+            solo_btn,
+            mode_combo,
+            floor_spin,
+            ceiling_spin,
+            gamma_spin,
+            offset_spin,
+            smoothing_spin,
+            prespin_spin,
+            smooth_curves_switch,
+            extrema_switch,
+            invert_switch,
+            current_cfg,
         }
     }
 
-    fn render_motor_controls(
-        ui: &mut Ui,
-        motor: &mut MotorConfig,
-        dev_type: u8,
-        actuator_idx: u32,
-        worker: &Arc<SyncWorker>,
-    ) -> bool {
-        let mut changed = false;
+    fn sync_from_config(&self, cfg: &MotorConfig) {
+        *self.current_cfg.borrow_mut() = cfg.clone();
+        self.row.set_subtitle(cfg.mode.display_name());
+        if self.enabled_switch.is_active() != cfg.enabled {
+            self.enabled_switch.set_active(cfg.enabled);
+        }
+        if self.mute_btn.is_active() != cfg.mute {
+            self.mute_btn.set_active(cfg.mute);
+        }
+        if self.solo_btn.is_active() != cfg.solo {
+            self.solo_btn.set_active(cfg.solo);
+        }
+        let mode_idx = VibrationMode::ALL
+            .iter()
+            .position(|m| *m == cfg.mode)
+            .unwrap_or(0) as u32;
+        if self.mode_combo.selected() != mode_idx {
+            self.mode_combo.set_selected(mode_idx);
+            self.mode_combo.set_subtitle(cfg.mode.description());
+        }
+        self.floor_spin.set_value((cfg.floor * 100.0) as f64);
+        self.ceiling_spin.set_value((cfg.ceiling * 100.0) as f64);
+        self.gamma_spin.set_value(cfg.gamma as f64);
+        self.offset_spin.set_value(cfg.offset_ms as f64);
+        self.smoothing_spin.set_value(cfg.smoothing_ms as f64);
+        self.prespin_spin.set_value(cfg.pre_spin_ms as f64);
+        self.smooth_curves_switch.set_active(cfg.smooth_curves);
+        self.extrema_switch.set_active(cfg.extrema_sync);
+        self.invert_switch.set_active(cfg.inverted);
+    }
+}
 
-        ui.horizontal_wrapped(|ui| {
-            changed |= ui.checkbox(&mut motor.enabled, "Enabled").changed();
-            changed |= ui.checkbox(&mut motor.mute, "Mute").changed();
-            changed |= ui.checkbox(&mut motor.solo, "Solo").changed();
-            changed |= ui
-                .checkbox(&mut motor.inverted, "Invert")
-                .on_hover_text("Invert funscript position (0% ↔ 100%) and stroke direction (Up ↔ Down) for this motor")
-                .changed();
+/// Right-hand slide-over inspector (`AdwOverlaySplitView` sidebar) with Haptics, Picture, and Queue tabs.
+pub struct CalibrationInspector {
+    root: gtk4::Box,
+    stack: gtk4::Stack,
+    tab_haptics_btn: gtk4::ToggleButton,
+    tab_picture_btn: gtk4::ToggleButton,
+    tab_queue_btn: gtk4::ToggleButton,
+    active_tab: Cell<RightDrawerTab>,
+    sync_guard: Rc<Cell<bool>>,
+    on_event: InspectorCallback,
+
+    // Haptics page widgets
+    panic_btn: gtk4::Button,
+    intiface_status_row: adw::ActionRow,
+    edge_assign_combo: adw::ComboRow,
+    gush_assign_combo: adw::ComboRow,
+    global_offset_spin: adw::SpinRow,
+    edge_m1_bar: gtk4::LevelBar,
+    edge_m1_pct: gtk4::Label,
+    edge_m2_bar: gtk4::LevelBar,
+    edge_m2_pct: gtk4::Label,
+    gush_m1_bar: gtk4::LevelBar,
+    gush_m1_pct: gtk4::Label,
+    rhythm_bar: gtk4::LevelBar,
+    devices_group: adw::PreferencesGroup,
+    device_rows: RefCell<Vec<adw::ExpanderRow>>,
+    last_device_sig: RefCell<Vec<DeviceSig>>,
+    motor_cards: [MotorChannelCard; 3],
+    script_combo: adw::ComboRow,
+    last_scripts_sig: RefCell<(Vec<PathBuf>, Option<PathBuf>)>,
+
+    // Picture page widgets
+    aspect_combo: adw::ComboRow,
+    quality_combo: adw::ComboRow,
+    deband_switch: adw::SwitchRow,
+    brightness_scale: gtk4::Scale,
+    contrast_scale: gtk4::Scale,
+    gamma_scale: gtk4::Scale,
+    saturation_scale: gtk4::Scale,
+
+    // Queue page widgets
+    queue_count_label: gtk4::Label,
+    shuffle_btn: gtk4::ToggleButton,
+    repeat_btn: gtk4::Button,
+    queue_list: gtk4::ListBox,
+    last_queue_sig: RefCell<(Vec<PathBuf>, Option<usize>)>,
+}
+
+impl CalibrationInspector {
+    pub fn new(initial_cfg: &AppConfig) -> Rc<Self> {
+        let sync_guard = Rc::new(Cell::new(false));
+        let on_event: InspectorCallback = Rc::new(RefCell::new(None));
+
+        let root = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .width_request(368)
+            .vexpand(true)
+            .build();
+        root.add_css_class("inspector-sidebar");
+
+        // Top segmented header + close button
+        let header_bar = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(8)
+            .margin_start(12)
+            .margin_end(10)
+            .margin_top(10)
+            .margin_bottom(8)
+            .build();
+
+        let seg_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .hexpand(true)
+            .halign(gtk4::Align::Start)
+            .build();
+        seg_box.add_css_class("linked");
+
+        let tab_haptics_btn = gtk4::ToggleButton::builder()
+            .label("Haptics")
+            .active(true)
+            .build();
+        let tab_picture_btn = gtk4::ToggleButton::builder().label("Picture").build();
+        let tab_queue_btn = gtk4::ToggleButton::builder().label("Queue").build();
+        tab_picture_btn.set_group(Some(&tab_haptics_btn));
+        tab_queue_btn.set_group(Some(&tab_haptics_btn));
+
+        seg_box.append(&tab_haptics_btn);
+        seg_box.append(&tab_picture_btn);
+        seg_box.append(&tab_queue_btn);
+
+        let close_btn = gtk4::Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text("Close Inspector")
+            .build();
+        close_btn.add_css_class("flat");
+        close_btn.add_css_class("circular");
+
+        header_bar.append(&seg_box);
+        header_bar.append(&close_btn);
+        root.append(&header_bar);
+        root.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+
+        let stack = gtk4::Stack::builder()
+            .vexpand(true)
+            .transition_type(gtk4::StackTransitionType::Crossfade)
+            .transition_duration(140)
+            .build();
+
+        // ===== PAGE 1: HAPTICS =====
+        let haptics_outer = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .vexpand(true)
+            .build();
+
+        let haptics_scroll = gtk4::ScrolledWindow::builder()
+            .vexpand(true)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .build();
+        let haptics_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(16)
+            .margin_start(14)
+            .margin_end(14)
+            .margin_top(12)
+            .margin_bottom(14)
+            .build();
+
+        // Intiface Group
+        let intiface_group = adw::PreferencesGroup::builder()
+            .title("Intiface Connection")
+            .build();
+        let scan_btn = gtk4::Button::builder()
+            .label("Scan")
+            .valign(gtk4::Align::Center)
+            .build();
+        scan_btn.add_css_class("flat");
+        let conn_settings_btn = gtk4::Button::builder()
+            .icon_name("preferences-system-symbolic")
+            .tooltip_text("Configure Intiface server URL")
+            .valign(gtk4::Align::Center)
+            .build();
+        conn_settings_btn.add_css_class("flat");
+        let header_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        header_actions.append(&scan_btn);
+        header_actions.append(&conn_settings_btn);
+        intiface_group.set_header_suffix(Some(&header_actions));
+
+        let intiface_status_row = adw::ActionRow::builder()
+            .title("Disconnected")
+            .subtitle(&initial_cfg.intiface_url)
+            .build();
+        intiface_group.add(&intiface_status_row);
+
+        let auto_model = gtk4::StringList::new(&["Auto Detect"]);
+        let edge_assign_combo = adw::ComboRow::builder()
+            .title("Edge 2 Assignment")
+            .model(&auto_model)
+            .selected(0)
+            .build();
+        intiface_group.add(&edge_assign_combo);
+
+        let auto_model2 = gtk4::StringList::new(&["Auto Detect"]);
+        let gush_assign_combo = adw::ComboRow::builder()
+            .title("Gush 2 Assignment")
+            .model(&auto_model2)
+            .selected(0)
+            .build();
+        intiface_group.add(&gush_assign_combo);
+
+        let global_offset_spin = adw::SpinRow::with_range(-500.0, 500.0, 10.0);
+        global_offset_spin.set_title("Global Sync Offset (ms)");
+        global_offset_spin.set_subtitle("Z / C keys adjust by ±10ms");
+        global_offset_spin.set_value(initial_cfg.global_offset_ms as f64);
+        intiface_group.add(&global_offset_spin);
+
+        haptics_box.append(&intiface_group);
+
+        // Live Level Bars + Rhythm Guide Group
+        let meters_group = adw::PreferencesGroup::builder()
+            .title("Live Output Telemetry")
+            .build();
+        let (e1_row, edge_m1_bar, edge_m1_pct) =
+            make_level_bar_row("Edge Tip (E1)", "meter-edge", "haptic-edge-label");
+        let (e2_row, edge_m2_bar, edge_m2_pct) =
+            make_level_bar_row("Edge Base (E2)", "meter-edge", "haptic-edge-label");
+        let (g1_row, gush_m1_bar, gush_m1_pct) =
+            make_level_bar_row("Gush (G1)", "meter-gush", "haptic-gush-label");
+        let (rhythm_row, rhythm_bar, _) =
+            make_level_bar_row("Rhythm Beat", "meter-rhythm", "caption");
+        meters_group.add(&e1_row);
+        meters_group.add(&e2_row);
+        meters_group.add(&g1_row);
+        meters_group.add(&rhythm_row);
+        haptics_box.append(&meters_group);
+
+        // Discovered Devices Group
+        let devices_group = adw::PreferencesGroup::builder()
+            .title("Hardware Devices")
+            .description("Connected Bluetooth / Intiface actuators")
+            .build();
+        haptics_box.append(&devices_group);
+
+        // Motor Channels Group
+        let motors_group = adw::PreferencesGroup::builder()
+            .title("Motor Channels")
+            .build();
+        let edge_m1_card = MotorChannelCard::new(
+            ChannelMeta {
+                channel_idx: 0,
+                dev_type: 0,
+                motor_idx: 0,
+                title: "Edge 2 • Tip (M1)",
+                badge_css: "haptic-edge-label",
+            },
+            &initial_cfg.edge_m1,
+            sync_guard.clone(),
+            on_event.clone(),
+        );
+        let edge_m2_card = MotorChannelCard::new(
+            ChannelMeta {
+                channel_idx: 1,
+                dev_type: 0,
+                motor_idx: 1,
+                title: "Edge 2 • Base (M2)",
+                badge_css: "haptic-edge-label",
+            },
+            &initial_cfg.edge_m2,
+            sync_guard.clone(),
+            on_event.clone(),
+        );
+        let gush_m1_card = MotorChannelCard::new(
+            ChannelMeta {
+                channel_idx: 2,
+                dev_type: 1,
+                motor_idx: 0,
+                title: "Gush 2 • Motor (M1)",
+                badge_css: "haptic-gush-label",
+            },
+            &initial_cfg.gush_m1,
+            sync_guard.clone(),
+            on_event.clone(),
+        );
+        motors_group.add(&edge_m1_card.row);
+        motors_group.add(&edge_m2_card.row);
+        motors_group.add(&gush_m1_card.row);
+        haptics_box.append(&motors_group);
+
+        // Active Funscript Group
+        let script_group = adw::PreferencesGroup::builder()
+            .title("Active Funscript")
+            .build();
+        let ai_btn = gtk4::Button::builder()
+            .icon_name("funsync-ai-symbolic")
+            .label("Generate AI")
+            .valign(gtk4::Align::Center)
+            .build();
+        ai_btn.add_css_class("flat");
+        script_group.set_header_suffix(Some(&ai_btn));
+
+        let empty_scripts = gtk4::StringList::new(&["No funscript loaded"]);
+        let script_combo = adw::ComboRow::builder()
+            .title("Funscript Track")
+            .model(&empty_scripts)
+            .sensitive(false)
+            .build();
+        script_group.add(&script_combo);
+        haptics_box.append(&script_group);
+
+        haptics_scroll.set_child(Some(&haptics_box));
+        haptics_outer.append(&haptics_scroll);
+
+        // Sticky Emergency Stop Footer
+        let panic_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .margin_start(14)
+            .margin_end(14)
+            .margin_top(8)
+            .margin_bottom(12)
+            .build();
+        let panic_btn = gtk4::Button::builder().hexpand(true).build();
+        let panic_inner = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(8)
+            .halign(gtk4::Align::Center)
+            .build();
+        panic_inner.append(&gtk4::Image::from_icon_name("funsync-panic-symbolic"));
+        let panic_label = gtk4::Label::new(Some("EMERGENCY STOP ALL"));
+        panic_inner.append(&panic_label);
+        panic_btn.set_child(Some(&panic_inner));
+        panic_btn.add_css_class("panic-stop-button");
+        panic_box.append(&panic_btn);
+        haptics_outer.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        haptics_outer.append(&panic_box);
+
+        stack.add_named(&haptics_outer, Some("haptics"));
+
+        // ===== PAGE 2: PICTURE =====
+        let picture_scroll = gtk4::ScrolledWindow::builder()
+            .vexpand(true)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .build();
+        let picture_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(16)
+            .margin_start(14)
+            .margin_end(14)
+            .margin_top(12)
+            .margin_bottom(14)
+            .build();
+
+        let render_group = adw::PreferencesGroup::builder()
+            .title("Aspect &amp; Quality")
+            .build();
+        let aspect_names: Vec<&str> = AspectRatioMode::ALL
+            .iter()
+            .map(|a| a.display_name())
+            .collect();
+        let aspect_combo = adw::ComboRow::builder()
+            .title("Aspect Ratio")
+            .model(&gtk4::StringList::new(&aspect_names))
+            .selected(
+                AspectRatioMode::ALL
+                    .iter()
+                    .position(|a| *a == initial_cfg.aspect_ratio)
+                    .unwrap_or(0) as u32,
+            )
+            .build();
+        render_group.add(&aspect_combo);
+
+        let quality_presets = [
+            MpvQualityPreset::Performance,
+            MpvQualityPreset::Balanced,
+            MpvQualityPreset::HighQuality,
+        ];
+        let quality_names: Vec<&str> = quality_presets.iter().map(|q| q.display_name()).collect();
+        let quality_combo = adw::ComboRow::builder()
+            .title("MPV Render Profile")
+            .model(&gtk4::StringList::new(&quality_names))
+            .selected(
+                quality_presets
+                    .iter()
+                    .position(|q| *q == initial_cfg.mpv_quality)
+                    .unwrap_or(1) as u32,
+            )
+            .build();
+        render_group.add(&quality_combo);
+
+        let deband_switch = adw::SwitchRow::builder()
+            .title("Hardware Deband Filter")
+            .subtitle("Reduces banding artifacts in dark scenes")
+            .active(initial_cfg.video_deband)
+            .build();
+        render_group.add(&deband_switch);
+        picture_box.append(&render_group);
+
+        let color_group = adw::PreferencesGroup::builder()
+            .title("Color Calibration")
+            .build();
+        let reset_picture_btn = gtk4::Button::builder()
+            .label("Reset All")
+            .valign(gtk4::Align::Center)
+            .build();
+        reset_picture_btn.add_css_class("flat");
+        color_group.set_header_suffix(Some(&reset_picture_btn));
+
+        let (b_row, brightness_scale) =
+            make_slider_row("Brightness", initial_cfg.video_brightness);
+        let (c_row, contrast_scale) = make_slider_row("Contrast", initial_cfg.video_contrast);
+        let (g_row, gamma_scale) = make_slider_row("Gamma", initial_cfg.video_gamma);
+        let (s_row, saturation_scale) =
+            make_slider_row("Saturation", initial_cfg.video_saturation);
+        color_group.add(&b_row);
+        color_group.add(&c_row);
+        color_group.add(&g_row);
+        color_group.add(&s_row);
+        picture_box.append(&color_group);
+
+        picture_scroll.set_child(Some(&picture_box));
+        stack.add_named(&picture_scroll, Some("picture"));
+
+        // ===== PAGE 3: QUEUE =====
+        let queue_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(8)
+            .margin_start(14)
+            .margin_end(14)
+            .margin_top(12)
+            .margin_bottom(14)
+            .build();
+
+        let queue_toolbar = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        let queue_count_label = gtk4::Label::builder()
+            .label("0 items")
+            .hexpand(true)
+            .halign(gtk4::Align::Start)
+            .build();
+        queue_count_label.add_css_class("dim-caption");
+
+        let shuffle_btn = gtk4::ToggleButton::builder()
+            .icon_name("media-playlist-shuffle-symbolic")
+            .tooltip_text("Shuffle Queue")
+            .active(initial_cfg.shuffle_mode)
+            .build();
+        shuffle_btn.add_css_class("flat");
+
+        let repeat_btn = gtk4::Button::builder()
+            .label(initial_cfg.repeat_mode.short_label())
+            .tooltip_text(initial_cfg.repeat_mode.display_name())
+            .build();
+        repeat_btn.add_css_class("flat");
+
+        let clear_queue_btn = gtk4::Button::builder()
+            .icon_name("edit-clear-all-symbolic")
+            .tooltip_text("Clear Queue")
+            .build();
+        clear_queue_btn.add_css_class("flat");
+
+        queue_toolbar.append(&queue_count_label);
+        queue_toolbar.append(&shuffle_btn);
+        queue_toolbar.append(&repeat_btn);
+        queue_toolbar.append(&clear_queue_btn);
+        queue_box.append(&queue_toolbar);
+
+        let queue_scroll = gtk4::ScrolledWindow::builder()
+            .vexpand(true)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .build();
+        let queue_list = gtk4::ListBox::builder()
+            .selection_mode(gtk4::SelectionMode::None)
+            .build();
+        queue_list.add_css_class("boxed-list");
+        queue_scroll.set_child(Some(&queue_list));
+        queue_box.append(&queue_scroll);
+
+        stack.add_named(&queue_box, Some("queue"));
+        root.append(&stack);
+
+        let inspector = Rc::new(Self {
+            root,
+            stack,
+            tab_haptics_btn,
+            tab_picture_btn,
+            tab_queue_btn,
+            active_tab: Cell::new(RightDrawerTab::Haptics),
+            sync_guard,
+            on_event,
+            panic_btn,
+            intiface_status_row,
+            edge_assign_combo,
+            gush_assign_combo,
+            global_offset_spin,
+            edge_m1_bar,
+            edge_m1_pct,
+            edge_m2_bar,
+            edge_m2_pct,
+            gush_m1_bar,
+            gush_m1_pct,
+            rhythm_bar,
+            devices_group,
+            device_rows: RefCell::new(Vec::new()),
+            last_device_sig: RefCell::new(Vec::new()),
+            motor_cards: [edge_m1_card, edge_m2_card, gush_m1_card],
+            script_combo,
+            last_scripts_sig: RefCell::new((Vec::new(), None)),
+            aspect_combo,
+            quality_combo,
+            deband_switch,
+            brightness_scale,
+            contrast_scale,
+            gamma_scale,
+            saturation_scale,
+            queue_count_label,
+            shuffle_btn,
+            repeat_btn,
+            queue_list,
+            last_queue_sig: RefCell::new((Vec::new(), None)),
         });
 
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Vibration Mode:").strong().size(12.0));
-            if motor.inverted {
-                ui.label(RichText::new("(Inverted)").size(10.5).color(Color32::from_rgb(255, 170, 0)));
-            }
-        });
-        egui::ComboBox::from_id_salt(format!("drawer_mode_{}_{}", dev_type, actuator_idx))
-            .selected_text(motor.mode.display_name())
-            .show_ui(ui, |ui| {
-                for m in &VibrationMode::ALL {
-                    if ui.selectable_value(&mut motor.mode, *m, m.display_name()).clicked() {
-                        changed = true;
+        inspector.wire_signals(
+            close_btn,
+            scan_btn,
+            conn_settings_btn,
+            ai_btn,
+            reset_picture_btn,
+            clear_queue_btn,
+        );
+        inspector
+    }
+
+    pub fn widget(&self) -> &gtk4::Box {
+        &self.root
+    }
+
+    pub fn active_tab(&self) -> RightDrawerTab {
+        self.active_tab.get()
+    }
+
+    pub fn set_tab(&self, tab: RightDrawerTab) {
+        self.active_tab.set(tab);
+        self.stack.set_visible_child_name(tab.stack_name());
+        match tab {
+            RightDrawerTab::Haptics => self.tab_haptics_btn.set_active(true),
+            RightDrawerTab::Picture => self.tab_picture_btn.set_active(true),
+            RightDrawerTab::Queue => self.tab_queue_btn.set_active(true),
+        }
+    }
+
+    pub fn connect_event<F>(&self, cb: F)
+    where
+        F: Fn(InspectorEvent) + 'static,
+    {
+        *self.on_event.borrow_mut() = Some(Box::new(cb));
+    }
+
+    fn emit(&self, ev: InspectorEvent) {
+        if self.sync_guard.get() {
+            return;
+        }
+        if let Some(ref cb) = *self.on_event.borrow() {
+            cb(ev);
+        }
+    }
+
+    fn wire_signals(
+        self: &Rc<Self>,
+        close_btn: gtk4::Button,
+        scan_btn: gtk4::Button,
+        conn_settings_btn: gtk4::Button,
+        ai_btn: gtk4::Button,
+        reset_picture_btn: gtk4::Button,
+        clear_queue_btn: gtk4::Button,
+    ) {
+        for (btn, tab) in [
+            (&self.tab_haptics_btn, RightDrawerTab::Haptics),
+            (&self.tab_picture_btn, RightDrawerTab::Picture),
+            (&self.tab_queue_btn, RightDrawerTab::Queue),
+        ] {
+            let weak = Rc::downgrade(self);
+            btn.connect_toggled(move |b| {
+                if b.is_active() {
+                    if let Some(this) = weak.upgrade() {
+                        this.active_tab.set(tab);
+                        this.stack.set_visible_child_name(tab.stack_name());
                     }
                 }
             });
-
-        ui.label(RichText::new(motor.mode.description()).size(10.0).color(Color32::from_rgb(148, 163, 184)));
-
-        ui.add_space(4.0);
-        ui.label(RichText::new(format!("Latency Offset: {} ms", motor.offset_ms)).strong().size(12.0));
-        ui.horizontal(|ui| {
-            if ui.small_button("-50ms").clicked() { motor.offset_ms -= 50; changed = true; }
-            if ui.small_button("-10ms").clicked() { motor.offset_ms -= 10; changed = true; }
-            if ui.small_button("+10ms").clicked() { motor.offset_ms += 10; changed = true; }
-            if ui.small_button("+50ms").clicked() { motor.offset_ms += 50; changed = true; }
-            if ui.small_button("Reset").clicked() { motor.offset_ms = 0; changed = true; }
-        });
-        changed |= ui.add(egui::Slider::new(&mut motor.offset_ms, -500..=500).text("ms")).changed();
-
-        ui.add_space(4.0);
-        ui.label(RichText::new("Intensity Limits:").strong().size(12.0));
-        changed |= ui.add(egui::Slider::new(&mut motor.floor, 0.0..=0.40).text("Floor (Min)")).changed();
-        changed |= ui.add(egui::Slider::new(&mut motor.ceiling, 0.40..=1.0).text("Ceiling (Max)")).changed();
-
-        ui.add_space(4.0);
-        ui.label(RichText::new("Response Curve (Gamma):").strong().size(12.0));
-        changed |= ui.add(egui::Slider::new(&mut motor.gamma, 0.5..=2.5).text("Curve")).changed();
-
-        ui.add_space(4.0);
-        ui.label(RichText::new("Smooth Transitions & Easing:").strong().size(12.0));
-        changed |= ui.checkbox(&mut motor.smooth_curves, "Smooth Stroke S-Curves").changed();
-        changed |= ui.add(egui::Slider::new(&mut motor.smoothing_ms, 0..=300).text("Glide (ms)")).changed();
-
-        ui.add_space(4.0);
-        ui.label(RichText::new("Rotor Inertia & Extrema Sync:").strong().size(12.0));
-        changed |= ui.add(egui::Slider::new(&mut motor.pre_spin_ms, 0..=100).text("Pre-Spin (ms)")).changed();
-        changed |= ui.checkbox(&mut motor.extrema_sync, "Extrema-Synchronized BLE Pacing").changed();
-
-        ui.add_space(6.0);
-        if ui.button(RichText::new("⚡ Test Buzz (0.4s)").strong().color(Color32::from_rgb(0, 240, 255))).clicked() {
-            worker.test_pulse_motor(dev_type, actuator_idx);
         }
 
-        changed
+        let weak = Rc::downgrade(self);
+        close_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(InspectorEvent::CloseInspector);
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.panic_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(InspectorEvent::TogglePanic);
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        scan_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(InspectorEvent::ScanDevices);
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        conn_settings_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(InspectorEvent::OpenIntifaceSettings);
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        ai_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(InspectorEvent::GenerateAiForCurrent);
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.global_offset_spin.connect_value_notify(move |s| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(InspectorEvent::SetGlobalOffset(s.value().round() as i64));
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.edge_assign_combo.connect_selected_notify(move |c| {
+            if let Some(this) = weak.upgrade() {
+                if this.sync_guard.get() {
+                    return;
+                }
+                let idx = c.selected() as usize;
+                let sig = this.last_device_sig.borrow();
+                let dev_idx = if idx == 0 {
+                    None
+                } else {
+                    sig.get(idx - 1).map(|d| d.0)
+                };
+                this.emit(InspectorEvent::AssignEdgeDevice(dev_idx));
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.gush_assign_combo.connect_selected_notify(move |c| {
+            if let Some(this) = weak.upgrade() {
+                if this.sync_guard.get() {
+                    return;
+                }
+                let idx = c.selected() as usize;
+                let sig = this.last_device_sig.borrow();
+                let dev_idx = if idx == 0 {
+                    None
+                } else {
+                    sig.get(idx - 1).map(|d| d.0)
+                };
+                this.emit(InspectorEvent::AssignGushDevice(dev_idx));
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.script_combo.connect_selected_notify(move |c| {
+            if let Some(this) = weak.upgrade() {
+                if this.sync_guard.get() {
+                    return;
+                }
+                let idx = c.selected() as usize;
+                if let Some(path) = this.last_scripts_sig.borrow().0.get(idx).cloned() {
+                    this.emit(InspectorEvent::SelectFunscript(path));
+                }
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.aspect_combo.connect_selected_notify(move |c| {
+            if let Some(this) = weak.upgrade() {
+                if let Some(&mode) = AspectRatioMode::ALL.get(c.selected() as usize) {
+                    this.emit(InspectorEvent::SetAspectRatio(mode));
+                }
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.quality_combo.connect_selected_notify(move |c| {
+            if let Some(this) = weak.upgrade() {
+                let presets = [
+                    MpvQualityPreset::Performance,
+                    MpvQualityPreset::Balanced,
+                    MpvQualityPreset::HighQuality,
+                ];
+                if let Some(&preset) = presets.get(c.selected() as usize) {
+                    this.emit(InspectorEvent::SetQualityPreset(preset));
+                }
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.deband_switch.connect_active_notify(move |s| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(InspectorEvent::SetDeband(s.is_active()));
+            }
+        });
+
+        let bind_pic_scale = |scale: &gtk4::Scale,
+                              make_ev: fn(f64) -> InspectorEvent| {
+            let weak = Rc::downgrade(self);
+            scale.connect_value_changed(move |s| {
+                if let Some(this) = weak.upgrade() {
+                    this.emit(make_ev(s.value()));
+                }
+            });
+        };
+        bind_pic_scale(&self.brightness_scale, InspectorEvent::SetBrightness);
+        bind_pic_scale(&self.contrast_scale, InspectorEvent::SetContrast);
+        bind_pic_scale(&self.gamma_scale, InspectorEvent::SetGamma);
+        bind_pic_scale(&self.saturation_scale, InspectorEvent::SetSaturation);
+
+        let weak = Rc::downgrade(self);
+        reset_picture_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(InspectorEvent::ResetPicture);
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.shuffle_btn.connect_toggled(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(InspectorEvent::ToggleShuffle);
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        repeat_btn_ref(&self.repeat_btn).connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(InspectorEvent::CycleRepeatMode);
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        clear_queue_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(InspectorEvent::ClearQueue);
+            }
+        });
     }
+
+    /// Synchronizes live telemetry, device lists, picture sliders, and playback queue at up to 60Hz
+    /// without rebuilding lists unless underlying items changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh(
+        self: &Rc<Self>,
+        cfg: &AppConfig,
+        intiface: &IntifaceState,
+        metrics: &LivePlaybackMetrics,
+        is_panic: bool,
+        queue: &[MediaItem],
+        queue_idx: Option<usize>,
+    ) {
+        self.sync_guard.set(true);
+
+        // Emergency stop button styling
+        if is_panic {
+            self.panic_btn.remove_css_class("panic-stop-button");
+            self.panic_btn.add_css_class("panic-active-button");
+            if let Some(inner) = self.panic_btn.child().and_downcast::<gtk4::Box>() {
+                if let Some(lbl) = inner.last_child().and_downcast::<gtk4::Label>() {
+                    lbl.set_text("PANIC ACTIVE • CLICK TO RESUME");
+                }
+            }
+        } else {
+            self.panic_btn.remove_css_class("panic-active-button");
+            self.panic_btn.add_css_class("panic-stop-button");
+            if let Some(inner) = self.panic_btn.child().and_downcast::<gtk4::Box>() {
+                if let Some(lbl) = inner.last_child().and_downcast::<gtk4::Label>() {
+                    lbl.set_text("EMERGENCY STOP ALL");
+                }
+            }
+        }
+
+        // Intiface connection header
+        let status_title = match intiface.status {
+            ConnectionStatus::Connected => format!(
+                "Connected ({})",
+                if intiface.server_name.is_empty() {
+                    "Intiface"
+                } else {
+                    &intiface.server_name
+                }
+            ),
+            other => other.display_name().to_string(),
+        };
+        let status_sub = if intiface.connected {
+            format!(
+                "{} device(s) • {}ms ping • {}ms jitter",
+                intiface.devices.len(),
+                intiface.ping_ms.unwrap_or(0),
+                intiface.jitter_ms.unwrap_or(0)
+            )
+        } else if let Some(ref err) = intiface.last_error {
+            err.clone()
+        } else {
+            cfg.intiface_url.clone()
+        };
+        self.intiface_status_row.set_title(&status_title);
+        self.intiface_status_row.set_subtitle(&status_sub);
+
+        // Level bars & Rhythm Guide pulse
+        self.edge_m1_bar.set_value(metrics.edge_m1_power.clamp(0.0, 1.0) as f64);
+        self.edge_m1_pct
+            .set_text(&format!("{:.0}%", metrics.edge_m1_power.clamp(0.0, 1.0) * 100.0));
+        self.edge_m2_bar.set_value(metrics.edge_m2_power.clamp(0.0, 1.0) as f64);
+        self.edge_m2_pct
+            .set_text(&format!("{:.0}%", metrics.edge_m2_power.clamp(0.0, 1.0) * 100.0));
+        self.gush_m1_bar.set_value(metrics.gush_m1_power.clamp(0.0, 1.0) as f64);
+        self.gush_m1_pct
+            .set_text(&format!("{:.0}%", metrics.gush_m1_power.clamp(0.0, 1.0) * 100.0));
+
+        let rhythm_val = metrics
+            .axis_positions
+            .get("stroke")
+            .copied()
+            .unwrap_or_else(|| {
+                if !metrics.curve_points.is_empty() && metrics.duration_ms > 0 {
+                    let frac = (metrics.playhead_ms as f64 / metrics.duration_ms as f64).clamp(0.0, 1.0);
+                    let idx = ((frac * (metrics.curve_points.len() - 1) as f64).round() as usize)
+                        .min(metrics.curve_points.len() - 1);
+                    metrics.curve_points[idx]
+                } else {
+                    0.0
+                }
+            });
+        self.rhythm_bar.set_value(rhythm_val.clamp(0.0, 1.0) as f64);
+
+        // Global offset + motor cards
+        if (self.global_offset_spin.value() - cfg.global_offset_ms as f64).abs() > 0.5 {
+            self.global_offset_spin.set_value(cfg.global_offset_ms as f64);
+        }
+        self.motor_cards[0].sync_from_config(&cfg.edge_m1);
+        self.motor_cards[1].sync_from_config(&cfg.edge_m2);
+        self.motor_cards[2].sync_from_config(&cfg.gush_m1);
+
+        // Rebuild devices section only when topology changes
+        let dev_sig: Vec<DeviceSig> = intiface
+            .devices
+            .iter()
+            .map(|d| {
+                (
+                    d.index,
+                    d.enabled,
+                    d.latency_offset_ms,
+                    intiface.user_assigned_edge,
+                    intiface.user_assigned_gush,
+                )
+            })
+            .collect();
+        if *self.last_device_sig.borrow() != dev_sig {
+            *self.last_device_sig.borrow_mut() = dev_sig;
+            self.rebuild_device_widgets(intiface);
+        }
+
+        // Available scripts combo
+        let scripts_sig = (
+            metrics.available_scripts.clone(),
+            metrics.current_primary_script_path.clone(),
+        );
+        if *self.last_scripts_sig.borrow() != scripts_sig {
+            *self.last_scripts_sig.borrow_mut() = scripts_sig;
+            self.rebuild_script_combo(metrics);
+        }
+
+        // Picture settings
+        let aspect_idx = AspectRatioMode::ALL
+            .iter()
+            .position(|a| *a == cfg.aspect_ratio)
+            .unwrap_or(0) as u32;
+        if self.aspect_combo.selected() != aspect_idx {
+            self.aspect_combo.set_selected(aspect_idx);
+        }
+        let q_presets = [
+            MpvQualityPreset::Performance,
+            MpvQualityPreset::Balanced,
+            MpvQualityPreset::HighQuality,
+        ];
+        let q_idx = q_presets
+            .iter()
+            .position(|q| *q == cfg.mpv_quality)
+            .unwrap_or(1) as u32;
+        if self.quality_combo.selected() != q_idx {
+            self.quality_combo.set_selected(q_idx);
+        }
+        if self.deband_switch.is_active() != cfg.video_deband {
+            self.deband_switch.set_active(cfg.video_deband);
+        }
+        if (self.brightness_scale.value() - cfg.video_brightness).abs() > 0.1 {
+            self.brightness_scale.set_value(cfg.video_brightness);
+        }
+        if (self.contrast_scale.value() - cfg.video_contrast).abs() > 0.1 {
+            self.contrast_scale.set_value(cfg.video_contrast);
+        }
+        if (self.gamma_scale.value() - cfg.video_gamma).abs() > 0.1 {
+            self.gamma_scale.set_value(cfg.video_gamma);
+        }
+        if (self.saturation_scale.value() - cfg.video_saturation).abs() > 0.1 {
+            self.saturation_scale.set_value(cfg.video_saturation);
+        }
+
+        // Queue tab
+        if self.shuffle_btn.is_active() != cfg.shuffle_mode {
+            self.shuffle_btn.set_active(cfg.shuffle_mode);
+        }
+        self.repeat_btn.set_label(cfg.repeat_mode.short_label());
+        self.repeat_btn
+            .set_tooltip_text(Some(cfg.repeat_mode.display_name()));
+
+        let queue_paths: Vec<PathBuf> = queue.iter().map(|m| m.video_path.clone()).collect();
+        let q_sig = (queue_paths, queue_idx);
+        if *self.last_queue_sig.borrow() != q_sig {
+            *self.last_queue_sig.borrow_mut() = q_sig;
+            self.rebuild_queue(queue, queue_idx);
+        }
+
+        self.sync_guard.set(false);
+    }
+
+    fn rebuild_device_widgets(self: &Rc<Self>, intiface: &IntifaceState) {
+        let mut names = vec!["Auto Detect".to_string()];
+        for d in &intiface.devices {
+            names.push(format!("#{} {}", d.index, d.display_name));
+        }
+        let str_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        self.edge_assign_combo
+            .set_model(Some(&gtk4::StringList::new(&str_refs)));
+        self.gush_assign_combo
+            .set_model(Some(&gtk4::StringList::new(&str_refs)));
+
+        let edge_sel = intiface
+            .user_assigned_edge
+            .and_then(|idx| intiface.devices.iter().position(|d| d.index == idx))
+            .map(|p| (p + 1) as u32)
+            .unwrap_or(0);
+        self.edge_assign_combo.set_selected(edge_sel);
+
+        let gush_sel = intiface
+            .user_assigned_gush
+            .and_then(|idx| intiface.devices.iter().position(|d| d.index == idx))
+            .map(|p| (p + 1) as u32)
+            .unwrap_or(0);
+        self.gush_assign_combo.set_selected(gush_sel);
+
+        for old in self.device_rows.borrow_mut().drain(..) {
+            self.devices_group.remove(&old);
+        }
+
+        if intiface.devices.is_empty() {
+            let empty_row = adw::ExpanderRow::builder()
+                .title("No Bluetooth/Intiface devices connected")
+                .subtitle("Click Scan or open Settings to check ws:// address")
+                .sensitive(false)
+                .build();
+            self.devices_group.add(&empty_row);
+            self.device_rows.borrow_mut().push(empty_row);
+            return;
+        }
+
+        for dev in &intiface.devices {
+            let row = build_device_row(dev, self.sync_guard.clone(), self.on_event.clone());
+            self.devices_group.add(&row);
+            self.device_rows.borrow_mut().push(row);
+        }
+    }
+
+    fn rebuild_script_combo(&self, metrics: &LivePlaybackMetrics) {
+        if metrics.available_scripts.is_empty() {
+            self.script_combo
+                .set_model(Some(&gtk4::StringList::new(&["No funscript found"])));
+            self.script_combo.set_selected(0);
+            self.script_combo.set_sensitive(false);
+            return;
+        }
+        let labels: Vec<String> = metrics
+            .available_scripts
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("script.funscript")
+                    .to_string()
+            })
+            .collect();
+        let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+        self.script_combo
+            .set_model(Some(&gtk4::StringList::new(&refs)));
+        let selected_idx = metrics
+            .current_primary_script_path
+            .as_ref()
+            .and_then(|cur| metrics.available_scripts.iter().position(|p| p == cur))
+            .unwrap_or(0) as u32;
+        self.script_combo.set_selected(selected_idx);
+        self.script_combo.set_sensitive(true);
+    }
+
+    fn rebuild_queue(self: &Rc<Self>, queue: &[MediaItem], active_idx: Option<usize>) {
+        while let Some(child) = self.queue_list.first_child() {
+            self.queue_list.remove(&child);
+        }
+        self.queue_count_label
+            .set_text(&format!("{} item(s)", queue.len()));
+
+        if queue.is_empty() {
+            let empty = adw::ActionRow::builder()
+                .title("Queue is empty")
+                .subtitle("Play a folder or playlist to build an active queue")
+                .build();
+            self.queue_list.append(&empty);
+            return;
+        }
+
+        for (idx, item) in queue.iter().enumerate() {
+            let is_active = active_idx == Some(idx);
+            let dur_str = item
+                .duration_secs
+                .map(format_time)
+                .unwrap_or_else(|| "--:--".to_string());
+            let sub = if item.primary_funscript.is_some() {
+                format!("{dur_str} • Scripted")
+            } else {
+                dur_str
+            };
+
+            let row = adw::ActionRow::builder()
+                .title(gtk4::glib::markup_escape_text(&item.title).as_str())
+                .subtitle(sub)
+                .activatable(true)
+                .build();
+            let prefix = gtk4::Image::from_icon_name(if is_active {
+                "media-playback-start-symbolic"
+            } else if item.primary_funscript.is_some() {
+                "funsync-script-symbolic"
+            } else {
+                "video-x-generic-symbolic"
+            });
+            row.add_prefix(&prefix);
+            if is_active {
+                row.add_css_class("accent");
+            }
+            let weak = Rc::downgrade(self);
+            row.connect_activated(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.emit(InspectorEvent::PlayQueueIndex(idx));
+                }
+            });
+            self.queue_list.append(&row);
+        }
+    }
+}
+
+fn repeat_btn_ref(b: &gtk4::Button) -> &gtk4::Button {
+    b
+}
+
+fn make_level_bar_row(title: &str, bar_css: &str, label_css: &str) -> (adw::ActionRow, gtk4::LevelBar, gtk4::Label) {
+    let row = adw::ActionRow::builder().title(title).build();
+    let box_right = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .valign(gtk4::Align::Center)
+        .build();
+    let bar = gtk4::LevelBar::builder()
+        .min_value(0.0)
+        .max_value(1.0)
+        .value(0.0)
+        .width_request(112)
+        .valign(gtk4::Align::Center)
+        .build();
+    bar.add_css_class(bar_css);
+    let pct = gtk4::Label::builder()
+        .label("0%")
+        .width_chars(4)
+        .xalign(1.0)
+        .build();
+    pct.add_css_class("numeric-tabular");
+    pct.add_css_class(label_css);
+
+    box_right.append(&bar);
+    box_right.append(&pct);
+    row.add_suffix(&box_right);
+    (row, bar, pct)
+}
+
+fn make_slider_row(title: &str, initial: f64) -> (adw::ActionRow, gtk4::Scale) {
+    let row = adw::ActionRow::builder().title(title).build();
+    let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, -100.0, 100.0, 1.0);
+    scale.set_value(initial);
+    scale.set_width_request(156);
+    scale.set_draw_value(true);
+    scale.set_value_pos(gtk4::PositionType::Left);
+    scale.set_valign(gtk4::Align::Center);
+    row.add_suffix(&scale);
+    (row, scale)
+}
+
+fn build_device_row(
+    dev: &DiscoveredDevice,
+    sync_guard: Rc<Cell<bool>>,
+    on_event: InspectorCallback,
+) -> adw::ExpanderRow {
+    let bat = dev
+        .battery_level
+        .map(|b| format!("Battery {:.0}%", b * 100.0))
+        .unwrap_or_else(|| "Connected".to_string());
+    let title = if dev.display_name.is_empty() {
+        &dev.name
+    } else {
+        &dev.display_name
+    };
+    let row = adw::ExpanderRow::builder()
+        .title(gtk4::glib::markup_escape_text(title).as_str())
+        .subtitle(format!("{bat} • {} actuator(s)", dev.actuators_count))
+        .build();
+
+    let en_switch = gtk4::Switch::builder()
+        .active(dev.enabled)
+        .valign(gtk4::Align::Center)
+        .build();
+    let dev_idx = dev.index;
+    {
+        let sync_guard = sync_guard.clone();
+        let on_event = on_event.clone();
+        en_switch.connect_active_notify(move |sw| {
+            if sync_guard.get() {
+                return;
+            }
+            if let Some(ref cb) = *on_event.borrow() {
+                cb(InspectorEvent::SetDeviceEnabled(dev_idx, sw.is_active()));
+            }
+        });
+    }
+    row.add_prefix(&en_switch);
+
+    let buzz_btn = gtk4::Button::builder()
+        .label("Buzz")
+        .valign(gtk4::Align::Center)
+        .build();
+    buzz_btn.add_css_class("flat");
+    {
+        let on_event = on_event.clone();
+        buzz_btn.connect_clicked(move |_| {
+            if let Some(ref cb) = *on_event.borrow() {
+                cb(InspectorEvent::TestPulseDevice(dev_idx));
+            }
+        });
+    }
+    row.add_suffix(&buzz_btn);
+
+    let offset_spin = adw::SpinRow::with_range(-500.0, 500.0, 5.0);
+    offset_spin.set_title("Device Offset (ms)");
+    offset_spin.set_value(dev.latency_offset_ms as f64);
+    offset_spin.connect_value_notify(move |s| {
+        if sync_guard.get() {
+            return;
+        }
+        if let Some(ref cb) = *on_event.borrow() {
+            cb(InspectorEvent::SetDeviceOffset(
+                dev_idx,
+                s.value().round() as i64,
+            ));
+        }
+    });
+    row.add_row(&offset_spin);
+
+    row
 }
