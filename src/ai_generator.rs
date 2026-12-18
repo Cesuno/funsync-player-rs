@@ -1,12 +1,16 @@
 use crate::config::AiInferStyle;
+use crate::ui::debug_console::{log as debug_log, LogLevel, LogSubsystem};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+
+const MAX_VIDEO_STATES: usize = 256;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AiStylePreset {
@@ -122,7 +126,20 @@ impl Default for AiJobParams {
     }
 }
 
+/// Deterministic 32-bit FNV-1a hash folded from 64-bit so script filenames stay identical across Rust versions.
 pub fn canonical_video_hash(video_path: &Path) -> String {
+    let canonical = std::fs::canonicalize(video_path).unwrap_or_else(|_| video_path.to_path_buf());
+    let path_str = canonical.to_string_lossy();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in path_str.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:08x}", (hash ^ (hash >> 32)) as u32)
+}
+
+/// Legacy `DefaultHasher`-based hash preserved as a read-only discovery fallback for older generated scripts.
+pub fn legacy_default_video_hash(video_path: &Path) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let canonical = std::fs::canonicalize(video_path).unwrap_or_else(|_| video_path.to_path_buf());
@@ -162,6 +179,7 @@ pub struct AiJobResult {
     pub output_path: PathBuf,
     pub bpm: f32,
     pub keyframes: usize,
+    #[allow(dead_code)]
     pub elapsed_secs: f32,
 }
 
@@ -171,10 +189,12 @@ pub enum AiJobState {
     Idle,
     Queued {
         video_path: PathBuf,
+        #[allow(dead_code)]
         output_path: PathBuf,
     },
     Running {
         video_path: PathBuf,
+        #[allow(dead_code)]
         output_path: PathBuf,
         started_at: Instant,
         status_msg: String,
@@ -257,6 +277,11 @@ pub fn build_infer_args(params: &AiJobParams) -> Vec<String> {
     args
 }
 
+fn shell_quote(arg: &str) -> String {
+    let escaped = arg.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
 fn build_infer_command(params: &AiJobParams, ai_dir: &Path, tmp_output_path: &Path) -> Command {
     let infer_py = ai_dir.join("infer.py");
     let shell_nix = ai_dir.join("shell.nix");
@@ -280,9 +305,10 @@ fn build_infer_command(params: &AiJobParams, ai_dir: &Path, tmp_output_path: &Pa
         c.env("FS_INFER", &infer_py);
         c.env("FS_INPUT", &params.video_path);
         c.env("FS_OUTPUT", tmp_output_path);
+        let quoted_extra: Vec<String> = extra_args.iter().map(|a| shell_quote(a)).collect();
         let run_str = format!(
             "python3 \"$FS_INFER\" --input \"$FS_INPUT\" --output \"$FS_OUTPUT\" {}",
-            extra_args.join(" ")
+            quoted_extra.join(" ")
         );
         c.arg(run_str);
         c
@@ -342,6 +368,7 @@ impl AiGenerator {
         }
     }
 
+    #[allow(dead_code)]
     pub fn queue_len(&self) -> usize {
         self.queue.lock().len()
     }
@@ -371,6 +398,7 @@ impl AiGenerator {
             .any(|j| j.params.video_path == video_path)
     }
 
+    #[allow(dead_code)]
     pub fn reset_state_for(&self, video_path: &Path) {
         self.per_video_states.write().remove(video_path);
         let mut st = self.state.write();
@@ -384,6 +412,7 @@ impl AiGenerator {
         }
     }
 
+    #[allow(dead_code)]
     pub fn clear_queue(&self) {
         let mut q = self.queue.lock();
         let mut pvs = self.per_video_states.write();
@@ -392,6 +421,52 @@ impl AiGenerator {
                 pvs.remove(&job.params.video_path);
             }
         }
+    }
+
+    fn insert_video_state(
+        per_video_states: &Arc<RwLock<HashMap<PathBuf, AiJobState>>>,
+        video_path: PathBuf,
+        st: AiJobState,
+    ) {
+        let mut pvs = per_video_states.write();
+        if pvs.len() >= MAX_VIDEO_STATES && !pvs.contains_key(&video_path) {
+            let stale_keys: Vec<PathBuf> = pvs
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    AiJobState::Success { .. } | AiJobState::Error { .. } | AiJobState::Idle => {
+                        Some(k.clone())
+                    }
+                    AiJobState::Running { .. } | AiJobState::Queued { .. } => None,
+                })
+                .take((pvs.len() + 1).saturating_sub(MAX_VIDEO_STATES))
+                .collect();
+            for k in stale_keys {
+                pvs.remove(&k);
+            }
+        }
+        pvs.insert(video_path, st);
+    }
+
+    /// Cancels either the active job (if running `video_path`) or removes it from the queue
+    /// without disturbing an unrelated running job.
+    pub fn cancel_job_for(&self, video_path: &Path) -> bool {
+        if self.is_running_for(video_path) {
+            self.cancel_current();
+            return true;
+        }
+        let removed = {
+            let mut q = self.queue.lock();
+            let before = q.len();
+            q.retain(|j| j.params.video_path != video_path);
+            q.len() < before
+        };
+        if removed {
+            let mut pvs = self.per_video_states.write();
+            if matches!(pvs.get(video_path), Some(AiJobState::Queued { .. })) {
+                pvs.remove(video_path);
+            }
+        }
+        removed
     }
 
     /// Cancels the active AI generation job (and leaves queued items only if not cleared).
@@ -581,18 +656,20 @@ impl AiGenerator {
             status_msg: "Extracting audio track & tracking beat onsets...".to_string(),
         };
         *state_clone.write() = running_state.clone();
-        per_video_states
-            .write()
-            .insert(video_path.clone(), running_state);
+        Self::insert_video_state(&per_video_states, video_path.clone(), running_state);
 
         std::thread::spawn(move || {
             let start = Instant::now();
             let mut cmd = build_infer_command(&params, &ai_dir, &tmp_output_path);
-            println!("🚀 [AiGenerator] Executing: {:?}", cmd);
+            debug_log(
+                LogSubsystem::General,
+                LogLevel::Info,
+                format!("AI job started for {}", video_path.display()),
+            );
 
             let spawn_res = cmd.spawn();
-            let output_res = match spawn_res {
-                Ok(child) => {
+            let exec_res = match spawn_res {
+                Ok(mut child) => {
                     let pid = child.id() as i32;
                     if job_counter_clone.load(Ordering::SeqCst) != my_job_id {
                         #[cfg(unix)]
@@ -603,11 +680,61 @@ impl AiGenerator {
                         return;
                     }
                     *active_pgid_clone.lock() = Some(pid);
-                    let res = child.wait_with_output();
+
+                    let stdout_pipe = child.stdout.take();
+                    let stderr_pipe = child.stderr.take();
+
+                    let stderr_thread = std::thread::spawn(move || {
+                        let mut err_lines = Vec::new();
+                        if let Some(pipe) = stderr_pipe {
+                            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                                if err_lines.len() < 40 {
+                                    err_lines.push(line);
+                                }
+                            }
+                        }
+                        err_lines.join("\n")
+                    });
+
+                    let mut stdout_lines = Vec::new();
+                    if let Some(pipe) = stdout_pipe {
+                        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                            let trimmed = line.trim().to_string();
+                            if !trimmed.is_empty()
+                                && job_counter_clone.load(Ordering::SeqCst) == my_job_id
+                            {
+                                let summary = if trimmed.len() > 110 {
+                                    let mut end = 107;
+                                    while !trimmed.is_char_boundary(end) {
+                                        end = end.saturating_sub(1);
+                                    }
+                                    format!("{}...", &trimmed[..end])
+                                } else {
+                                    trimmed.clone()
+                                };
+                                let updated = AiJobState::Running {
+                                    video_path: video_path.clone(),
+                                    output_path: output_path.clone(),
+                                    started_at: start,
+                                    status_msg: summary,
+                                };
+                                *state_clone.write() = updated.clone();
+                                Self::insert_video_state(
+                                    &per_video_states,
+                                    video_path.clone(),
+                                    updated,
+                                );
+                            }
+                            stdout_lines.push(line);
+                        }
+                    }
+
+                    let wait_res = child.wait();
+                    let stderr = stderr_thread.join().unwrap_or_default();
                     if job_counter_clone.load(Ordering::SeqCst) == my_job_id {
                         *active_pgid_clone.lock() = None;
                     }
-                    res
+                    wait_res.map(|status| (status, stdout_lines.join("\n"), stderr))
                 }
                 Err(e) => Err(e),
             };
@@ -617,36 +744,34 @@ impl AiGenerator {
                 return;
             }
 
-            match output_res {
-                Ok(output) => {
-                    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
-                    if !output.status.success() {
+            match exec_res {
+                Ok((status, stdout, stderr)) => {
+                    if !status.success() {
                         let _ = std::fs::remove_file(&tmp_output_path);
                         let err_text = if !stderr.is_empty() {
                             stderr.lines().take(5).collect::<Vec<_>>().join("\n")
                         } else {
                             stdout.lines().take(5).collect::<Vec<_>>().join("\n")
                         };
-                        eprintln!("❌ [AiGenerator] Failed: {}", err_text);
-                        let err_msg = format!("Process returned error code {}: {}", output.status, err_text);
+                        let err_msg = format!("Process returned error code {}: {}", status, err_text);
+                        debug_log(LogSubsystem::General, LogLevel::Error, err_msg.clone());
                         let err_state = AiJobState::Error {
                             video_path: video_path.clone(),
                             message: err_msg.clone(),
                         };
                         *state_clone.write() = err_state.clone();
-                        per_video_states.write().insert(video_path.clone(), err_state);
+                        Self::insert_video_state(&per_video_states, video_path.clone(), err_state);
                         on_complete(Err((video_path, err_msg)));
                     } else if let Err(rename_err) = std::fs::rename(&tmp_output_path, &output_path) {
                         let _ = std::fs::remove_file(&tmp_output_path);
                         let err_msg = format!("Failed to finalize output funscript: {}", rename_err);
+                        debug_log(LogSubsystem::General, LogLevel::Error, err_msg.clone());
                         let err_state = AiJobState::Error {
                             video_path: video_path.clone(),
                             message: err_msg.clone(),
                         };
                         *state_clone.write() = err_state.clone();
-                        per_video_states.write().insert(video_path.clone(), err_state);
+                        Self::insert_video_state(&per_video_states, video_path.clone(), err_state);
                         on_complete(Err((video_path, err_msg)));
                     } else {
                         let mut bpm = 0.0f32;
@@ -670,12 +795,16 @@ impl AiGenerator {
                         }
 
                         let elapsed = start.elapsed().as_secs_f32();
-                        println!(
-                            "✅ [AiGenerator] Success! Generated {} in {:.1}s ({} keyframes, {:.1} BPM)",
-                            output_path.display(),
-                            elapsed,
-                            keyframes,
-                            bpm
+                        debug_log(
+                            LogSubsystem::General,
+                            LogLevel::Info,
+                            format!(
+                                "AI script ready: {} ({:.1}s, {} keyframes, {:.1} BPM)",
+                                output_path.display(),
+                                elapsed,
+                                keyframes,
+                                bpm
+                            ),
                         );
 
                         let res = AiJobResult {
@@ -694,20 +823,20 @@ impl AiGenerator {
                             elapsed_secs: elapsed,
                         };
                         *state_clone.write() = ok_state.clone();
-                        per_video_states.write().insert(video_path, ok_state);
+                        Self::insert_video_state(&per_video_states, video_path, ok_state);
                         on_complete(Ok(res));
                     }
                 }
                 Err(err) => {
                     let _ = std::fs::remove_file(&tmp_output_path);
-                    eprintln!("❌ [AiGenerator] Failed to spawn nix-shell: {}", err);
                     let err_msg = format!("Failed to spawn process: {}", err);
+                    debug_log(LogSubsystem::General, LogLevel::Error, err_msg.clone());
                     let err_state = AiJobState::Error {
                         video_path: video_path.clone(),
                         message: err_msg.clone(),
                     };
                     *state_clone.write() = err_state.clone();
-                    per_video_states.write().insert(video_path.clone(), err_state);
+                    Self::insert_video_state(&per_video_states, video_path.clone(), err_state);
                     on_complete(Err((video_path, err_msg)));
                 }
             }
@@ -846,6 +975,11 @@ mod tests {
         let params_b2 = AiJobParams::new_for_video(&vid_b, &temp_dir, "ai");
         assert!(!gen.enqueue_generation(params_b2, temp_dir.clone(), false, |_| {}).unwrap());
         assert_eq!(gen.queue_len(), 1);
+
+        // cancel_job_for(&vid_b) unqueues vid_b without canceling running vid_a
+        assert!(gen.cancel_job_for(&vid_b));
+        assert_eq!(gen.queue_len(), 0);
+        assert!(gen.is_running_for(&vid_a));
 
         gen.clear_queue();
         assert_eq!(gen.queue_len(), 0);
