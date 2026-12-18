@@ -121,11 +121,15 @@ static FFPROBE_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
 fn resolve_ffprobe_bin() -> Option<&'static PathBuf> {
     FFPROBE_BIN
         .get_or_init(|| {
-            let candidates = [
+            let mut candidates = vec![
                 PathBuf::from("ffprobe"),
                 PathBuf::from("/run/current-system/sw/bin/ffprobe"),
-                PathBuf::from("/etc/profiles/per-user/user/bin/ffprobe"),
             ];
+            if let Ok(user) = std::env::var("USER") {
+                candidates.push(PathBuf::from(format!(
+                    "/etc/profiles/per-user/{user}/bin/ffprobe"
+                )));
+            }
             for cmd in candidates {
                 if let Ok(out) = std::process::Command::new(&cmd).arg("-version").output() {
                     if out.status.success() {

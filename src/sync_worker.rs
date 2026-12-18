@@ -1214,10 +1214,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_load_media_without_funscript() {
-        let mp3_path = std::path::Path::new("/tmp/sample_audio.mp3");
-        if !mp3_path.exists() {
-            return;
-        }
+        let temp_dir = std::env::temp_dir().join("funsync_test_no_funscript");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let mp3_path = temp_dir.join("sample_audio.mp3");
+        let _ = std::fs::write(&mp3_path, b"");
 
         let config = Arc::new(RwLock::new(AppConfig::default()));
         let mpv = MpvController::new();
@@ -1225,11 +1226,13 @@ mod tests {
         let worker = SyncWorker::new(config.clone(), mpv, intiface);
 
         // Load media without a funscript
-        worker.update_active_scripts_for_path(mp3_path);
+        worker.update_active_scripts_for_path(&mp3_path);
 
         let m = worker.get_metrics();
         assert!(!m.has_primary_script, "No funscript file on disk should mean no primary script");
-        assert_eq!(m.current_video_path.as_deref(), Some(mp3_path));
+        assert_eq!(m.current_video_path.as_deref(), Some(mp3_path.as_path()));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[tokio::test]

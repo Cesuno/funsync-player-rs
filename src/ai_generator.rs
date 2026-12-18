@@ -988,12 +988,16 @@ mod tests {
 
     #[test]
     fn test_ai_generation_execution_finishes_successfully() {
-        let sample_vid = PathBuf::from("/home/user/tmp/badboy.mp4");
+        let Some(sample_vid) = std::env::var_os("FUNSYNC_TEST_VIDEO").map(PathBuf::from) else {
+            return;
+        };
         if !sample_vid.exists() {
             return;
         }
 
-        let ai_dir = PathBuf::from("/tmp/audio-funscript-ai");
+        let Some(ai_dir) = std::env::var_os("FUNSYNC_TEST_AI_DIR").map(PathBuf::from) else {
+            return;
+        };
         if !ai_dir.join("infer.py").exists() {
             return;
         }
