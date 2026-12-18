@@ -31,6 +31,10 @@ pkgs.mkShell {
     pkg-config
     mpv
     ffmpeg
+    xorg-server
+    openbox
+    xdotool
+    mesa
     gsettings-desktop-schemas
     adwaita-icon-theme
     hicolor-icon-theme

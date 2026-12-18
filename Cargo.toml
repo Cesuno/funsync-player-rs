@@ -33,3 +33,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[[test]]
+name = "gui_e2e"
+harness = false
