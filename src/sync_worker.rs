@@ -2,12 +2,53 @@ use crate::config::AppConfig;
 use crate::funscript::Funscript;
 use crate::intiface::IntifaceClient;
 use crate::mpv_controller::MpvController;
-use parking_lot::RwLock;
+use crate::ui::debug_console::{log as debug_log, LogLevel, LogSubsystem};
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub const RECOGNIZED_AXES: [&str; 8] = [
+    "surge", "sway", "pitch", "roll", "twist", "yaw", "suction", "pump",
+];
+const AXIS_SURGE: usize = 0;
+const AXIS_SWAY: usize = 1;
+const AXIS_PITCH: usize = 2;
+const AXIS_ROLL: usize = 3;
+const AXIS_TWIST: usize = 4;
+const AXIS_YAW: usize = 5;
+const AXIS_SUCTION: usize = 6;
+const AXIS_PUMP: usize = 7;
+
+/// Fixed-size zero-allocation multi-axis telemetry array evaluated per active tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AxisPositions {
+    slots: [Option<f32>; 8],
+}
+
+impl AxisPositions {
+    #[inline]
+    pub fn set_slot(&mut self, idx: usize, val: f32) {
+        if idx < self.slots.len() {
+            self.slots[idx] = Some(val);
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, axis: &str) -> Option<&f32> {
+        RECOGNIZED_AXES
+            .iter()
+            .position(|&name| name == axis)
+            .and_then(|idx| self.slots[idx].as_ref())
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.slots = [None; 8];
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MotorSmoother {
@@ -117,10 +158,10 @@ pub struct LivePlaybackMetrics {
     pub curve_points: Arc<Vec<f32>>,
     pub extrema_locked: bool,
     pub current_primary_script_path: Option<PathBuf>,
-    pub available_scripts: Vec<PathBuf>,
+    pub available_scripts: Arc<Vec<PathBuf>>,
     pub is_scrubbing: bool,
     pub playback_speed: f64,
-    pub axis_positions: HashMap<String, f32>,
+    pub axis_positions: AxisPositions,
 }
 
 pub struct SyncWorker {
@@ -130,8 +171,12 @@ pub struct SyncWorker {
     primary_script: Arc<RwLock<Option<Funscript>>>,
     edge_script: Arc<RwLock<Option<Funscript>>>,
     gush_script: Arc<RwLock<Option<Funscript>>>,
-    axis_scripts: Arc<RwLock<HashMap<String, Funscript>>>,
+    axis_scripts: Arc<RwLock<[Option<Funscript>; 8]>>,
+    loading_video: Arc<Mutex<Option<PathBuf>>>,
+    test_pulse_gen: Arc<AtomicU64>,
     emergency_panic: Arc<AtomicBool>,
+    haptic_muted: Arc<AtomicBool>,
+    orgasm_mode: Arc<AtomicBool>,
     is_running: Arc<AtomicBool>,
     is_scrubbing: Arc<AtomicBool>,
 }
@@ -157,7 +202,7 @@ fn load_scripts_for_video(
     primary_script: &Arc<RwLock<Option<Funscript>>>,
     edge_script: &Arc<RwLock<Option<Funscript>>>,
     gush_script: &Arc<RwLock<Option<Funscript>>>,
-    axis_scripts: &Arc<RwLock<HashMap<String, Funscript>>>,
+    axis_scripts: &Arc<RwLock<[Option<Funscript>; 8]>>,
     metrics: &Arc<RwLock<LivePlaybackMetrics>>,
     config: &Arc<RwLock<AppConfig>>,
 ) {
@@ -232,9 +277,8 @@ fn load_scripts_for_video(
     };
 
     // Discover and load companion multi-axis funscripts (F-21)
-    let mut loaded_axes = HashMap::new();
-    let recognized_axes = ["surge", "sway", "pitch", "roll", "twist", "yaw", "suction", "pump"];
-    for axis in &recognized_axes {
+    let mut loaded_axes: [Option<Funscript>; 8] = std::array::from_fn(|_| None);
+    for (slot_idx, axis) in RECOGNIZED_AXES.iter().enumerate() {
         let axis_path = parent.join(format!("{}.{}.funscript", stem, axis));
         let resolved_path = if axis_path.exists() {
             Some(axis_path)
@@ -246,7 +290,7 @@ fn load_scripts_for_video(
         };
         if let Some(p) = resolved_path {
             if let Ok(fs) = Funscript::load_from_file(&p) {
-                loaded_axes.insert(axis.to_string(), fs);
+                loaded_axes[slot_idx] = Some(fs);
             }
         }
     }
@@ -259,7 +303,8 @@ fn load_scripts_for_video(
     let (heatmap, curve_points) = if let Some(s) = visual_script {
         (Arc::new(s.generate_heatmap(400)), Arc::new(s.generate_curve_points(400)))
     } else {
-        (Arc::new(vec![0.0; 400]), Arc::new(vec![0.0; 400]))
+        // Emit empty vectors when unscripted so the timeline does not draw a fake flat line.
+        (Arc::new(Vec::new()), Arc::new(Vec::new()))
     };
 
     let duration_ms = visual_script.map(|s| s.duration_ms()).unwrap_or(0);
@@ -276,7 +321,7 @@ fn load_scripts_for_video(
         m.curve_points = curve_points;
         m.duration_ms = duration_ms;
         m.current_primary_script_path = resolved_primary_path;
-        m.available_scripts = available;
+        m.available_scripts = Arc::new(available);
     }
 
     *primary_script.write() = p_script;
@@ -296,8 +341,12 @@ impl SyncWorker {
         let primary_script = Arc::new(RwLock::new(None));
         let edge_script = Arc::new(RwLock::new(None));
         let gush_script = Arc::new(RwLock::new(None));
-        let axis_scripts = Arc::new(RwLock::new(HashMap::new()));
+        let axis_scripts = Arc::new(RwLock::new(std::array::from_fn(|_| None)));
+        let loading_video = Arc::new(Mutex::new(None));
+        let test_pulse_gen = Arc::new(AtomicU64::new(0));
         let emergency_panic = Arc::new(AtomicBool::new(false));
+        let haptic_muted = Arc::new(AtomicBool::new(false));
+        let orgasm_mode = Arc::new(AtomicBool::new(false));
         let is_running = Arc::new(AtomicBool::new(true));
         let is_scrubbing = Arc::new(AtomicBool::new(false));
         let worker = Arc::new(Self {
@@ -308,7 +357,11 @@ impl SyncWorker {
             edge_script: edge_script.clone(),
             gush_script: gush_script.clone(),
             axis_scripts: axis_scripts.clone(),
+            loading_video: loading_video.clone(),
+            test_pulse_gen,
             emergency_panic: emergency_panic.clone(),
+            haptic_muted: haptic_muted.clone(),
+            orgasm_mode: orgasm_mode.clone(),
             is_running: is_running.clone(),
             is_scrubbing: is_scrubbing.clone(),
         });
@@ -328,7 +381,13 @@ impl SyncWorker {
             let mut last_aux_axis_send = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
             let mut last_rotate_val: HashMap<u32, f32> = HashMap::new();
             let mut was_active_or_playing = false;
+            let mut was_orgasm = false;
+            let mut last_orgasm_send = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
+            let mut last_orgasm_linear_send = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
+            let mut orgasm_linear_high = false;
             let mut inactive_ticks: u32 = 0;
+            let mut ui_metrics_zeroed = true;
+            let mut ui_scrub_reported = false;
 
             while is_running.load(Ordering::Relaxed) {
                 let mpv_stat = mpv.get_status();
@@ -336,33 +395,38 @@ impl SyncWorker {
                 let is_panic = emergency_panic.load(Ordering::Relaxed);
 
                 if is_panic {
-                    if was_active_or_playing {
+                    if was_active_or_playing || was_orgasm {
                         intiface.emergency_stop_all();
                         was_active_or_playing = false;
+                        was_orgasm = false;
                     }
                     edge_m1_smoother.reset();
                     edge_m2_smoother.reset();
                     gush_m1_smoother.reset();
                     inactive_ticks = 2;
-                    let mut m = metrics.write();
-                    m.edge_m1_power = 0.0;
-                    m.edge_m2_power = 0.0;
-                    m.gush_m1_power = 0.0;
-                    m.extrema_locked = false;
+                    if !ui_metrics_zeroed {
+                        let mut m = metrics.write();
+                        m.edge_m1_power = 0.0;
+                        m.edge_m2_power = 0.0;
+                        m.gush_m1_power = 0.0;
+                        m.extrema_locked = false;
+                        ui_metrics_zeroed = true;
+                    }
                     last_edge_m1 = 0.0;
                     last_edge_m2 = 0.0;
                     last_gush_m1 = 0.0;
                     last_linear_targets.clear();
                     last_rotate_val.clear();
-                    std::thread::sleep(Duration::from_millis(40));
+                    std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
 
                 let is_scrub = is_scrubbing.load(Ordering::Relaxed);
                 if is_scrub {
-                    if was_active_or_playing || last_edge_m1 > 0.0 || last_edge_m2 > 0.0 || last_gush_m1 > 0.0 {
+                    if was_active_or_playing || was_orgasm || last_edge_m1 > 0.0 || last_edge_m2 > 0.0 || last_gush_m1 > 0.0 {
                         intiface.emergency_stop_all();
                         was_active_or_playing = false;
+                        was_orgasm = false;
                         last_edge_m1 = 0.0;
                         last_edge_m2 = 0.0;
                         last_gush_m1 = 0.0;
@@ -372,43 +436,214 @@ impl SyncWorker {
                     edge_m1_smoother.reset();
                     edge_m2_smoother.reset();
                     gush_m1_smoother.reset();
-                    let mut m = metrics.write();
-                    m.is_scrubbing = true;
-                    m.edge_m1_power = 0.0;
-                    m.edge_m2_power = 0.0;
-                    m.gush_m1_power = 0.0;
+                    if !ui_scrub_reported || !ui_metrics_zeroed {
+                        let mut m = metrics.write();
+                        m.is_scrubbing = true;
+                        m.edge_m1_power = 0.0;
+                        m.edge_m2_power = 0.0;
+                        m.gush_m1_power = 0.0;
+                        ui_scrub_reported = true;
+                        ui_metrics_zeroed = true;
+                    }
                     std::thread::sleep(Duration::from_millis(25));
                     continue;
-                } else {
+                } else if ui_scrub_reported {
                     metrics.write().is_scrubbing = false;
+                    ui_scrub_reported = false;
                 }
 
-                if mpv_stat.is_active && !mpv_stat.paused && !mpv_stat.paused_for_cache {
-                    was_active_or_playing = true;
-                    inactive_ticks = 0;
-
-                    // Auto-load scripts if track changed in MPV
+                let active_playing = mpv_stat.is_active && !mpv_stat.paused && !mpv_stat.paused_for_cache;
+                if active_playing {
+                    // Offload funscript discovery + parsing off the 50Hz haptic loop if track changed
                     if let Some(ref cf) = mpv_stat.current_file {
                         let need_reload = {
                             let m = metrics.read();
                             m.current_video_path.as_ref() != Some(cf)
                         };
                         if need_reload {
-                            load_scripts_for_video(
-                                cf,
-                                &primary_script,
-                                &edge_script,
-                                &gush_script,
-                                &axis_scripts,
-                                &metrics,
-                                &config,
-                            );
+                            let mut in_flight = loading_video.lock();
+                            if in_flight.as_ref() != Some(cf) {
+                                *in_flight = Some(cf.clone());
+                                drop(in_flight);
+                                let cf_clone = cf.clone();
+                                let p_clone = primary_script.clone();
+                                let e_clone = edge_script.clone();
+                                let g_clone = gush_script.clone();
+                                let ax_clone = axis_scripts.clone();
+                                let m_clone = metrics.clone();
+                                let c_clone = config.clone();
+                                let l_clone = loading_video.clone();
+                                std::thread::Builder::new()
+                                    .name("sync-script-loader".to_string())
+                                    .spawn(move || {
+                                        load_scripts_for_video(
+                                            &cf_clone,
+                                            &p_clone,
+                                            &e_clone,
+                                            &g_clone,
+                                            &ax_clone,
+                                            &m_clone,
+                                            &c_clone,
+                                        );
+                                        let mut guard = l_clone.lock();
+                                        if guard.as_ref() == Some(&cf_clone) {
+                                            *guard = None;
+                                        }
+                                    })
+                                    .ok();
+                            }
+                        }
+                    }
+                }
+
+                let (playhead_ms, duration_ms, l_min_cfg, l_max_cfg) = {
+                    let cfg = config.read();
+                    let l_min = cfg.linear_min.clamp(0.0, 0.95);
+                    let l_max = cfg.linear_max.clamp(l_min + 0.05, 1.0);
+                    (
+                        (mpv_stat.position_secs * 1000.0) as i64 + cfg.global_offset_ms,
+                        (mpv_stat.duration_secs * 1000.0) as i64,
+                        l_min,
+                        l_max,
+                    )
+                };
+
+                if haptic_muted.load(Ordering::Relaxed) {
+                    if was_active_or_playing
+                        || was_orgasm
+                        || last_edge_m1 > 0.0
+                        || last_edge_m2 > 0.0
+                        || last_gush_m1 > 0.0
+                        || !last_linear_targets.is_empty()
+                        || !last_rotate_val.is_empty()
+                    {
+                        intiface.emergency_stop_all();
+                        was_active_or_playing = false;
+                        was_orgasm = false;
+                        last_edge_m1 = 0.0;
+                        last_edge_m2 = 0.0;
+                        last_gush_m1 = 0.0;
+                        last_linear_targets.clear();
+                        last_rotate_val.clear();
+                    }
+                    edge_m1_smoother.reset();
+                    edge_m2_smoother.reset();
+                    gush_m1_smoother.reset();
+                    {
+                        let mut m = metrics.write();
+                        if active_playing {
+                            m.playhead_ms = playhead_ms;
+                            m.duration_ms = duration_ms;
+                            m.is_playing = true;
+                            m.playback_speed = mpv_stat.speed;
+                            ui_metrics_zeroed = false;
+                        } else {
+                            m.is_playing = false;
+                            ui_metrics_zeroed = true;
+                        }
+                        m.edge_m1_power = 0.0;
+                        m.edge_m2_power = 0.0;
+                        m.gush_m1_power = 0.0;
+                        m.extrema_locked = false;
+                        m.axis_positions.clear();
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+
+                let is_orgasm = orgasm_mode.load(Ordering::Relaxed);
+                if was_orgasm && !is_orgasm {
+                    intiface.emergency_stop_all();
+                    was_orgasm = false;
+                    was_active_or_playing = false;
+                    last_edge_m1 = 0.0;
+                    last_edge_m2 = 0.0;
+                    last_gush_m1 = 0.0;
+                    last_linear_targets.clear();
+                    last_rotate_val.clear();
+                    edge_m1_smoother.reset();
+                    edge_m2_smoother.reset();
+                    gush_m1_smoother.reset();
+                }
+
+                if is_orgasm {
+                    let now = Instant::now();
+                    if !was_orgasm || last_orgasm_send.elapsed() >= Duration::from_millis(150) {
+                        if intiface_stat.devices.is_empty() {
+                            if let Some(edge_idx) = intiface_stat.edge_device_index {
+                                intiface.send_vibrate_dual(edge_idx, 1.0, 1.0);
+                            }
+                            if let Some(gush_idx) = intiface_stat.gush_device_index {
+                                intiface.send_vibrate_single(gush_idx, 0, 1.0);
+                            }
+                        } else {
+                            for dev in &intiface_stat.devices {
+                                if !dev.enabled {
+                                    continue;
+                                }
+                                intiface.send_device_scalars_max(dev.index);
+                                if dev.supports_rotate {
+                                    intiface.send_rotate(dev.index, 0, 1.0, true);
+                                }
+                            }
+                        }
+                        last_orgasm_send = now;
+                    }
+
+                    if !was_orgasm || last_orgasm_linear_send.elapsed() >= Duration::from_millis(160) {
+                        let target_pos = if orgasm_linear_high { l_min_cfg } else { l_max_cfg };
+                        let mut sent_linear = false;
+                        for dev in &intiface_stat.devices {
+                            if !dev.enabled || !dev.supports_linear {
+                                continue;
+                            }
+                            if dev.linear_actuators_count > 1 {
+                                let vectors: Vec<(u32, u32, f64)> = (0..dev.linear_actuators_count)
+                                    .map(|idx| (idx, 150, target_pos))
+                                    .collect();
+                                intiface.send_linear_vectors(dev.index, &vectors);
+                            } else {
+                                intiface.send_linear(dev.index, 150, target_pos);
+                            }
+                            sent_linear = true;
+                        }
+                        if sent_linear {
+                            orgasm_linear_high = !orgasm_linear_high;
+                            last_orgasm_linear_send = now;
                         }
                     }
 
+                    was_orgasm = true;
+                    was_active_or_playing = true;
+                    inactive_ticks = 0;
+                    last_edge_m1 = 1.0;
+                    last_edge_m2 = 1.0;
+                    last_gush_m1 = 1.0;
+                    {
+                        let mut m = metrics.write();
+                        if active_playing {
+                            m.playhead_ms = playhead_ms;
+                            m.duration_ms = duration_ms;
+                            m.is_playing = true;
+                            m.playback_speed = mpv_stat.speed;
+                        } else {
+                            m.is_playing = false;
+                        }
+                        m.edge_m1_power = 1.0;
+                        m.edge_m2_power = 1.0;
+                        m.gush_m1_power = 1.0;
+                        m.extrema_locked = false;
+                    }
+                    ui_metrics_zeroed = false;
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+
+                if active_playing {
+                    was_active_or_playing = true;
+                    inactive_ticks = 0;
+
                     let cfg = config.read();
-                    let playhead_ms = (mpv_stat.position_secs * 1000.0) as i64 + cfg.global_offset_ms;
-                    let duration_ms = (mpv_stat.duration_secs * 1000.0) as i64;
 
                     let p_guard = primary_script.read();
                     let e_guard = edge_script.read();
@@ -477,66 +712,113 @@ impl SyncWorker {
                     let speed = mpv_stat.speed.max(0.1);
                     let speed_q = (speed * 100.0).round() as u32;
 
+                    let axis_guard = axis_scripts.read();
+                    let has_aux_axes = axis_guard.iter().any(Option::is_some);
+
                     // Pre-evaluate per-device LinearCmd targets with individual device offsets (H1)
                     // and multi-axis linear vectors for OSR2/SR6-class hardware (H2).
-                    let mut linear_dispatches: Vec<(u32, u64, u32, Vec<(u32, u32, f64)>)> = Vec::new();
-                    {
-                        let axis_guard = axis_scripts.read();
-                        for dev in &intiface_stat.devices {
-                            if !dev.supports_linear || !dev.enabled {
-                                continue;
-                            }
-                            let dev_playhead_ms = (playhead_ms + dev.latency_offset_ms).max(0) as u64;
-                            if let Some((_k1, k2)) = linear_script_ref.and_then(|s| s.active_segment(dev_playhead_ms)) {
-                                let adjusted_duration =
-                                    ((k2.0.saturating_sub(dev_playhead_ms) as f64) / speed).max(20.0) as u32;
-                                let mapped_pos =
-                                    l_min + ((k2.1 as f64 / 100.0).clamp(0.0, 1.0)) * (l_max - l_min);
+                    type LinearDispatchEntry = (u32, u64, u32, Vec<(u32, u32, f64)>);
+                    let mut linear_dispatches: Vec<LinearDispatchEntry> = Vec::new();
+                    for dev in &intiface_stat.devices {
+                        if !dev.supports_linear || !dev.enabled {
+                            continue;
+                        }
+                        let dev_playhead_ms = (playhead_ms + dev.latency_offset_ms).max(0) as u64;
+                        if let Some((_k1, k2)) = linear_script_ref.and_then(|s| s.active_segment(dev_playhead_ms)) {
+                            let adjusted_duration =
+                                ((k2.0.saturating_sub(dev_playhead_ms) as f64) / speed).max(20.0) as u32;
+                            let mapped_pos =
+                                l_min + ((k2.1 as f64 / 100.0).clamp(0.0, 1.0)) * (l_max - l_min);
 
-                                let mut vectors = vec![(0u32, adjusted_duration, mapped_pos)];
-                                if dev.linear_actuators_count > 1 {
-                                    // Map T-Code multi-axis companion scripts onto extra LinearCmd actuators
-                                    let aux_mapping = [
-                                        (1u32, "surge"),
-                                        (2u32, "sway"),
-                                        (3u32, "roll"),
-                                        (4u32, "pitch"),
-                                    ];
-                                    for (vec_idx, axis_name) in aux_mapping {
-                                        if vec_idx < dev.linear_actuators_count {
-                                            if let Some(ax_script) = axis_guard.get(axis_name) {
-                                                if let Some(cmd) = ax_script.interpolate_linear_cmd(dev_playhead_ms) {
-                                                    let ax_dur =
-                                                        ((cmd.duration_ms as f64) / speed).max(20.0) as u32;
-                                                    vectors.push((vec_idx, ax_dur, cmd.target_pos));
-                                                }
+                            let mut vectors = vec![(0u32, adjusted_duration, mapped_pos)];
+                            if dev.linear_actuators_count > 1 && has_aux_axes {
+                                let aux_mapping = [
+                                    (1u32, AXIS_SURGE),
+                                    (2u32, AXIS_SWAY),
+                                    (3u32, AXIS_ROLL),
+                                    (4u32, AXIS_PITCH),
+                                ];
+                                for (vec_idx, axis_slot) in aux_mapping {
+                                    if vec_idx < dev.linear_actuators_count {
+                                        if let Some(ax_script) = axis_guard[axis_slot].as_ref() {
+                                            if let Some(cmd) = ax_script.interpolate_linear_cmd(dev_playhead_ms) {
+                                                let ax_dur =
+                                                    ((cmd.duration_ms as f64) / speed).max(20.0) as u32;
+                                                vectors.push((vec_idx, ax_dur, cmd.target_pos));
                                             }
                                         }
                                     }
                                 }
-                                let mapped_pos_q = (mapped_pos * 1000.0).round() as u32;
-                                linear_dispatches.push((dev.index, k2.0, mapped_pos_q, vectors));
+                            }
+                            let mapped_pos_q = (mapped_pos * 1000.0).round() as u32;
+                            linear_dispatches.push((dev.index, k2.0, mapped_pos_q, vectors));
+                        }
+                    }
+
+                    // Evaluate secondary multi-axis funscripts cleanly into zero-alloc struct
+                    let mut evaluated_axes = AxisPositions::default();
+                    if has_aux_axes {
+                        for (slot_idx, opt_script) in axis_guard.iter().enumerate() {
+                            if let Some(script) = opt_script {
+                                let (pos, _vel, _rev, _up) = script.evaluate_at(playhead_ms);
+                                evaluated_axes.set_slot(slot_idx, (pos / 100.0).clamp(0.0, 1.0));
                             }
                         }
                     }
 
-                    // Evaluate secondary multi-axis funscripts (F-21 / H2)
-                    let evaluated_axes = {
-                        let guard = axis_scripts.read();
-                        let mut map = HashMap::new();
-                        for (axis_name, script) in guard.iter() {
-                            let (pos, _vel, _rev, _up) = script.evaluate_at(playhead_ms);
-                            map.insert(axis_name.clone(), (pos / 100.0).clamp(0.0, 1.0));
-                        }
-                        map
-                    };
+                    let now = Instant::now();
 
+                    // Transmit multi-axis companion channels to RotateCmd and typed ScalarCmd actuators
+                    // using each device's individual `latency_offset_ms`.
+                    if has_aux_axes && last_aux_axis_send.elapsed() >= Duration::from_millis(70) {
+                        let eval_axis_at = |slot: usize, t_ms: i64| -> Option<f32> {
+                            axis_guard[slot]
+                                .as_ref()
+                                .map(|s| (s.evaluate_at(t_ms).0 / 100.0).clamp(0.0, 1.0))
+                        };
+                        let mut sent_any_aux = false;
+                        for dev in &intiface_stat.devices {
+                            if !dev.enabled {
+                                continue;
+                            }
+                            let dev_t = playhead_ms + dev.latency_offset_ms;
+                            if dev.supports_rotate {
+                                if let Some(twist_val) = eval_axis_at(AXIS_TWIST, dev_t)
+                                    .or_else(|| eval_axis_at(AXIS_ROLL, dev_t))
+                                    .or_else(|| eval_axis_at(AXIS_YAW, dev_t))
+                                {
+                                    let speed_norm = ((twist_val - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+                                    let clockwise = twist_val >= 0.5;
+                                    let prev = last_rotate_val.get(&dev.index).copied().unwrap_or(-1.0);
+                                    if (twist_val - prev).abs() >= 0.02 {
+                                        intiface.send_rotate(dev.index, 0, speed_norm as f64, clockwise);
+                                        last_rotate_val.insert(dev.index, twist_val);
+                                        sent_any_aux = true;
+                                    }
+                                }
+                            }
+                            if let Some(suction_val) = eval_axis_at(AXIS_SUCTION, dev_t)
+                                .or_else(|| eval_axis_at(AXIS_PUMP, dev_t))
+                            {
+                                sent_any_aux |= intiface.send_scalar_actuator(dev.index, "Constrict", suction_val);
+                                sent_any_aux |= intiface.send_scalar_actuator(dev.index, "Inflate", suction_val);
+                            }
+                            if let Some(osc_val) = eval_axis_at(AXIS_TWIST, dev_t)
+                                .or_else(|| eval_axis_at(AXIS_SURGE, dev_t))
+                            {
+                                sent_any_aux |= intiface.send_scalar_actuator(dev.index, "Oscillate", osc_val);
+                            }
+                        }
+                        if sent_any_aux {
+                            last_aux_axis_send = now;
+                        }
+                    }
+
+                    drop(axis_guard);
                     drop(cfg);
                     drop(p_guard);
                     drop(e_guard);
                     drop(g_guard);
-
-                    let now = Instant::now();
 
                     // Transmit to Edge 2
                     if let Some(edge_idx) = intiface_stat.edge_device_index {
@@ -600,48 +882,6 @@ impl SyncWorker {
                         }
                     }
 
-                    // Transmit multi-axis companion channels to RotateCmd and typed ScalarCmd actuators (H2)
-                    if !evaluated_axes.is_empty() && last_aux_axis_send.elapsed() >= Duration::from_millis(70) {
-                        let mut sent_any_aux = false;
-                        for dev in &intiface_stat.devices {
-                            if !dev.enabled {
-                                continue;
-                            }
-                            if dev.supports_rotate {
-                                if let Some(&twist_val) = evaluated_axes
-                                    .get("twist")
-                                    .or_else(|| evaluated_axes.get("roll"))
-                                    .or_else(|| evaluated_axes.get("yaw"))
-                                {
-                                    let speed_norm = ((twist_val - 0.5).abs() * 2.0).clamp(0.0, 1.0);
-                                    let clockwise = twist_val >= 0.5;
-                                    let prev = last_rotate_val.get(&dev.index).copied().unwrap_or(-1.0);
-                                    if (twist_val - prev).abs() >= 0.02 {
-                                        intiface.send_rotate(dev.index, 0, speed_norm as f64, clockwise);
-                                        last_rotate_val.insert(dev.index, twist_val);
-                                        sent_any_aux = true;
-                                    }
-                                }
-                            }
-                            if let Some(&suction_val) = evaluated_axes
-                                .get("suction")
-                                .or_else(|| evaluated_axes.get("pump"))
-                            {
-                                sent_any_aux |= intiface.send_scalar_actuator(dev.index, "Constrict", suction_val);
-                                sent_any_aux |= intiface.send_scalar_actuator(dev.index, "Inflate", suction_val);
-                            }
-                            if let Some(&osc_val) = evaluated_axes
-                                .get("twist")
-                                .or_else(|| evaluated_axes.get("surge"))
-                            {
-                                sent_any_aux |= intiface.send_scalar_actuator(dev.index, "Oscillate", osc_val);
-                            }
-                        }
-                        if sent_any_aux {
-                            last_aux_axis_send = now;
-                        }
-                    }
-
                     // Update UI metrics
                     {
                         let mut m = metrics.write();
@@ -654,11 +894,14 @@ impl SyncWorker {
                         m.extrema_locked = last_extrema_locked.elapsed().as_millis() <= 120;
                         m.playback_speed = mpv_stat.speed;
                         m.axis_positions = evaluated_axes;
+                        ui_metrics_zeroed = false;
                     }
+
+                    std::thread::sleep(Duration::from_millis(20)); // 50Hz active sync loop
                 } else {
-                    inactive_ticks += 1;
-                    // Require at least 2 consecutive inactive ticks (40ms) before treating as full pause,
-                    // protecting against transient 1-tick MPV property read glitches!
+                    inactive_ticks = inactive_ticks.saturating_add(1);
+                    // Require at least 2 consecutive inactive ticks before treating as full pause,
+                    // protecting against transient 1-tick MPV property read glitches.
                     if inactive_ticks >= 2 {
                         edge_m1_smoother.reset();
                         edge_m2_smoother.reset();
@@ -674,17 +917,22 @@ impl SyncWorker {
                             was_active_or_playing = false;
                         }
 
-                        let mut m = metrics.write();
-                        m.is_playing = false;
-                        m.edge_m1_power = 0.0;
-                        m.edge_m2_power = 0.0;
-                        m.gush_m1_power = 0.0;
-                        m.extrema_locked = false;
-                        m.axis_positions.clear();
+                        if !ui_metrics_zeroed {
+                            let mut m = metrics.write();
+                            m.is_playing = false;
+                            m.edge_m1_power = 0.0;
+                            m.edge_m2_power = 0.0;
+                            m.gush_m1_power = 0.0;
+                            m.extrema_locked = false;
+                            m.axis_positions.clear();
+                            ui_metrics_zeroed = true;
+                        }
+                        let idle_sleep = if mpv_stat.is_active { 45 } else { 80 };
+                        std::thread::sleep(Duration::from_millis(idle_sleep));
+                    } else {
+                        std::thread::sleep(Duration::from_millis(20));
                     }
                 }
-
-                std::thread::sleep(Duration::from_millis(20)); // 50Hz evaluation loop
             }
         });
 
@@ -724,13 +972,13 @@ impl SyncWorker {
     ) -> anyhow::Result<bool> {
         let loaded = Funscript::load_from_file(script_path)?;
 
-        // Always persist preference in config
-        let central_scripts_dir = {
+        // Always persist preference in config, dropping write lock before performing disk I/O.
+        let (central_scripts_dir, cfg_snapshot) = {
             let mut cfg = self.config.write();
-            cfg.selected_scripts.insert(video_path.to_path_buf(), script_path.to_path_buf());
-            let _ = cfg.save();
-            cfg.ai_scripts_dir.clone()
+            cfg.record_selected_script(video_path.to_path_buf(), script_path.to_path_buf());
+            (cfg.ai_scripts_dir.clone(), cfg.clone())
         };
+        let _ = cfg_snapshot.save();
 
         if only_if_current {
             let is_current = self
@@ -764,13 +1012,17 @@ impl SyncWorker {
             m.current_primary_script_path = Some(script_path.to_path_buf());
             m.heatmap = heatmap;
             m.curve_points = curve_points;
-            m.available_scripts = available;
+            m.available_scripts = Arc::new(available);
             if duration_ms > 0 && m.duration_ms == 0 {
                 m.duration_ms = duration_ms;
             }
         }
 
-        println!("🎯 [SyncWorker] Switched active primary script to: {}", script_path.display());
+        debug_log(
+            LogSubsystem::SyncWorker,
+            LogLevel::Info,
+            format!("Switched active primary script to {}", script_path.display()),
+        );
         Ok(true)
     }
 
@@ -790,7 +1042,8 @@ impl SyncWorker {
         *self.primary_script.write() = None;
         *self.edge_script.write() = None;
         *self.gush_script.write() = None;
-        self.axis_scripts.write().clear();
+        *self.axis_scripts.write() = std::array::from_fn(|_| None);
+        *self.loading_video.lock() = None;
 
         let mut m = self.metrics.write();
         m.playhead_ms = 0;
@@ -803,17 +1056,60 @@ impl SyncWorker {
         m.heatmap = Arc::new(Vec::new());
         m.curve_points = Arc::new(Vec::new());
         m.current_primary_script_path = None;
-        m.available_scripts.clear();
+        m.available_scripts = Arc::new(Vec::new());
         m.axis_positions.clear();
     }
 
     pub fn toggle_panic(&self) {
         let current = self.emergency_panic.load(Ordering::Relaxed);
-        self.emergency_panic.store(!current, Ordering::Relaxed);
+        let next = !current;
+        if next {
+            self.orgasm_mode.store(false, Ordering::Relaxed);
+        }
+        self.emergency_panic.store(next, Ordering::Relaxed);
     }
 
     pub fn is_panic(&self) -> bool {
         self.emergency_panic.load(Ordering::Relaxed)
+    }
+
+    /// Toggles Orgasm Mode (cranks all enabled haptic actuators to maximum). Returns the new state.
+    pub fn toggle_orgasm_mode(&self) -> bool {
+        let next = !self.orgasm_mode.load(Ordering::Relaxed);
+        self.set_orgasm_mode(next);
+        next
+    }
+
+    pub fn set_orgasm_mode(&self, active: bool) {
+        let prev = self.orgasm_mode.swap(active, Ordering::Relaxed);
+        if active && self.emergency_panic.load(Ordering::Relaxed) {
+            self.emergency_panic.store(false, Ordering::Relaxed);
+        }
+        if !active && prev {
+            self.intiface.emergency_stop_all();
+        }
+    }
+
+    pub fn is_orgasm_mode(&self) -> bool {
+        self.orgasm_mode.load(Ordering::Relaxed)
+    }
+
+    /// Temporarily mutes or unmutes all haptic output while allowing video and audio playback to continue.
+    pub fn set_haptic_muted(&self, muted: bool) {
+        let prev = self.haptic_muted.swap(muted, Ordering::Relaxed);
+        if muted && !prev {
+            self.intiface.emergency_stop_all();
+            let mut m = self.metrics.write();
+            m.edge_m1_power = 0.0;
+            m.edge_m2_power = 0.0;
+            m.gush_m1_power = 0.0;
+            m.extrema_locked = false;
+            m.axis_positions.clear();
+        }
+    }
+
+    pub fn is_haptic_muted(&self) -> bool {
+        self.haptic_muted.load(Ordering::Relaxed)
     }
 
     pub fn test_pulse_motor(&self, dev_type: u8, motor_idx: u32) {
@@ -833,7 +1129,13 @@ impl SyncWorker {
         };
 
         if let Some(idx) = target_dev {
-            println!("⚡ [Test Pulse] Sending test vibration to device #{}, motor #{}", idx, motor_idx);
+            let gen_counter = self.test_pulse_gen.clone();
+            let my_gen = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            debug_log(
+                LogSubsystem::SyncWorker,
+                LogLevel::Info,
+                format!("Sending test vibration pulse to device #{idx}, motor #{motor_idx}"),
+            );
             std::thread::spawn(move || {
                 if dev_type == 0 {
                     if motor_idx == 0 {
@@ -847,14 +1149,20 @@ impl SyncWorker {
 
                 std::thread::sleep(Duration::from_millis(400));
 
-                if dev_type == 0 {
-                    intiface.send_vibrate_dual(idx, 0.0, 0.0);
-                } else {
-                    intiface.send_vibrate_single(idx, motor_idx, 0.0);
+                if gen_counter.load(Ordering::SeqCst) == my_gen {
+                    if dev_type == 0 {
+                        intiface.send_vibrate_dual(idx, 0.0, 0.0);
+                    } else {
+                        intiface.send_vibrate_single(idx, motor_idx, 0.0);
+                    }
                 }
             });
         } else {
-            eprintln!("⚠ [Test Pulse] No device connected in Intiface! Please scan and connect a device.");
+            debug_log(
+                LogSubsystem::SyncWorker,
+                LogLevel::Warn,
+                "Test pulse ignored: no device connected in Intiface".to_string(),
+            );
         }
     }
 
@@ -1008,5 +1316,117 @@ mod tests {
         assert!(m.duration_ms >= 500);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_haptic_mute_zeros_output_while_playback_continues() {
+        let temp_dir = std::env::temp_dir().join(format!("funsync_haptic_mute_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let vid = temp_dir.join("clip.mp4");
+        std::fs::write(&vid, b"dummy").unwrap();
+        let script = temp_dir.join("clip.funscript");
+        let funscript_json = r#"{"actions":[{"at":0,"pos":0},{"at":500,"pos":100},{"at":1000,"pos":0}]}"#;
+        std::fs::write(&script, funscript_json).unwrap();
+
+        let cfg = AppConfig {
+            ai_scripts_dir: temp_dir.join("central"),
+            ..Default::default()
+        };
+        let config = Arc::new(RwLock::new(cfg));
+        let mpv = MpvController::new();
+        let (intiface, _jh) = IntifaceClient::new("ws://127.0.0.1:12345".to_string());
+        let worker = SyncWorker::new(config, mpv.clone(), intiface);
+
+        worker.update_active_scripts_for_path(&vid);
+        mpv.update_from_embedded(Some(vid.clone()), 0.25, 2.0, false, 1.0, false);
+
+        // Wait briefly for 50Hz loop to evaluate nonzero haptic output
+        for _ in 0..20 {
+            if worker.get_metrics().edge_m1_power > 0.0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(worker.get_metrics().edge_m1_power > 0.0);
+
+        // Mute haptics while playback continues advancing
+        worker.set_haptic_muted(true);
+        assert!(worker.is_haptic_muted());
+        mpv.update_from_embedded(Some(vid.clone()), 0.45, 2.0, false, 1.0, false);
+        tokio::time::sleep(Duration::from_millis(70)).await;
+
+        let muted_metrics = worker.get_metrics();
+        assert!(muted_metrics.is_playing);
+        assert!(muted_metrics.playhead_ms >= 400);
+        assert_eq!(muted_metrics.edge_m1_power, 0.0);
+        assert_eq!(muted_metrics.edge_m2_power, 0.0);
+        assert_eq!(muted_metrics.gush_m1_power, 0.0);
+
+        // Unmute haptics -> output resumes
+        worker.set_haptic_muted(false);
+        assert!(!worker.is_haptic_muted());
+        for _ in 0..20 {
+            if worker.get_metrics().edge_m1_power > 0.0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(worker.get_metrics().edge_m1_power > 0.0);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_orgasm_mode_cranks_max_and_respects_mute_and_panic() {
+        let config = Arc::new(RwLock::new(AppConfig::default()));
+        let mpv = MpvController::new();
+        let (intiface, _jh) = IntifaceClient::new("ws://127.0.0.1:12345".to_string());
+        let worker = SyncWorker::new(config, mpv, intiface);
+
+        // Even while idle/paused, toggling Orgasm Mode cranks output to 1.0
+        assert!(worker.toggle_orgasm_mode());
+        assert!(worker.is_orgasm_mode());
+        for _ in 0..20 {
+            let m = worker.get_metrics();
+            if (m.edge_m1_power - 1.0).abs() < 1e-4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let m = worker.get_metrics();
+        assert!((m.edge_m1_power - 1.0).abs() < 1e-4);
+        assert!((m.edge_m2_power - 1.0).abs() < 1e-4);
+        assert!((m.gush_m1_power - 1.0).abs() < 1e-4);
+
+        // Hold-mute overrides Orgasm Mode temporarily while held
+        worker.set_haptic_muted(true);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(worker.get_metrics().edge_m1_power, 0.0);
+        assert!(worker.is_orgasm_mode());
+
+        // Releasing hold-mute restores Orgasm Mode output
+        worker.set_haptic_muted(false);
+        for _ in 0..20 {
+            if (worker.get_metrics().edge_m1_power - 1.0).abs() < 1e-4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!((worker.get_metrics().edge_m1_power - 1.0).abs() < 1e-4);
+
+        // Emergency Panic Stop overrides & clears Orgasm Mode
+        worker.toggle_panic();
+        assert!(worker.is_panic());
+        assert!(!worker.is_orgasm_mode());
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(worker.get_metrics().edge_m1_power, 0.0);
+
+        // Toggling off from clean state works
+        worker.toggle_panic();
+        assert!(!worker.is_panic());
+        assert!(worker.toggle_orgasm_mode());
+        assert!(!worker.toggle_orgasm_mode());
     }
 }

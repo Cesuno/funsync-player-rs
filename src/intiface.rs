@@ -1,14 +1,16 @@
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+
+use crate::ui::debug_console::{log as debug_log, LogLevel, LogSubsystem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ConnectionStatus {
@@ -45,6 +47,173 @@ pub struct IntifaceState {
     pub last_error: Option<String>,
     pub ping_ms: Option<u32>,
     pub jitter_ms: Option<u32>,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceCmdKind {
+    Scalar,
+    Vibrate,
+    Linear,
+    Rotate,
+    Stop,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct ScalarEntry {
+    index: u32,
+    scalar: f64,
+    actuator_type: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct VibrateEntry {
+    index: u32,
+    speed: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct LinearVector {
+    index: u32,
+    duration: u32,
+    position: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct RotateEntry {
+    index: u32,
+    speed: f64,
+    clockwise: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+enum WireMsg {
+    RequestServerInfo {
+        #[serde(rename = "Id")]
+        id: u32,
+        #[serde(rename = "ClientName")]
+        client_name: &'static str,
+        #[serde(rename = "MessageVersion")]
+        message_version: u32,
+    },
+    RequestDeviceList {
+        #[serde(rename = "Id")]
+        id: u32,
+    },
+    StartScanning {
+        #[serde(rename = "Id")]
+        id: u32,
+    },
+    StopScanning {
+        #[serde(rename = "Id")]
+        id: u32,
+    },
+    Ping {
+        #[serde(rename = "Id")]
+        id: u32,
+    },
+    StopAllDevices {
+        #[serde(rename = "Id")]
+        id: u32,
+    },
+    StopDeviceCmd {
+        #[serde(rename = "Id")]
+        id: u32,
+        #[serde(rename = "DeviceIndex")]
+        device_index: u32,
+    },
+    SensorReadCmd {
+        #[serde(rename = "Id")]
+        id: u32,
+        #[serde(rename = "DeviceIndex")]
+        device_index: u32,
+        #[serde(rename = "SensorIndex")]
+        sensor_index: u32,
+        #[serde(rename = "SensorType")]
+        sensor_type: &'static str,
+    },
+    ScalarCmd {
+        #[serde(rename = "Id")]
+        id: u32,
+        #[serde(rename = "DeviceIndex")]
+        device_index: u32,
+        #[serde(rename = "Scalars")]
+        scalars: Vec<ScalarEntry>,
+    },
+    VibrateCmd {
+        #[serde(rename = "Id")]
+        id: u32,
+        #[serde(rename = "DeviceIndex")]
+        device_index: u32,
+        #[serde(rename = "Speeds")]
+        speeds: Vec<VibrateEntry>,
+    },
+    LinearCmd {
+        #[serde(rename = "Id")]
+        id: u32,
+        #[serde(rename = "DeviceIndex")]
+        device_index: u32,
+        #[serde(rename = "Vectors")]
+        vectors: Vec<LinearVector>,
+    },
+    RotateCmd {
+        #[serde(rename = "Id")]
+        id: u32,
+        #[serde(rename = "DeviceIndex")]
+        device_index: u32,
+        #[serde(rename = "Rotations")]
+        rotations: Vec<RotateEntry>,
+    },
+}
+
+impl WireMsg {
+    fn device_cmd_key(&self) -> Option<(u32, DeviceCmdKind)> {
+        match self {
+            Self::ScalarCmd { device_index, .. } => Some((*device_index, DeviceCmdKind::Scalar)),
+            Self::VibrateCmd { device_index, .. } => Some((*device_index, DeviceCmdKind::Vibrate)),
+            Self::LinearCmd { device_index, .. } => Some((*device_index, DeviceCmdKind::Linear)),
+            Self::RotateCmd { device_index, .. } => Some((*device_index, DeviceCmdKind::Rotate)),
+            Self::StopDeviceCmd { device_index, .. } => Some((*device_index, DeviceCmdKind::Stop)),
+            _ => None,
+        }
+    }
+
+    fn id(&self) -> u32 {
+        match self {
+            Self::RequestServerInfo { id, .. }
+            | Self::RequestDeviceList { id }
+            | Self::StartScanning { id }
+            | Self::StopScanning { id }
+            | Self::Ping { id }
+            | Self::StopAllDevices { id }
+            | Self::StopDeviceCmd { id, .. }
+            | Self::SensorReadCmd { id, .. }
+            | Self::ScalarCmd { id, .. }
+            | Self::VibrateCmd { id, .. }
+            | Self::LinearCmd { id, .. }
+            | Self::RotateCmd { id, .. } => *id,
+        }
+    }
+
+    fn is_stop_all(&self) -> bool {
+        matches!(self, Self::StopAllDevices { .. })
+    }
+
+    fn is_stop_device(&self) -> bool {
+        matches!(self, Self::StopDeviceCmd { .. })
+    }
+
+    fn is_sensor_read(&self) -> bool {
+        matches!(self, Self::SensorReadCmd { .. })
+    }
+
+    fn serialize_single_batch(&self) -> Option<String> {
+        serde_json::to_string(&[self]).ok()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -69,7 +238,8 @@ pub struct DiscoveredDevice {
 
 pub struct IntifaceClient {
     state: Arc<RwLock<IntifaceState>>,
-    cmd_tx: mpsc::Sender<Value>,
+    state_rev: Arc<AtomicU64>,
+    cmd_tx: mpsc::Sender<WireMsg>,
     server_url: Arc<RwLock<String>>,
     reconnect_notify: Arc<tokio::sync::Notify>,
     stop_notify: Arc<tokio::sync::Notify>,
@@ -81,9 +251,15 @@ pub struct IntifaceClient {
 }
 
 impl IntifaceClient {
+    fn bump_revision(s: &mut IntifaceState, rev_counter: &AtomicU64) {
+        let next = rev_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        s.revision = next;
+    }
+
     pub fn new(server_url: String) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
         let state = Arc::new(RwLock::new(IntifaceState::default()));
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<Value>(256);
+        let state_rev = Arc::new(AtomicU64::new(0));
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<WireMsg>(256);
         let server_url = Arc::new(RwLock::new(server_url));
         let reconnect_notify = Arc::new(tokio::sync::Notify::new());
         let stop_notify = Arc::new(tokio::sync::Notify::new());
@@ -94,6 +270,7 @@ impl IntifaceClient {
 
         let client = Arc::new(Self {
             state: state.clone(),
+            state_rev: state_rev.clone(),
             cmd_tx: cmd_tx.clone(),
             server_url: server_url.clone(),
             reconnect_notify: reconnect_notify.clone(),
@@ -105,11 +282,9 @@ impl IntifaceClient {
         });
 
         let handle = tokio::spawn(async move {
-            let mut reconnect_attempt = 0;
+            let mut reconnect_attempt: u32 = 0;
             let battery_poll_id = Arc::new(AtomicU32::new(50_000));
             while is_running.load(Ordering::Relaxed) {
-                // Discard any stale actuator commands accumulated while disconnected
-                // so reconnecting never replays outdated motion bursts.
                 while cmd_rx.try_recv().is_ok() {}
                 stop_requested.store(false, Ordering::SeqCst);
 
@@ -121,9 +296,9 @@ impl IntifaceClient {
                     } else {
                         ConnectionStatus::Connecting
                     };
+                    Self::bump_revision(&mut s, &state_rev);
                 }
 
-                // Attempt connection
                 match connect_async(&current_url).await {
                     Ok((ws_stream, _)) => {
                         reconnect_attempt = 0;
@@ -132,64 +307,70 @@ impl IntifaceClient {
                             s.connected = true;
                             s.status = ConnectionStatus::Connected;
                             s.last_error = None;
+                            Self::bump_revision(&mut s, &state_rev);
                         }
+                        debug_log(
+                            LogSubsystem::Intiface,
+                            LogLevel::Info,
+                            format!("Connected to Intiface at {current_url}"),
+                        );
 
                         let (mut write, mut read) = ws_stream.split();
 
-                        // 1. Handshake: RequestServerInfo
-                        let handshake = json!([{
-                            "RequestServerInfo": {
-                                "Id": 1,
-                                "ClientName": "FunSync-Player-RS",
-                                "MessageVersion": 3
+                        // 1. Handshake + 2. Device list + 3. Start scanning
+                        let initial_cmds = [
+                            WireMsg::RequestServerInfo {
+                                id: 1,
+                                client_name: "FunSync-Player-RS",
+                                message_version: 3,
+                            },
+                            WireMsg::RequestDeviceList { id: 2 },
+                            WireMsg::StartScanning { id: 3 },
+                        ];
+                        for init_cmd in initial_cmds {
+                            if let Some(txt) = init_cmd.serialize_single_batch() {
+                                let _ = write.send(Message::Text(txt)).await;
                             }
-                        }]);
-                        let _ = write.send(Message::Text(handshake.to_string().into())).await;
-
-                        // 2. Request device list
-                        let req_devs = json!([{
-                            "RequestDeviceList": { "Id": 2 }
-                        }]);
-                        let _ = write.send(Message::Text(req_devs.to_string().into())).await;
-
-                        // 3. Start scanning for Bluetooth devices automatically
-                        let start_scan = json!([{
-                            "StartScanning": { "Id": 3 }
-                        }]);
-                        let _ = write.send(Message::Text(start_scan.to_string().into())).await;
-                        state.write().is_scanning = true;
+                        }
+                        {
+                            let mut s = state.write();
+                            s.is_scanning = true;
+                            Self::bump_revision(&mut s, &state_rev);
+                        }
 
                         let mut ping_interval = tokio::time::interval(Duration::from_secs(3));
                         let mut battery_interval = tokio::time::interval(Duration::from_secs(30));
                         let mut watchdog_interval = tokio::time::interval(Duration::from_millis(40));
 
-                        let mut pending_in_flight: HashMap<u32, u32> = HashMap::new(); // msg_id -> device_index
-                        let mut busy_devices: HashSet<u32> = HashSet::new(); // device_index set currently awaiting BLE ack
-                        let mut device_last_sent: HashMap<u32, Instant> = HashMap::new();
-                        let mut pending_by_device: HashMap<u32, Value> = HashMap::new();
+                        let mut pending_in_flight: HashMap<u32, (u32, DeviceCmdKind)> = HashMap::new();
+                        let mut busy_lanes: HashSet<(u32, DeviceCmdKind)> = HashSet::new();
+                        let mut lane_last_sent: HashMap<(u32, DeviceCmdKind), Instant> = HashMap::new();
+                        let mut pending_by_lane: HashMap<(u32, DeviceCmdKind), WireMsg> = HashMap::new();
                         let mut last_ping_sent: Option<Instant> = None;
 
                         loop {
                             if stop_requested.swap(false, Ordering::SeqCst) {
-                                pending_by_device.clear();
-                                busy_devices.clear();
+                                while cmd_rx.try_recv().is_ok() {}
+                                pending_by_lane.clear();
+                                busy_lanes.clear();
                                 pending_in_flight.clear();
-                                device_last_sent.clear();
-                                let stop_batch = Self::build_stop_all_batch(&state);
-                                if write.send(Message::Text(stop_batch.to_string().into())).await.is_err() {
+                                lane_last_sent.clear();
+                                let stop_batch = Self::build_stop_all_batch_json(&state);
+                                if write.send(Message::Text(stop_batch)).await.is_err() {
                                     break;
                                 }
                             }
 
                             tokio::select! {
                                 _ = stop_notify.notified() => {
-                                    pending_by_device.clear();
-                                    busy_devices.clear();
+                                    while cmd_rx.try_recv().is_ok() {}
+                                    pending_by_lane.clear();
+                                    busy_lanes.clear();
                                     pending_in_flight.clear();
-                                    device_last_sent.clear();
+                                    lane_last_sent.clear();
                                     stop_requested.store(false, Ordering::SeqCst);
-                                    let stop_batch = Self::build_stop_all_batch(&state);
-                                    if write.send(Message::Text(stop_batch.to_string().into())).await.is_err() {
+                                    let stop_batch = Self::build_stop_all_batch_json(&state);
+                                    if write.send(Message::Text(stop_batch)).await.is_err() {
                                         break;
                                     }
                                 }
@@ -197,20 +378,26 @@ impl IntifaceClient {
                                     match msg {
                                         Ok(Message::Text(text)) => {
                                             if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                                                let cfg_guard = config_ref.read().clone();
-                                                let new_battery_targets = Self::handle_incoming_message(
+                                                let cfg_arc = config_ref.read().clone();
+                                                let new_battery_targets = Self::handle_incoming_message_rev(
                                                     &val,
                                                     &state,
-                                                    cfg_guard.as_ref(),
+                                                    Some(&state_rev),
+                                                    cfg_arc.as_ref(),
                                                 );
                                                 for (dev_idx, sensor_idx) in new_battery_targets {
                                                     let poll_id = battery_poll_id.fetch_add(1, Ordering::Relaxed);
-                                                    let cmd = Self::build_sensor_read_cmd(poll_id, dev_idx, sensor_idx);
-                                                    let wrapped = Value::Array(vec![cmd]);
-                                                    let _ = write.send(Message::Text(wrapped.to_string().into())).await;
+                                                    let cmd = WireMsg::SensorReadCmd {
+                                                        id: poll_id,
+                                                        device_index: dev_idx,
+                                                        sensor_index: sensor_idx,
+                                                        sensor_type: "Battery",
+                                                    };
+                                                    if let Some(txt) = cmd.serialize_single_batch() {
+                                                        let _ = write.send(Message::Text(txt)).await;
+                                                    }
                                                 }
 
-                                                // Check for "Ok" responses to release busy devices
                                                 if let Some(arr) = val.as_array() {
                                                     for item in arr {
                                                         if let Some(ok_obj) = item.get("Ok") {
@@ -220,33 +407,46 @@ impl IntifaceClient {
                                                                         let rtt = sent.elapsed().as_millis().min(9999) as u32;
                                                                         let mut s = state.write();
                                                                         let prev_ping = s.ping_ms.unwrap_or(rtt);
-                                                                        let jitter = if rtt > prev_ping { rtt - prev_ping } else { prev_ping - rtt };
+                                                                        let jitter = rtt.abs_diff(prev_ping);
                                                                         s.ping_ms = Some(((prev_ping as u64 * 3 + rtt as u64) / 4) as u32);
                                                                         let prev_jitter = s.jitter_ms.unwrap_or(jitter);
                                                                         s.jitter_ms = Some(((prev_jitter as u64 * 3 + jitter as u64) / 4) as u32);
+                                                                        Self::bump_revision(&mut s, &state_rev);
                                                                     }
                                                                 }
-                                                                if let Some(dev_idx) = pending_in_flight.remove(&id) {
-                                                                    busy_devices.remove(&dev_idx);
-
-                                                                    // Dispatch queued pending command for this device immediately
-                                                                    if let Some(next_cmd) = pending_by_device.remove(&dev_idx) {
-                                                                        let next_id = Self::extract_device_cmd_id(&next_cmd);
-                                                                        pending_in_flight.insert(next_id, dev_idx);
-                                                                        busy_devices.insert(dev_idx);
-                                                                        device_last_sent.insert(dev_idx, Instant::now());
-
-                                                                        let wrapped = Value::Array(vec![next_cmd]);
-                                                                        let _ = write.send(Message::Text(wrapped.to_string().into())).await;
+                                                                if let Some(lane) = pending_in_flight.remove(&id) {
+                                                                    busy_lanes.remove(&lane);
+                                                                    if let Some(next_cmd) = pending_by_lane.remove(&lane) {
+                                                                        let next_id = next_cmd.id();
+                                                                        pending_in_flight.insert(next_id, lane);
+                                                                        busy_lanes.insert(lane);
+                                                                        lane_last_sent.insert(lane, Instant::now());
+                                                                        if let Some(txt) = next_cmd.serialize_single_batch() {
+                                                                            let _ = write.send(Message::Text(txt)).await;
+                                                                        }
                                                                     }
                                                                 }
                                                             }
                                                         } else if let Some(err_obj) = item.get("Error") {
                                                             if let Some(id) = err_obj.get("Id").and_then(|i| i.as_u64()).map(|i| i as u32) {
-                                                                if let Some(dev_idx) = pending_in_flight.remove(&id) {
-                                                                    busy_devices.remove(&dev_idx);
+                                                                if let Some(lane) = pending_in_flight.remove(&id) {
+                                                                    busy_lanes.remove(&lane);
                                                                 }
                                                             }
+                                                            let err_msg = err_obj
+                                                                .get("ErrorMessage")
+                                                                .and_then(|m| m.as_str())
+                                                                .unwrap_or("Unknown Buttplug error")
+                                                                .to_string();
+                                                            let err_code = err_obj
+                                                                .get("ErrorCode")
+                                                                .and_then(|c| c.as_u64())
+                                                                .unwrap_or(0);
+                                                            let formatted = format!("Server error ({err_code}): {err_msg}");
+                                                            debug_log(LogSubsystem::Intiface, LogLevel::Error, formatted.clone());
+                                                            let mut s = state.write();
+                                                            s.last_error = Some(formatted);
+                                                            Self::bump_revision(&mut s, &state_rev);
                                                         }
                                                     }
                                                 }
@@ -264,102 +464,99 @@ impl IntifaceClient {
                                         batch.push(next_cmd);
                                     }
 
-                                    let has_stop_all = batch.iter().any(|c| c.get("StopAllDevices").is_some());
-                                    if has_stop_all {
-                                        // Emergency stop: flush queues, reset busy flags, and halt all hardware immediately
-                                        pending_by_device.clear();
-                                        busy_devices.clear();
+                                    if batch.iter().any(WireMsg::is_stop_all) {
+                                        pending_by_lane.clear();
+                                        busy_lanes.clear();
                                         pending_in_flight.clear();
-                                        device_last_sent.clear();
+                                        lane_last_sent.clear();
                                         stop_requested.store(false, Ordering::SeqCst);
-
-                                        let stop_batch = Self::build_stop_all_batch(&state);
-                                        if write.send(Message::Text(stop_batch.to_string().into())).await.is_err() {
+                                        let stop_batch = Self::build_stop_all_batch_json(&state);
+                                        if write.send(Message::Text(stop_batch)).await.is_err() {
                                             break;
                                         }
                                         continue;
                                     }
 
-                                    // Coalesce stale actuator commands per device before pacing
-                                    let batch = Self::coalesce_commands(batch);
+                                    let batch = Self::coalesce_wire_commands(batch);
 
-                                    // Process commands in batch
                                     for item in batch {
-                                        if item.get("SensorReadCmd").is_some() {
-                                            let wrapped = Value::Array(vec![item]);
-                                            if write.send(Message::Text(wrapped.to_string().into())).await.is_err() {
-                                                break;
+                                        if item.is_sensor_read() {
+                                            if let Some(txt) = item.serialize_single_batch() {
+                                                if write.send(Message::Text(txt)).await.is_err() {
+                                                    break;
+                                                }
                                             }
                                             continue;
                                         }
 
-                                        let dev_idx = Self::extract_device_cmd_index(&item);
-
-                                        if let Some(d) = dev_idx {
-                                            if item.get("StopDeviceCmd").is_some() {
-                                                pending_by_device.remove(&d);
-                                                busy_devices.remove(&d);
-                                                pending_in_flight.retain(|_, &mut dev| dev != d);
-                                                let wrapped = Value::Array(vec![item]);
-                                                if write.send(Message::Text(wrapped.to_string().into())).await.is_err() {
-                                                    break;
+                                        if let Some(lane) = item.device_cmd_key() {
+                                            let dev_idx = lane.0;
+                                            if item.is_stop_device() {
+                                                pending_by_lane.retain(|&(d, _), _| d != dev_idx);
+                                                busy_lanes.retain(|&(d, _)| d != dev_idx);
+                                                pending_in_flight.retain(|_, &mut (d, _)| d != dev_idx);
+                                                lane_last_sent.retain(|&(d, _), _| d != dev_idx);
+                                                if let Some(txt) = item.serialize_single_batch() {
+                                                    if write.send(Message::Text(txt)).await.is_err() {
+                                                        break;
+                                                    }
                                                 }
-                                            } else if busy_devices.contains(&d) {
-                                                // Device is currently busy transmitting previous command to Bluetooth hardware.
-                                                // Store latest requested target; do NOT send to Intiface to prevent buffer bloat
-                                                pending_by_device.insert(d, item);
+                                            } else if busy_lanes.contains(&lane) {
+                                                pending_by_lane.insert(lane, item);
                                             } else {
-                                                let msg_id = Self::extract_device_cmd_id(&item);
-                                                pending_in_flight.insert(msg_id, d);
-                                                busy_devices.insert(d);
-                                                device_last_sent.insert(d, Instant::now());
-
-                                                let wrapped = Value::Array(vec![item]);
-                                                if write.send(Message::Text(wrapped.to_string().into())).await.is_err() {
-                                                    break;
+                                                let id = item.id();
+                                                pending_in_flight.insert(id, lane);
+                                                busy_lanes.insert(lane);
+                                                lane_last_sent.insert(lane, Instant::now());
+                                                if let Some(txt) = item.serialize_single_batch() {
+                                                    if write.send(Message::Text(txt)).await.is_err() {
+                                                        break;
+                                                    }
                                                 }
                                             }
-                                        } else {
-                                            // Other commands (StartScanning, Ping, etc.)
-                                            let wrapped = Value::Array(vec![item]);
-                                            if write.send(Message::Text(wrapped.to_string().into())).await.is_err() {
+                                        } else if let Some(txt) = item.serialize_single_batch() {
+                                            if write.send(Message::Text(txt)).await.is_err() {
                                                 break;
                                             }
                                         }
                                     }
                                 }
                                 _ = watchdog_interval.tick() => {
+                                    if busy_lanes.is_empty() {
+                                        continue;
+                                    }
                                     let now = Instant::now();
-                                    let timed_out: Vec<u32> = busy_devices
+                                    let timed_out: Vec<(u32, DeviceCmdKind)> = busy_lanes
                                         .iter()
-                                        .filter(|&&d| {
-                                            device_last_sent.get(&d).map_or(false, |&t| now.duration_since(t) >= Duration::from_millis(150))
+                                        .filter(|lane| {
+                                            lane_last_sent
+                                                .get(lane)
+                                                .is_some_and(|t| now.duration_since(*t) >= Duration::from_millis(150))
                                         })
                                         .copied()
                                         .collect();
 
-                                    for d in timed_out {
-                                        busy_devices.remove(&d);
-                                        pending_in_flight.retain(|_, &mut dev| dev != d);
-                                        if let Some(next_cmd) = pending_by_device.remove(&d) {
-                                            let next_id = Self::extract_device_cmd_id(&next_cmd);
-                                            pending_in_flight.insert(next_id, d);
-                                            busy_devices.insert(d);
-                                            device_last_sent.insert(d, Instant::now());
-
-                                            let wrapped = Value::Array(vec![next_cmd]);
-                                            if write.send(Message::Text(wrapped.to_string().into())).await.is_err() {
-                                                break;
+                                    for lane in timed_out {
+                                        busy_lanes.remove(&lane);
+                                        pending_in_flight.retain(|_, &mut l| l != lane);
+                                        if let Some(next_cmd) = pending_by_lane.remove(&lane) {
+                                            let next_id = next_cmd.id();
+                                            pending_in_flight.insert(next_id, lane);
+                                            busy_lanes.insert(lane);
+                                            lane_last_sent.insert(lane, Instant::now());
+                                            if let Some(txt) = next_cmd.serialize_single_batch() {
+                                                if write.send(Message::Text(txt)).await.is_err() {
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
                                 }
                                 _ = ping_interval.tick() => {
                                     last_ping_sent = Some(Instant::now());
-                                    let ping_cmd = json!([{
-                                        "Ping": { "Id": 999 }
-                                    }]);
-                                    let _ = write.send(Message::Text(ping_cmd.to_string().into())).await;
+                                    if let Some(txt) = (WireMsg::Ping { id: 999 }).serialize_single_batch() {
+                                        let _ = write.send(Message::Text(txt)).await;
+                                    }
                                 }
                                 _ = battery_interval.tick() => {
                                     let battery_targets: Vec<(u32, u32)> = {
@@ -372,10 +569,16 @@ impl IntifaceClient {
                                     };
                                     for (dev_idx, sensor_idx) in battery_targets {
                                         let poll_id = battery_poll_id.fetch_add(1, Ordering::Relaxed);
-                                        let cmd = Self::build_sensor_read_cmd(poll_id, dev_idx, sensor_idx);
-                                        let wrapped = Value::Array(vec![cmd]);
-                                        if write.send(Message::Text(wrapped.to_string().into())).await.is_err() {
-                                            break;
+                                        let cmd = WireMsg::SensorReadCmd {
+                                            id: poll_id,
+                                            device_index: dev_idx,
+                                            sensor_index: sensor_idx,
+                                            sensor_type: "Battery",
+                                        };
+                                        if let Some(txt) = cmd.serialize_single_batch() {
+                                            if write.send(Message::Text(txt)).await.is_err() {
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -397,19 +600,33 @@ impl IntifaceClient {
                             s.gush_device_index = None;
                             s.ping_ms = None;
                             s.jitter_ms = None;
+                            Self::bump_revision(&mut s, &state_rev);
                         }
+                        debug_log(
+                            LogSubsystem::Intiface,
+                            LogLevel::Warn,
+                            "Intiface WebSocket disconnected; waiting to reconnect".to_string(),
+                        );
                     }
                     Err(e) => {
-                        reconnect_attempt += 1;
+                        reconnect_attempt = reconnect_attempt.saturating_add(1);
                         while cmd_rx.try_recv().is_ok() {}
+                        let err_str = format!("Could not connect to {current_url}: {e}");
                         {
                             let mut s = state.write();
                             s.connected = false;
                             s.status = ConnectionStatus::Disconnected;
-                            s.last_error = Some(format!("Could not connect to {}: {}", current_url, e));
+                            s.last_error = Some(err_str.clone());
+                            Self::bump_revision(&mut s, &state_rev);
                         }
+                        if reconnect_attempt <= 2 || reconnect_attempt.is_multiple_of(4) {
+                            debug_log(LogSubsystem::Intiface, LogLevel::Warn, err_str);
+                        }
+                        let backoff_ms = 1500u64
+                            .saturating_mul(1u64 << (reconnect_attempt.saturating_sub(1).min(4)))
+                            .min(15_000);
                         tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                             _ = reconnect_notify.notified() => {
                                 reconnect_attempt = 0;
                             }
@@ -422,16 +639,27 @@ impl IntifaceClient {
         (client, handle)
     }
 
+    pub fn state_revision(&self) -> u64 {
+        self.state_rev.load(Ordering::Acquire)
+    }
+
     pub fn set_config(&self, config: Arc<RwLock<crate::config::AppConfig>>) {
         *self.config_ref.write() = Some(config.clone());
-        let cfg_snapshot = config.read().clone();
-        self.apply_config(&cfg_snapshot);
+        let (disabled, offsets) = {
+            let cfg = config.read();
+            (cfg.disabled_devices.clone(), cfg.device_offsets_ms.clone())
+        };
+        let mut s = self.state.write();
+        Self::apply_override_maps(&mut s, &disabled, &offsets);
+        Self::resolve_active_devices(&mut s);
+        Self::bump_revision(&mut s, &self.state_rev);
     }
 
     pub fn apply_config(&self, cfg: &crate::config::AppConfig) {
         let mut s = self.state.write();
-        Self::apply_config_overrides(&mut s, cfg);
+        Self::apply_override_maps(&mut s, &cfg.disabled_devices, &cfg.device_offsets_ms);
         Self::resolve_active_devices(&mut s);
+        Self::bump_revision(&mut s, &self.state_rev);
     }
 
     pub fn set_server_url(&self, new_url: String) {
@@ -439,29 +667,29 @@ impl IntifaceClient {
         self.reconnect_notify.notify_waiters();
     }
 
-    fn extract_device_cmd_id(item: &Value) -> u32 {
-        item.get("ScalarCmd")
-            .or_else(|| item.get("LinearCmd"))
-            .or_else(|| item.get("VibrateCmd"))
-            .or_else(|| item.get("RotateCmd"))
-            .and_then(|o| o.get("Id"))
-            .and_then(|i| i.as_u64())
-            .unwrap_or(0) as u32
+    #[cfg(test)]
+    fn extract_device_cmd_key(item: &Value) -> Option<(u32, DeviceCmdKind)> {
+        let pairs: [(&str, DeviceCmdKind); 5] = [
+            ("ScalarCmd", DeviceCmdKind::Scalar),
+            ("VibrateCmd", DeviceCmdKind::Vibrate),
+            ("LinearCmd", DeviceCmdKind::Linear),
+            ("RotateCmd", DeviceCmdKind::Rotate),
+            ("StopDeviceCmd", DeviceCmdKind::Stop),
+        ];
+        for (field, kind) in pairs {
+            if let Some(idx) = item
+                .get(field)
+                .and_then(|o| o.get("DeviceIndex"))
+                .and_then(|i| i.as_u64())
+            {
+                return Some((idx as u32, kind));
+            }
+        }
+        None
     }
 
-    fn extract_device_cmd_index(item: &Value) -> Option<u32> {
-        item.get("ScalarCmd")
-            .or_else(|| item.get("LinearCmd"))
-            .or_else(|| item.get("VibrateCmd"))
-            .or_else(|| item.get("RotateCmd"))
-            .or_else(|| item.get("StopDeviceCmd"))
-            .and_then(|o| o.get("DeviceIndex"))
-            .and_then(|i| i.as_u64())
-            .map(|i| i as u32)
-    }
-
-    fn build_stop_all_batch(state: &Arc<RwLock<IntifaceState>>) -> Value {
-        let mut stop_batch = vec![json!({ "StopAllDevices": { "Id": 9999 } })];
+    fn build_stop_all_batch_json(state: &Arc<RwLock<IntifaceState>>) -> String {
+        let mut stop_batch = vec![WireMsg::StopAllDevices { id: 9999 }];
         let devices_info: Vec<(u32, Vec<String>, bool, bool)> = {
             let s = state.read();
             s.devices
@@ -477,74 +705,86 @@ impl IntifaceClient {
                 .collect()
         };
         for (dev_idx, scalar_types, supports_rotate, has_dual_fallback) in devices_info {
-            stop_batch.push(json!({
-                "StopDeviceCmd": {
-                    "Id": 9998,
-                    "DeviceIndex": dev_idx
-                }
-            }));
-            let scalars: Vec<Value> = if !scalar_types.is_empty() {
+            stop_batch.push(WireMsg::StopDeviceCmd {
+                id: 9998,
+                device_index: dev_idx,
+            });
+            let scalars: Vec<ScalarEntry> = if !scalar_types.is_empty() {
                 scalar_types
                     .into_iter()
                     .enumerate()
-                    .map(|(i, act_type)| {
-                        json!({ "Index": i, "Scalar": 0.0, "ActuatorType": act_type })
+                    .map(|(i, actuator_type)| ScalarEntry {
+                        index: i as u32,
+                        scalar: 0.0,
+                        actuator_type,
                     })
                     .collect()
             } else if has_dual_fallback {
                 vec![
-                    json!({ "Index": 0, "Scalar": 0.0, "ActuatorType": "Vibrate" }),
-                    json!({ "Index": 1, "Scalar": 0.0, "ActuatorType": "Vibrate" }),
+                    ScalarEntry {
+                        index: 0,
+                        scalar: 0.0,
+                        actuator_type: "Vibrate".to_string(),
+                    },
+                    ScalarEntry {
+                        index: 1,
+                        scalar: 0.0,
+                        actuator_type: "Vibrate".to_string(),
+                    },
                 ]
             } else {
-                vec![json!({ "Index": 0, "Scalar": 0.0, "ActuatorType": "Vibrate" })]
+                vec![ScalarEntry {
+                    index: 0,
+                    scalar: 0.0,
+                    actuator_type: "Vibrate".to_string(),
+                }]
             };
-            stop_batch.push(json!({
-                "ScalarCmd": {
-                    "Id": 9997,
-                    "DeviceIndex": dev_idx,
-                    "Scalars": scalars
-                }
-            }));
+            stop_batch.push(WireMsg::ScalarCmd {
+                id: 9997,
+                device_index: dev_idx,
+                scalars,
+            });
             if supports_rotate {
-                stop_batch.push(json!({
-                    "RotateCmd": {
-                        "Id": 9996,
-                        "DeviceIndex": dev_idx,
-                        "Rotations": [{ "Index": 0, "Speed": 0.0, "Clockwise": true }]
-                    }
-                }));
+                stop_batch.push(WireMsg::RotateCmd {
+                    id: 9996,
+                    device_index: dev_idx,
+                    rotations: vec![RotateEntry {
+                        index: 0,
+                        speed: 0.0,
+                        clockwise: true,
+                    }],
+                });
             }
         }
-        Value::Array(stop_batch)
+        serde_json::to_string(&stop_batch).unwrap_or_else(|_| "[]".to_string())
     }
 
+    #[cfg(test)]
     pub fn build_sensor_read_cmd(msg_id: u32, device_idx: u32, sensor_idx: u32) -> Value {
-        json!({
-            "SensorReadCmd": {
-                "Id": msg_id,
-                "DeviceIndex": device_idx,
-                "SensorIndex": sensor_idx,
-                "SensorType": "Battery"
-            }
+        serde_json::to_value(WireMsg::SensorReadCmd {
+            id: msg_id,
+            device_index: device_idx,
+            sensor_index: sensor_idx,
+            sensor_type: "Battery",
         })
+        .unwrap_or(Value::Null)
     }
 
-    fn apply_config_overrides(
+    fn apply_override_maps(
         s: &mut IntifaceState,
-        cfg: &crate::config::AppConfig,
+        disabled_devices: &HashSet<String>,
+        device_offsets_ms: &HashMap<String, i64>,
     ) {
         for d in &mut s.devices {
-            d.enabled = !cfg.disabled_devices.contains(&d.name);
-            d.latency_offset_ms = cfg.device_offsets_ms.get(&d.name).copied().unwrap_or(0);
+            d.enabled = !disabled_devices.contains(&d.name);
+            d.latency_offset_ms = device_offsets_ms.get(&d.name).copied().unwrap_or(0);
         }
     }
 
-    /// Processes incoming Intiface server messages and returns `(device_index, battery_sensor_index)`
-    /// pairs that should be polled immediately for initial battery readings.
-    fn handle_incoming_message(
+    fn handle_incoming_message_rev(
         val: &Value,
         state: &Arc<RwLock<IntifaceState>>,
+        state_rev: Option<&Arc<AtomicU64>>,
         config_ref: Option<&Arc<RwLock<crate::config::AppConfig>>>,
     ) -> Vec<(u32, u32)> {
         let mut battery_probes = Vec::new();
@@ -552,58 +792,100 @@ impl IntifaceClient {
             for item in arr {
                 if let Some(obj) = item.as_object() {
                     if let Some(server_info) = obj.get("ServerInfo") {
-                        let name = server_info.get("ServerName")
+                        let name = server_info
+                            .get("ServerName")
                             .and_then(|v| v.as_str())
                             .unwrap_or("Intiface")
                             .to_string();
-                        state.write().server_name = name;
+                        let mut s = state.write();
+                        s.server_name = name;
+                        if let Some(rev) = state_rev {
+                            Self::bump_revision(&mut s, rev);
+                        }
                     } else if let Some(dev_list) = obj.get("DeviceList") {
                         if let Some(devices) = dev_list.get("Devices").and_then(|d| d.as_array()) {
-                            let cfg_snapshot = config_ref.map(|c| c.read().clone());
-                            let mut s = state.write();
-                            s.devices.clear();
-                            for dev in devices {
-                                let d = Self::parse_device(dev);
+                            let parsed: Vec<DiscoveredDevice> =
+                                devices.iter().map(Self::parse_device).collect();
+                            for d in &parsed {
                                 if d.supports_battery {
                                     battery_probes.push((d.index, d.battery_sensor_index.unwrap_or(0)));
                                 }
-                                s.devices.push(d);
                             }
-                            if let Some(ref cfg) = cfg_snapshot {
-                                Self::apply_config_overrides(&mut s, cfg);
+                            let overrides = config_ref.map(|c| {
+                                let cfg = c.read();
+                                (cfg.disabled_devices.clone(), cfg.device_offsets_ms.clone())
+                            });
+                            let mut s = state.write();
+                            s.devices = parsed;
+                            if let Some((ref disabled, ref offsets)) = overrides {
+                                Self::apply_override_maps(&mut s, disabled, offsets);
                             }
                             Self::resolve_active_devices(&mut s);
+                            if let Some(rev) = state_rev {
+                                Self::bump_revision(&mut s, rev);
+                            }
                         }
                     } else if let Some(dev_added) = obj.get("DeviceAdded") {
-                        let cfg_snapshot = config_ref.map(|c| c.read().clone());
-                        let mut s = state.write();
                         let d = Self::parse_device(dev_added);
                         if d.supports_battery {
                             battery_probes.push((d.index, d.battery_sensor_index.unwrap_or(0)));
                         }
+                        debug_log(
+                            LogSubsystem::Intiface,
+                            LogLevel::Info,
+                            format!("Device connected: {} (idx {})", d.display_name, d.index),
+                        );
+                        let overrides = config_ref.map(|c| {
+                            let cfg = c.read();
+                            (cfg.disabled_devices.clone(), cfg.device_offsets_ms.clone())
+                        });
+                        let mut s = state.write();
                         s.devices.retain(|existing| existing.index != d.index);
                         s.devices.push(d);
-                        if let Some(ref cfg) = cfg_snapshot {
-                            Self::apply_config_overrides(&mut s, cfg);
+                        if let Some((ref disabled, ref offsets)) = overrides {
+                            Self::apply_override_maps(&mut s, disabled, offsets);
                         }
                         Self::resolve_active_devices(&mut s);
+                        if let Some(rev) = state_rev {
+                            Self::bump_revision(&mut s, rev);
+                        }
                     } else if let Some(dev_removed) = obj.get("DeviceRemoved") {
                         if let Some(idx) = dev_removed.get("DeviceIndex").and_then(|i| i.as_u64()) {
+                            debug_log(
+                                LogSubsystem::Intiface,
+                                LogLevel::Info,
+                                format!("Device removed (idx {idx})"),
+                            );
                             let mut s = state.write();
                             s.devices.retain(|d| d.index != idx as u32);
                             Self::resolve_active_devices(&mut s);
+                            if let Some(rev) = state_rev {
+                                Self::bump_revision(&mut s, rev);
+                            }
                         }
                     } else if obj.get("ScanningFinished").is_some() {
-                        state.write().is_scanning = false;
+                        let mut s = state.write();
+                        s.is_scanning = false;
+                        if let Some(rev) = state_rev {
+                            Self::bump_revision(&mut s, rev);
+                        }
                     } else if let Some(reading) = obj.get("SensorReading") {
                         if let Some(idx) = reading.get("DeviceIndex").and_then(|i| i.as_u64()) {
                             let s_type = reading.get("SensorType").and_then(|t| t.as_str()).unwrap_or("");
                             if s_type.eq_ignore_ascii_case("battery") {
-                                if let Some(data) = reading.get("Data").and_then(|d| d.as_array()).and_then(|a| a.first()).and_then(|v| v.as_f64()) {
+                                if let Some(data) = reading
+                                    .get("Data")
+                                    .and_then(|d| d.as_array())
+                                    .and_then(|a| a.first())
+                                    .and_then(|v| v.as_f64())
+                                {
                                     let mut s = state.write();
                                     if let Some(dev) = s.devices.iter_mut().find(|d| d.index == idx as u32) {
                                         let level = if data > 1.0 { (data / 100.0) as f32 } else { data as f32 };
                                         dev.battery_level = Some(level.clamp(0.0, 1.0));
+                                    }
+                                    if let Some(rev) = state_rev {
+                                        Self::bump_revision(&mut s, rev);
                                     }
                                 }
                             }
@@ -613,6 +895,17 @@ impl IntifaceClient {
             }
         }
         battery_probes
+    }
+
+    /// Processes incoming Intiface server messages and returns `(device_index, battery_sensor_index)`
+    /// pairs that should be polled immediately for initial battery readings.
+    #[cfg(test)]
+    fn handle_incoming_message(
+        val: &Value,
+        state: &Arc<RwLock<IntifaceState>>,
+        config_ref: Option<&Arc<RwLock<crate::config::AppConfig>>>,
+    ) -> Vec<(u32, u32)> {
+        Self::handle_incoming_message_rev(val, state, None, config_ref)
     }
 
     fn parse_device(dev: &Value) -> DiscoveredDevice {
@@ -748,43 +1041,47 @@ impl IntifaceClient {
 
     pub fn start_scanning(&self) {
         let id = self.msg_id.fetch_add(1, Ordering::Relaxed);
-        let cmd = json!({
-            "StartScanning": { "Id": id }
-        });
-        let _ = self.cmd_tx.try_send(cmd);
-        self.state.write().is_scanning = true;
+        let _ = self.cmd_tx.try_send(WireMsg::StartScanning { id });
+        let mut s = self.state.write();
+        s.is_scanning = true;
+        Self::bump_revision(&mut s, &self.state_rev);
     }
 
     #[allow(dead_code)]
     pub fn stop_scanning(&self) {
         let id = self.msg_id.fetch_add(1, Ordering::Relaxed);
-        let cmd = json!({
-            "StopScanning": { "Id": id }
-        });
-        let _ = self.cmd_tx.try_send(cmd);
-        self.state.write().is_scanning = false;
+        let _ = self.cmd_tx.try_send(WireMsg::StopScanning { id });
+        let mut s = self.state.write();
+        s.is_scanning = false;
+        Self::bump_revision(&mut s, &self.state_rev);
     }
 
     pub fn set_user_assigned_edge(&self, idx: Option<u32>) {
         let mut s = self.state.write();
         s.user_assigned_edge = idx;
         Self::resolve_active_devices(&mut s);
+        Self::bump_revision(&mut s, &self.state_rev);
     }
 
     pub fn set_user_assigned_gush(&self, idx: Option<u32>) {
         let mut s = self.state.write();
         s.user_assigned_gush = idx;
         Self::resolve_active_devices(&mut s);
+        Self::bump_revision(&mut s, &self.state_rev);
     }
 
     pub fn set_device_enabled(&self, device_idx: u32, enabled: bool) {
-        let mut s = self.state.write();
-        if let Some(d) = s.devices.iter_mut().find(|d| d.index == device_idx) {
-            d.enabled = enabled;
-            if !enabled {
-                drop(s);
-                self.stop_device(device_idx);
+        let mut should_stop = false;
+        {
+            let mut s = self.state.write();
+            if let Some(d) = s.devices.iter_mut().find(|d| d.index == device_idx) {
+                d.enabled = enabled;
+                Self::bump_revision(&mut s, &self.state_rev);
+                should_stop = !enabled;
             }
+        }
+        if should_stop {
+            self.stop_device(device_idx);
         }
     }
 
@@ -792,6 +1089,7 @@ impl IntifaceClient {
         let mut s = self.state.write();
         if let Some(d) = s.devices.iter_mut().find(|d| d.index == device_idx) {
             d.latency_offset_ms = offset_ms;
+            Self::bump_revision(&mut s, &self.state_rev);
         }
     }
 
@@ -804,14 +1102,51 @@ impl IntifaceClient {
             .unwrap_or(0)
     }
 
-    /// Coalesces a batch of queued commands to eliminate stale intermediate movements,
-    /// prevent BLE buffer bloat, and ensure stop commands execute instantaneously.
+    fn coalesce_wire_commands(batch: Vec<WireMsg>) -> Vec<WireMsg> {
+        if batch.len() <= 1 {
+            return batch;
+        }
+        let has_stop_all = batch.iter().any(WireMsg::is_stop_all);
+        if has_stop_all {
+            let mut result = Vec::new();
+            let mut stop_all_seen = false;
+            for cmd in batch.into_iter().rev() {
+                if cmd.is_stop_all() {
+                    if !stop_all_seen {
+                        result.push(cmd);
+                        stop_all_seen = true;
+                    }
+                } else if cmd.device_cmd_key().is_none() {
+                    result.push(cmd);
+                }
+            }
+            result.reverse();
+            return result;
+        }
+
+        let mut seen_lanes: HashSet<(u32, DeviceCmdKind)> = HashSet::new();
+        let mut retained = Vec::with_capacity(batch.len());
+        for cmd in batch.into_iter().rev() {
+            if let Some(lane) = cmd.device_cmd_key() {
+                if seen_lanes.insert(lane) {
+                    retained.push(cmd);
+                }
+            } else {
+                retained.push(cmd);
+            }
+        }
+        retained.reverse();
+        retained
+    }
+
+    /// Coalesces a batch of queued commands per `(DeviceIndex, CmdKind)` to eliminate stale
+    /// intermediate movements while keeping distinct axis types (e.g. Linear + Rotate + Scalar) intact.
+    #[cfg(test)]
     pub fn coalesce_commands(batch: Vec<Value>) -> Vec<Value> {
         if batch.len() <= 1 {
             return batch;
         }
 
-        // 1. If StopAllDevices is present, it supersedes all actuator commands.
         let has_stop_all = batch.iter().any(|v| v.get("StopAllDevices").is_some());
         if has_stop_all {
             let mut result = Vec::new();
@@ -822,7 +1157,7 @@ impl IntifaceClient {
                         result.push(cmd);
                         stop_all_seen = true;
                     }
-                } else if Self::extract_device_cmd_index(&cmd).is_none() {
+                } else if Self::extract_device_cmd_key(&cmd).is_none() {
                     result.push(cmd);
                 }
             }
@@ -830,13 +1165,12 @@ impl IntifaceClient {
             return result;
         }
 
-        // 2. Otherwise, retain only the newest command per device index
-        let mut seen_device_actions = std::collections::HashSet::new();
-        let mut retained = Vec::new();
+        let mut seen_lanes: HashSet<(u32, DeviceCmdKind)> = HashSet::new();
+        let mut retained = Vec::with_capacity(batch.len());
 
         for cmd in batch.into_iter().rev() {
-            if let Some(idx) = Self::extract_device_cmd_index(&cmd) {
-                if seen_device_actions.insert(idx) {
+            if let Some(lane) = Self::extract_device_cmd_key(&cmd) {
+                if seen_lanes.insert(lane) {
                     retained.push(cmd);
                 }
             } else {
@@ -865,26 +1199,21 @@ impl IntifaceClient {
             return;
         }
 
-        let vector_objs: Vec<Value> = vectors
+        let vector_objs: Vec<LinearVector> = vectors
             .iter()
-            .map(|&(idx, duration_ms, pos)| {
-                json!({
-                    "Index": idx,
-                    "Duration": duration_ms.max(20),
-                    "Position": pos.clamp(0.0, 1.0)
-                })
+            .map(|&(index, duration_ms, pos)| LinearVector {
+                index,
+                duration: duration_ms.max(20),
+                position: pos.clamp(0.0, 1.0),
             })
             .collect();
 
         let id = self.msg_id.fetch_add(1, Ordering::Relaxed);
-        let cmd = json!({
-            "LinearCmd": {
-                "Id": id,
-                "DeviceIndex": device_idx,
-                "Vectors": vector_objs
-            }
+        let _ = self.cmd_tx.try_send(WireMsg::LinearCmd {
+            id,
+            device_index: device_idx,
+            vectors: vector_objs,
         });
-        let _ = self.cmd_tx.try_send(cmd);
     }
 
     /// Sends a LinearCmd to move a linear actuator device to a target position (0.0..=1.0) over duration_ms.
@@ -897,23 +1226,16 @@ impl IntifaceClient {
             return;
         }
 
-        let pos = target_pos.clamp(0.0, 1.0);
-        let dur = duration_ms.max(20);
         let id = self.msg_id.fetch_add(1, Ordering::Relaxed);
-        let cmd = json!({
-            "LinearCmd": {
-                "Id": id,
-                "DeviceIndex": device_idx,
-                "Vectors": [
-                    {
-                        "Index": 0,
-                        "Duration": dur,
-                        "Position": pos
-                    }
-                ]
-            }
+        let _ = self.cmd_tx.try_send(WireMsg::LinearCmd {
+            id,
+            device_index: device_idx,
+            vectors: vec![LinearVector {
+                index: 0,
+                duration: duration_ms.max(20),
+                position: target_pos.clamp(0.0, 1.0),
+            }],
         });
-        let _ = self.cmd_tx.try_send(cmd);
     }
 
     /// Sends a RotateCmd to a device supporting rotational axis control (e.g. twist/spin).
@@ -931,26 +1253,21 @@ impl IntifaceClient {
         }
 
         let id = self.msg_id.fetch_add(1, Ordering::Relaxed);
-        let cmd = json!({
-            "RotateCmd": {
-                "Id": id,
-                "DeviceIndex": device_idx,
-                "Rotations": [
-                    {
-                        "Index": actuator_idx,
-                        "Speed": speed.clamp(0.0, 1.0),
-                        "Clockwise": clockwise
-                    }
-                ]
-            }
+        let _ = self.cmd_tx.try_send(WireMsg::RotateCmd {
+            id,
+            device_index: device_idx,
+            rotations: vec![RotateEntry {
+                index: actuator_idx,
+                speed: speed.clamp(0.0, 1.0),
+                clockwise,
+            }],
         });
-        let _ = self.cmd_tx.try_send(cmd);
     }
 
     /// Sends a ScalarCmd targeting actuators matching `actuator_type` (e.g. `"Oscillate"`, `"Constrict"`, `"Inflate"`).
     /// Returns `true` if the device advertises at least one matching actuator.
     pub fn send_scalar_actuator(&self, device_idx: u32, actuator_type: &str, value: f32) -> bool {
-        let matching_indices: Vec<(usize, String)> = {
+        let matching_indices: Vec<(u32, String)> = {
             let s = self.state.read();
             let Some(dev) = s.devices.iter().find(|d| d.index == device_idx && d.enabled) else {
                 return false;
@@ -959,7 +1276,7 @@ impl IntifaceClient {
                 .iter()
                 .enumerate()
                 .filter(|(_, t)| t.eq_ignore_ascii_case(actuator_type))
-                .map(|(i, t)| (i, t.clone()))
+                .map(|(i, t)| (i as u32, t.clone()))
                 .collect()
         };
         if matching_indices.is_empty() {
@@ -967,34 +1284,33 @@ impl IntifaceClient {
         }
 
         let scalar_val = (value as f64).clamp(0.0, 1.0);
-        let scalars: Vec<Value> = matching_indices
+        let scalars: Vec<ScalarEntry> = matching_indices
             .into_iter()
-            .map(|(i, act)| {
-                json!({
-                    "Index": i,
-                    "Scalar": scalar_val,
-                    "ActuatorType": act
-                })
+            .map(|(index, actuator_type)| ScalarEntry {
+                index,
+                scalar: scalar_val,
+                actuator_type,
             })
             .collect();
 
         let id = self.msg_id.fetch_add(1, Ordering::Relaxed);
-        let cmd = json!({
-            "ScalarCmd": {
-                "Id": id,
-                "DeviceIndex": device_idx,
-                "Scalars": scalars
-            }
+        let _ = self.cmd_tx.try_send(WireMsg::ScalarCmd {
+            id,
+            device_index: device_idx,
+            scalars,
         });
-        let _ = self.cmd_tx.try_send(cmd);
         true
     }
 
     /// Sends dual-actuator vibration command (both motor 0 and motor 1) in one atomic message.
     pub fn send_vibrate_dual(&self, device_idx: u32, m0_speed: f32, m1_speed: f32) {
-        let is_enabled = {
+        let (is_enabled, supports_scalar) = {
             let s = self.state.read();
-            s.devices.iter().find(|d| d.index == device_idx).map(|d| d.enabled).unwrap_or(true)
+            s.devices
+                .iter()
+                .find(|d| d.index == device_idx)
+                .map(|d| (d.enabled, d.supports_scalar))
+                .unwrap_or((true, true))
         };
         if !is_enabled {
             return;
@@ -1002,130 +1318,146 @@ impl IntifaceClient {
 
         let s0 = (m0_speed as f64).clamp(0.0, 1.0);
         let s1 = (m1_speed as f64).clamp(0.0, 1.0);
-
-        let supports_scalar = {
-            let s = self.state.read();
-            s.devices
-                .iter()
-                .find(|d| d.index == device_idx)
-                .map(|d| d.supports_scalar)
-                .unwrap_or(true)
-        };
-
         let id = self.msg_id.fetch_add(1, Ordering::Relaxed);
         let cmd = if supports_scalar {
-            json!({
-                "ScalarCmd": {
-                    "Id": id,
-                    "DeviceIndex": device_idx,
-                    "Scalars": [
-                        {
-                            "Index": 0,
-                            "Scalar": s0,
-                            "ActuatorType": "Vibrate"
-                        },
-                        {
-                            "Index": 1,
-                            "Scalar": s1,
-                            "ActuatorType": "Vibrate"
-                        }
-                    ]
-                }
-            })
+            WireMsg::ScalarCmd {
+                id,
+                device_index: device_idx,
+                scalars: vec![
+                    ScalarEntry {
+                        index: 0,
+                        scalar: s0,
+                        actuator_type: "Vibrate".to_string(),
+                    },
+                    ScalarEntry {
+                        index: 1,
+                        scalar: s1,
+                        actuator_type: "Vibrate".to_string(),
+                    },
+                ],
+            }
         } else {
-            json!({
-                "VibrateCmd": {
-                    "Id": id,
-                    "DeviceIndex": device_idx,
-                    "Speeds": [
-                        { "Index": 0, "Speed": s0 },
-                        { "Index": 1, "Speed": s1 }
-                    ]
-                }
-            })
+            WireMsg::VibrateCmd {
+                id,
+                device_index: device_idx,
+                speeds: vec![
+                    VibrateEntry { index: 0, speed: s0 },
+                    VibrateEntry { index: 1, speed: s1 },
+                ],
+            }
         };
         let _ = self.cmd_tx.try_send(cmd);
     }
 
     /// Sends single-actuator vibration command.
     pub fn send_vibrate_single(&self, device_idx: u32, actuator_idx: u32, speed: f32) {
-        let is_enabled = {
+        let (is_enabled, supports_scalar) = {
             let s = self.state.read();
-            s.devices.iter().find(|d| d.index == device_idx).map(|d| d.enabled).unwrap_or(true)
+            s.devices
+                .iter()
+                .find(|d| d.index == device_idx)
+                .map(|d| (d.enabled, d.supports_scalar))
+                .unwrap_or((true, true))
         };
         if !is_enabled {
             return;
         }
 
         let s = (speed as f64).clamp(0.0, 1.0);
-
-        let supports_scalar = {
-            let s = self.state.read();
-            s.devices
-                .iter()
-                .find(|d| d.index == device_idx)
-                .map(|d| d.supports_scalar)
-                .unwrap_or(true)
-        };
-
         let id = self.msg_id.fetch_add(1, Ordering::Relaxed);
         let cmd = if supports_scalar {
-            json!({
-                "ScalarCmd": {
-                    "Id": id,
-                    "DeviceIndex": device_idx,
-                    "Scalars": [
-                        {
-                            "Index": actuator_idx,
-                            "Scalar": s,
-                            "ActuatorType": "Vibrate"
-                        }
-                    ]
-                }
-            })
+            WireMsg::ScalarCmd {
+                id,
+                device_index: device_idx,
+                scalars: vec![ScalarEntry {
+                    index: actuator_idx,
+                    scalar: s,
+                    actuator_type: "Vibrate".to_string(),
+                }],
+            }
         } else {
-            json!({
-                "VibrateCmd": {
-                    "Id": id,
-                    "DeviceIndex": device_idx,
-                    "Speeds": [
-                        { "Index": actuator_idx, "Speed": s }
-                    ]
-                }
-            })
+            WireMsg::VibrateCmd {
+                id,
+                device_index: device_idx,
+                speeds: vec![VibrateEntry {
+                    index: actuator_idx,
+                    speed: s,
+                }],
+            }
         };
         let _ = self.cmd_tx.try_send(cmd);
+    }
+
+    /// Drives all scalar (`Vibrate`, `Oscillate`, `Constrict`, `Inflate`, etc.) or legacy
+    /// `Vibrate` actuators on an enabled device to maximum (`1.0`).
+    pub fn send_device_scalars_max(&self, device_idx: u32) {
+        let (is_enabled, supports_scalar, supports_vibrate, actuators_count, scalar_actuators) = {
+            let s = self.state.read();
+            let Some(dev) = s.devices.iter().find(|d| d.index == device_idx && d.enabled) else {
+                return;
+            };
+            (
+                dev.enabled,
+                dev.supports_scalar,
+                dev.supports_vibrate,
+                dev.actuators_count,
+                dev.scalar_actuators.clone(),
+            )
+        };
+        if !is_enabled {
+            return;
+        }
+        if supports_scalar && !scalar_actuators.is_empty() {
+            let scalars: Vec<ScalarEntry> = scalar_actuators
+                .into_iter()
+                .enumerate()
+                .map(|(i, actuator_type)| ScalarEntry {
+                    index: i as u32,
+                    scalar: 1.0,
+                    actuator_type,
+                })
+                .collect();
+            let id = self.msg_id.fetch_add(1, Ordering::Relaxed);
+            let _ = self.cmd_tx.try_send(WireMsg::ScalarCmd {
+                id,
+                device_index: device_idx,
+                scalars,
+            });
+        } else if supports_vibrate {
+            let count = actuators_count.max(1);
+            let speeds: Vec<VibrateEntry> = (0..count)
+                .map(|i| VibrateEntry {
+                    index: i,
+                    speed: 1.0,
+                })
+                .collect();
+            let id = self.msg_id.fetch_add(1, Ordering::Relaxed);
+            let _ = self.cmd_tx.try_send(WireMsg::VibrateCmd {
+                id,
+                device_index: device_idx,
+                speeds,
+            });
+        }
     }
 
     /// Stops a single device immediately.
     pub fn stop_device(&self, device_idx: u32) {
         let id = self.msg_id.fetch_add(1, Ordering::Relaxed);
-        let _ = self.cmd_tx.try_send(json!({
-            "StopDeviceCmd": {
-                "Id": id,
-                "DeviceIndex": device_idx
-            }
-        }));
+        let _ = self.cmd_tx.try_send(WireMsg::StopDeviceCmd {
+            id,
+            device_index: device_idx,
+        });
     }
 
-    /// Emergency panic: stops all devices immediately, bypassing channel fullness.
+    /// Emergency panic: stops all devices immediately without queueing redundant stop batches.
     pub fn emergency_stop_all(&self) {
+        debug_log(
+            LogSubsystem::Intiface,
+            LogLevel::Warn,
+            "Emergency stop all devices requested".to_string(),
+        );
         self.stop_requested.store(true, Ordering::SeqCst);
         self.stop_notify.notify_waiters();
-        let id_all = self.msg_id.fetch_add(1, Ordering::Relaxed);
-        let _ = self.cmd_tx.try_send(json!({
-            "StopAllDevices": { "Id": id_all }
-        }));
-        let s = self.state.read();
-        for dev in &s.devices {
-            let id = self.msg_id.fetch_add(1, Ordering::Relaxed);
-            let _ = self.cmd_tx.try_send(json!({
-                "StopDeviceCmd": {
-                    "Id": id,
-                    "DeviceIndex": dev.index
-                }
-            }));
-        }
     }
 
     pub fn get_state(&self) -> IntifaceState {
@@ -1136,6 +1468,7 @@ impl IntifaceClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_lovense_device_resolution() {
@@ -1295,5 +1628,34 @@ mod tests {
         assert_eq!(osr.latency_offset_ms, -45);
         assert_eq!(osr.linear_actuators_count, 3);
         assert_eq!(osr.rotate_actuators_count, 1);
+    }
+
+    #[test]
+    fn test_coalesce_preserves_multi_axis_combo_device_lanes() {
+        let batch = vec![
+            json!({ "LinearCmd": { "Id": 1, "DeviceIndex": 0, "Vectors": [] } }),
+            json!({ "ScalarCmd": { "Id": 2, "DeviceIndex": 0, "Scalars": [] } }),
+            json!({ "RotateCmd": { "Id": 3, "DeviceIndex": 0, "Rotations": [] } }),
+            json!({ "LinearCmd": { "Id": 4, "DeviceIndex": 0, "Vectors": [] } }),
+        ];
+        let coalesced = IntifaceClient::coalesce_commands(batch);
+        assert_eq!(coalesced.len(), 3);
+        assert_eq!(coalesced[0]["ScalarCmd"]["Id"], 2);
+        assert_eq!(coalesced[1]["RotateCmd"]["Id"], 3);
+        assert_eq!(coalesced[2]["LinearCmd"]["Id"], 4);
+
+        let wire_sample = WireMsg::ScalarCmd {
+            id: 42,
+            device_index: 1,
+            scalars: vec![ScalarEntry {
+                index: 0,
+                scalar: 0.75,
+                actuator_type: "Vibrate".to_string(),
+            }],
+        };
+        let v = serde_json::to_value(&wire_sample).unwrap();
+        assert_eq!(v["ScalarCmd"]["Id"], 42);
+        assert_eq!(v["ScalarCmd"]["DeviceIndex"], 1);
+        assert_eq!(v["ScalarCmd"]["Scalars"][0]["ActuatorType"], "Vibrate");
     }
 }

@@ -64,7 +64,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MotorConfig {
     pub name: String,
     pub enabled: bool,
@@ -180,6 +180,22 @@ impl MotorConfig {
             }
         };
 
+        // Gated / velocity / directional modes should turn off completely when inactive (`0.0`)
+        // instead of humming continuously at `floor`.
+        if raw_intensity <= 0.0
+            && matches!(
+                self.mode,
+                VibrationMode::Speed
+                    | VibrationMode::Reversals
+                    | VibrationMode::UpStrokeOnly
+                    | VibrationMode::DownStrokeOnly
+                    | VibrationMode::Hybrid
+                    | VibrationMode::Pulse
+            )
+        {
+            return 0.0;
+        }
+
         // Apply gamma response curve
         let curved = raw_intensity.powf(self.gamma.max(0.1));
 
@@ -207,27 +223,28 @@ impl MotorConfig {
         }
 
         let speed = (playback_speed.max(0.1)) as f32;
+        let base_eval = script.evaluate_at_mode(effective_time, self.smooth_curves);
 
         // Adaptive Velocity Pre-Spin:
         // Physical motors have rotor inertia (~30-60ms spin-up).
         // By evaluating ahead proportionally to upcoming stroke velocity,
-        // the motor voltage ramps early and reaches target RPM right on the visual stroke!
-        let target_time = if self.pre_spin_ms > 0 {
-            let (_, vel, _, _, is_active) = script.evaluate_at_mode(effective_time, self.smooth_curves);
-            let effective_lead_vel = vel * speed;
-            if is_active && effective_lead_vel > 10.0 {
+        // the motor voltage ramps early and reaches target RPM right on the visual stroke.
+        let (pos, vel, is_reversal, is_upstroke, is_active_stroke) = if self.pre_spin_ms > 0 {
+            let effective_lead_vel = base_eval.1 * speed;
+            if base_eval.4 && effective_lead_vel > 10.0 {
                 let lead_factor = (effective_lead_vel / 350.0).clamp(0.15, 1.0);
                 let lead_ms = (self.pre_spin_ms as f32 * lead_factor * speed) as i64;
-                effective_time + lead_ms
+                if lead_ms > 0 {
+                    script.evaluate_at_mode(effective_time + lead_ms, self.smooth_curves)
+                } else {
+                    base_eval
+                }
             } else {
-                effective_time
+                base_eval
             }
         } else {
-            effective_time
+            base_eval
         };
-
-        let (pos, vel, is_reversal, is_upstroke, is_active_stroke) =
-            script.evaluate_at_mode(target_time, self.smooth_curves);
 
         let effective_vel = vel * speed;
 
@@ -380,9 +397,9 @@ mod tests {
         let val = config.evaluate_direct(50.0, 100.0, false, true, true, false);
         assert!((val - 0.5).abs() < 0.01);
 
-        // Test Reversal mode
+        // Test Reversal mode (turns completely off when not at reversal)
         config.mode = VibrationMode::Reversals;
-        assert_eq!(config.evaluate_direct(0.0, 0.0, false, true, true, false), 0.1); // floor
+        assert_eq!(config.evaluate_direct(0.0, 0.0, false, true, true, false), 0.0);
         assert_eq!(config.evaluate_direct(0.0, 0.0, true, true, true, false), 0.9); // ceiling
 
         // Test inverted DirectPosition:
@@ -391,12 +408,14 @@ mod tests {
         config.inverted = true;
         let val_inv = config.evaluate_direct(80.0, 100.0, false, true, true, false);
         assert!((val_inv - 0.26).abs() < 0.01);
+        // Active DirectPosition at minimum (pos=100% inverted -> 0%) still rests at floor (0.1)
+        assert_eq!(config.evaluate_direct(100.0, 0.0, false, true, true, false), 0.1);
 
         // Test inverted stroke direction:
         config.mode = VibrationMode::UpStrokeOnly;
-        // With is_upstroke = true, inverted makes it false -> should evaluate to floor (0.1)
+        // With is_upstroke = true, inverted makes it false -> gated off to 0.0
         let val_up_inv = config.evaluate_direct(50.0, 100.0, false, true, true, false);
-        assert_eq!(val_up_inv, 0.1);
+        assert_eq!(val_up_inv, 0.0);
         // With is_upstroke = false, inverted makes it true -> should evaluate with velocity
         let val_down_inv = config.evaluate_direct(50.0, 100.0, false, false, true, false);
         assert!(val_down_inv > 0.1);

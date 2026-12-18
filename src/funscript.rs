@@ -1,6 +1,7 @@
 use crate::errors::FunscriptError;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::BufReader;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,14 +48,23 @@ pub struct Funscript {
 }
 
 impl Funscript {
-    /// Builds and sorts in-memory keyframe representations.
+    /// Builds and sorts in-memory keyframe representations, normalizing `range` and `inverted` metadata.
     pub fn rebuild_keyframes(&mut self) {
         self.actions.sort_by_key(|a| a.at);
+        let invert = self.inverted.unwrap_or(false);
+        let range = self.range.map(|r| r.clamp(0, 100));
         // Deduplicate identical timestamps while keeping the latest action written for each timestamp.
         let mut coalesced: Vec<FunscriptAction> = Vec::with_capacity(self.actions.len());
         for mut action in self.actions.drain(..) {
             action.at = action.at.max(0);
-            action.pos = action.pos.clamp(0, 100);
+            let mut pos = action.pos.clamp(0, 100);
+            if let Some(r) = range {
+                pos = (pos * r + 50) / 100;
+            }
+            if invert {
+                pos = 100 - pos;
+            }
+            action.pos = pos.clamp(0, 100);
             if let Some(last) = coalesced.last_mut() {
                 if last.at == action.at {
                     *last = action;
@@ -64,6 +74,9 @@ impl Funscript {
             coalesced.push(action);
         }
         self.actions = coalesced;
+        // Mark metadata applied so subsequent `rebuild_keyframes()` calls remain idempotent.
+        self.inverted = Some(false);
+        self.range = None;
         self.keyframes = self
             .actions
             .iter()
@@ -71,15 +84,19 @@ impl Funscript {
             .collect();
     }
 
-    /// Loads and parses a funscript file from disk, sorting actions by timestamp
+    /// Loads and parses a funscript file from disk using buffered streaming, sorting actions by timestamp
     /// and populating the contiguous (u64, u8) keyframe vector.
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self, FunscriptError> {
         let path_ref = path.as_ref();
-        if !path_ref.exists() {
-            return Err(FunscriptError::NotFound(path_ref.to_path_buf()));
-        }
-        let content = fs::read_to_string(path_ref)?;
-        let mut script: Funscript = serde_json::from_str(&content)?;
+        let file = match fs::File::open(path_ref) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(FunscriptError::NotFound(path_ref.to_path_buf()));
+            }
+            Err(e) => return Err(FunscriptError::Io(e)),
+        };
+        let reader = BufReader::new(file);
+        let mut script: Funscript = serde_json::from_reader(reader)?;
         if script.actions.is_empty() {
             return Err(FunscriptError::EmptyScript);
         }
@@ -137,6 +154,7 @@ impl Funscript {
     /// When `smooth_curves` is enabled, applies cosine easing:
     /// - Position accelerates smoothly into each stroke and decelerates into turnaround points.
     /// - Velocity is the continuous analytic derivative (smooth bell curve peaking at mid-stroke and 0 at turnaround endpoints).
+    ///
     /// Returns:
     /// - interpolated position: 0.0 .. 100.0
     /// - instantaneous velocity: units (% per second)
@@ -311,9 +329,9 @@ impl Funscript {
             let b_end = (((a2.at.max(0) as f64) - f64::EPSILON) / bucket_duration)
                 .floor()
                 .clamp(b_start as f64, (num_buckets - 1) as f64) as usize;
-            for b in b_start..=b_end {
-                if intensity > heatmap[b] {
-                    heatmap[b] = intensity;
+            for cell in heatmap.iter_mut().take(b_end + 1).skip(b_start) {
+                if intensity > *cell {
+                    *cell = intensity;
                 }
             }
         }
@@ -330,10 +348,36 @@ impl Funscript {
 
         let dt = duration as f64 / (num_points - 1) as f64;
         let mut points = Vec::with_capacity(num_points);
+        let first_at = self.actions[0].at;
+        let first_pos = (self.actions[0].pos as f32 / 100.0).clamp(0.0, 1.0);
+        let last_idx = self.actions.len() - 1;
+        let last_at = self.actions[last_idx].at;
+        let last_pos = (self.actions[last_idx].pos as f32 / 100.0).clamp(0.0, 1.0);
+        let mut idx = 0usize;
 
         for i in 0..num_points {
             let t = (i as f64 * dt) as i64;
-            let (pos, _, _, _, _) = self.evaluate_at_mode(t, true);
+            if t <= first_at {
+                points.push(first_pos);
+                continue;
+            }
+            if t >= last_at {
+                points.push(last_pos);
+                continue;
+            }
+            while idx + 1 < last_idx && self.actions[idx + 1].at <= t {
+                idx += 1;
+            }
+            let a1 = &self.actions[idx];
+            let a2 = &self.actions[idx + 1];
+            let seg_dt = (a2.at - a1.at) as f32;
+            let pos = if seg_dt <= 0.0 {
+                a2.pos as f32
+            } else {
+                let progress = ((t - a1.at) as f32 / seg_dt).clamp(0.0, 1.0);
+                let smooth_progress = 0.5 * (1.0 - (progress * std::f32::consts::PI).cos());
+                a1.pos as f32 + (a2.pos - a1.pos) as f32 * smooth_progress
+            };
             points.push((pos / 100.0).clamp(0.0, 1.0));
         }
 
@@ -494,5 +538,31 @@ mod tests {
         assert_eq!(heatmap.len(), 2);
         assert!((heatmap[0] - 1.0).abs() < 0.001);
         assert!(heatmap[1] <= 0.01);
+    }
+
+    #[test]
+    fn test_inverted_range_metadata_and_linear_curve_scan() {
+        let mut script = Funscript {
+            inverted: Some(true),
+            range: Some(80),
+            actions: vec![
+                FunscriptAction { at: 0, pos: 0 },
+                FunscriptAction { at: 1000, pos: 100 },
+                FunscriptAction { at: 2000, pos: 0 },
+            ],
+            ..Default::default()
+        };
+        script.rebuild_keyframes();
+        // Rebuild is idempotent and applies range (0..80) + inversion (100..20)
+        script.rebuild_keyframes();
+        assert_eq!(script.actions[0].pos, 100);
+        assert_eq!(script.actions[1].pos, 20);
+        assert_eq!(script.actions[2].pos, 100);
+
+        let curve = script.generate_curve_points(21);
+        assert_eq!(curve.len(), 21);
+        assert!((curve[0] - 1.0).abs() < 0.01);
+        assert!((curve[10] - 0.2).abs() < 0.01);
+        assert!((curve[20] - 1.0).abs() < 0.01);
     }
 }
