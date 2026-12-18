@@ -24,6 +24,8 @@ typedef struct {
     AVFormatContext *fmt_ctx;
     AVCodecContext *codec_ctx;
     struct SwsContext *sws_ctx;
+    AVPacket *pkt;
+    AVFrame *frame;
     int vidx;
     int sws_src_w;
     int sws_src_h;
@@ -268,6 +270,7 @@ static int decode_frame_at_target(
                 }
                 av_frame_free(&tmp);
                 av_frame_free(&best);
+                avcodec_flush_buffers(codec_ctx);
                 return 0;
             }
             av_frame_unref(best);
@@ -275,6 +278,7 @@ static int decode_frame_at_target(
             have_best = 1;
             best_pts = pts;
         }
+        avcodec_flush_buffers(codec_ctx);
     }
 
     av_frame_free(&tmp);
@@ -508,7 +512,7 @@ int funsync_thumb_extract_timeline_sheet(
     AVFormatContext *fmt_ctx = NULL;
     AVCodecContext *codec_ctx = NULL;
     int vidx = -1;
-    if (open_video_input(path, 1, 1, &fmt_ctx, &codec_ctx, &vidx) < 0) {
+    if (open_video_input(path, 2, 1, &fmt_ctx, &codec_ctx, &vidx) < 0) {
         return -1;
     }
 
@@ -789,23 +793,36 @@ int funsync_thumb_extract_hover_clip(
                     }
 
                     int reps = 0;
+                    const uint8_t *first_tile_ptr = NULL;
+                    size_t row_bytes = (size_t)fit_w * 4;
                     while (count < cap && pts >= next_target_pts - 0.005 && reps < fps) {
                         int col = count % cols;
                         int row = count / cols;
                         int dst_x = col * tile_w + pad_x;
                         int dst_y = row * tile_h + pad_y;
                         uint8_t *dst_ptr = sheet + ((size_t)dst_y * (size_t)sheet_stride) + ((size_t)dst_x * 4);
-                        uint8_t *dst_slices[4] = { dst_ptr, NULL, NULL, NULL };
-                        int dst_linesizes[4] = { sheet_stride, 0, 0, 0 };
-                        sws_scale(
-                            sws,
-                            (const uint8_t * const *)frame->data,
-                            frame->linesize,
-                            0,
-                            frame->height,
-                            dst_slices,
-                            dst_linesizes
-                        );
+                        if (!first_tile_ptr) {
+                            uint8_t *dst_slices[4] = { dst_ptr, NULL, NULL, NULL };
+                            int dst_linesizes[4] = { sheet_stride, 0, 0, 0 };
+                            sws_scale(
+                                sws,
+                                (const uint8_t * const *)frame->data,
+                                frame->linesize,
+                                0,
+                                frame->height,
+                                dst_slices,
+                                dst_linesizes
+                            );
+                            first_tile_ptr = dst_ptr;
+                        } else {
+                            for (int ry = 0; ry < fit_h; ry++) {
+                                memcpy(
+                                    dst_ptr + ((size_t)ry * (size_t)sheet_stride),
+                                    first_tile_ptr + ((size_t)ry * (size_t)sheet_stride),
+                                    row_bytes
+                                );
+                            }
+                        }
                         count++;
                         next_target_pts += step;
                         reps++;
@@ -872,6 +889,8 @@ FunsyncTimelineSession *funsync_timeline_session_new(void) {
     if (sess) {
         sess->vidx = -1;
         sess->sws_src_fmt = AV_PIX_FMT_NONE;
+        sess->pkt = av_packet_alloc();
+        sess->frame = av_frame_alloc();
     }
     return sess;
 }
@@ -879,6 +898,8 @@ FunsyncTimelineSession *funsync_timeline_session_new(void) {
 void funsync_timeline_session_free(FunsyncTimelineSession *sess) {
     if (!sess) return;
     timeline_session_reset(sess);
+    av_packet_free(&sess->pkt);
+    av_frame_free(&sess->frame);
     free(sess);
 }
 
@@ -895,9 +916,19 @@ int funsync_timeline_session_extract(
     }
     memset(out, 0, sizeof(*out));
 
+    if (!sess->pkt) {
+        sess->pkt = av_packet_alloc();
+    }
+    if (!sess->frame) {
+        sess->frame = av_frame_alloc();
+    }
+    if (!sess->pkt || !sess->frame) {
+        return -1;
+    }
+
     if (!sess->path || strcmp(sess->path, path) != 0 || !sess->fmt_ctx || !sess->codec_ctx) {
         timeline_session_reset(sess);
-        if (open_video_input(path, thread_count > 0 ? thread_count : 4, 0, &sess->fmt_ctx, &sess->codec_ctx, &sess->vidx) < 0) {
+        if (open_video_input(path, thread_count > 0 ? thread_count : 2, 0, &sess->fmt_ctx, &sess->codec_ctx, &sess->vidx) < 0) {
             return -1;
         }
         sess->path = strdup(path);
@@ -910,13 +941,10 @@ int funsync_timeline_session_extract(
     AVStream *st = sess->fmt_ctx->streams[sess->vidx];
     out->duration_secs = compute_duration_secs(sess->fmt_ctx, st);
 
-    AVPacket *pkt = av_packet_alloc();
-    AVFrame *frame = av_frame_alloc();
-    if (!pkt || !frame) {
-        av_packet_free(&pkt);
-        av_frame_free(&frame);
-        return -1;
-    }
+    AVPacket *pkt = sess->pkt;
+    AVFrame *frame = sess->frame;
+    av_packet_unref(pkt);
+    av_frame_unref(frame);
 
     double target = time_secs < 0.0 ? 0.0 : time_secs;
     int can_advance_inline = sess->has_last_pts &&
@@ -986,7 +1014,7 @@ int funsync_timeline_session_extract(
         timeline_session_reset(sess);
     }
 
-    av_packet_free(&pkt);
-    av_frame_free(&frame);
+    av_packet_unref(pkt);
+    av_frame_unref(frame);
     return final_rc;
 }

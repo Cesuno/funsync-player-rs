@@ -160,7 +160,9 @@ impl JobQueue {
     }
 }
 
-pub const MAX_CACHED_TEXTURES: usize = 1024;
+pub const MAX_TEXTURE_CACHE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_DISK_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+const DISK_PRUNE_TARGET_BYTES: u64 = 768 * 1024 * 1024;
 pub const HOVER_CLIP_COLS: usize = 10;
 pub const HOVER_CLIP_ROWS: usize = 10;
 pub const HOVER_CLIP_MAX_FRAMES: usize = HOVER_CLIP_COLS * HOVER_CLIP_ROWS;
@@ -478,29 +480,150 @@ mod ffmpeg_ffi {
     }
 }
 
-type CachedStats = Arc<RwLock<Option<(Instant, (usize, u64))>>>;
+struct CacheEntry {
+    img: DecodedImage,
+    bytes: usize,
+    stamp: u64,
+}
+
+struct TextureCache {
+    map: HashMap<String, CacheEntry>,
+    order: VecDeque<(u64, String)>,
+    next_stamp: u64,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl TextureCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            next_stamp: 0,
+            total_bytes: 0,
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn get(&mut self, key: &str) -> Option<DecodedImage> {
+        let entry = self.map.get_mut(key)?;
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        entry.stamp = self.next_stamp;
+        let img = entry.img.clone();
+        self.order.push_back((entry.stamp, key.to_string()));
+        if self.order.len() > self.map.len() * 4 + 128 {
+            self.compact_order();
+        }
+        Some(img)
+    }
+
+    fn compact_order(&mut self) {
+        let target_len = self.map.len() * 2;
+        while self.order.len() > target_len {
+            let Some((stamp, key)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&key).is_some_and(|e| e.stamp == stamp) {
+                self.order.push_back((stamp, key));
+                break;
+            }
+        }
+    }
+
+    fn insert(&mut self, key: String, img: DecodedImage) {
+        let bytes = (img.width as usize)
+            .saturating_mul(img.height as usize)
+            .saturating_mul(4)
+            .max(img.rgba.len())
+            .max(1);
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        let stamp = self.next_stamp;
+        if let Some(old) = self.map.insert(
+            key.clone(),
+            CacheEntry {
+                img,
+                bytes,
+                stamp,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.order.push_back((stamp, key));
+
+        while self.total_bytes > self.max_bytes && self.map.len() > 1 {
+            let Some((pop_stamp, pop_key)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&pop_key).is_some_and(|e| e.stamp == pop_stamp) {
+                if let Some(removed) = self.map.remove(&pop_key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                }
+            }
+        }
+        if self.order.len() > self.map.len() * 4 + 128 {
+            self.compact_order();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes.max(1);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+#[derive(Default)]
+struct DiskCacheTracker {
+    known_keys: HashSet<String>,
+    file_count: usize,
+    total_bytes: u64,
+    initialized: bool,
+    pruning: bool,
+}
+
 type ReadyCallback = Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>;
 type LatestTimelineSlot = Arc<(Mutex<TimelineSlotState>, Condvar)>;
 type SharedJobQueue = Arc<(Mutex<JobQueue>, Condvar)>;
+type PathHashCache = RwLock<HashMap<PathBuf, (Instant, String)>>;
 
 pub struct ThumbnailManager {
     cache_dir: PathBuf,
     job_queue: SharedJobQueue,
     poster_generation: AtomicU64,
-    // In-memory cache of decoded RGBA images: key -> DecodedImage
-    textures: Arc<RwLock<HashMap<String, DecodedImage>>>,
+    // O(1) byte-budgeted in-memory LRU cache of decoded RGBA images
+    cache: Arc<Mutex<TextureCache>>,
     // Valid frame count per hover preview clip (`1..=100`)
     clip_frame_counts: Arc<RwLock<HashMap<String, usize>>>,
-    // LRU access tracking for bounded memory usage
-    access_order: Arc<RwLock<VecDeque<String>>>,
     // Track jobs queued or in-flight to prevent duplicate queueing
     pending: Arc<RwLock<HashSet<String>>>,
     // Cooldown backoff for paths whose ffmpeg extraction failed
     failed_until: Arc<RwLock<HashMap<String, Instant>>>,
     // Single-slot latest-wins request for on-demand exact timeline hover frames
     timeline_req: LatestTimelineSlot,
-    // Cached disk stats `(count, bytes)` with short TTL to avoid per-frame read_dir
-    cached_stats: CachedStats,
+    // Background-indexed disk keys & byte totals to avoid UI-thread exists()/read_dir() calls
+    disk_tracker: Arc<RwLock<DiskCacheTracker>>,
+    // Short-TTL path hash cache avoiding repeated stat()/canonicalize() on UI hover
+    path_hash_cache: PathHashCache,
     // Saved UI wakeup callback invoked upon thumbnail generation
     on_ready: ReadyCallback,
 }
@@ -533,12 +656,16 @@ impl ThumbnailManager {
             let _ = fs::create_dir_all(&dir);
             dir
         };
+        Self::with_cache_dir(cache_dir)
+    }
+
+    pub fn with_cache_dir(cache_dir: PathBuf) -> Arc<Self> {
+        let _ = fs::create_dir_all(&cache_dir);
 
         let job_queue: SharedJobQueue = Arc::new((Mutex::new(JobQueue::default()), Condvar::new()));
         let on_ready: ReadyCallback = Arc::new(RwLock::new(None));
-        let textures = Arc::new(RwLock::new(HashMap::new()));
+        let cache = Arc::new(Mutex::new(TextureCache::new(MAX_TEXTURE_CACHE_BYTES)));
         let clip_frame_counts = Arc::new(RwLock::new(HashMap::new()));
-        let access_order = Arc::new(RwLock::new(VecDeque::new()));
         let pending = Arc::new(RwLock::new(HashSet::new()));
         let failed_until: Arc<RwLock<HashMap<String, Instant>>> =
             Arc::new(RwLock::new(HashMap::new()));
@@ -549,21 +676,33 @@ impl ThumbnailManager {
             }),
             Condvar::new(),
         ));
-        let cached_stats: CachedStats = Arc::new(RwLock::new(None));
+        let disk_tracker = Arc::new(RwLock::new(DiskCacheTracker::default()));
 
         let mgr = Arc::new(Self {
             cache_dir,
             job_queue,
             poster_generation: AtomicU64::new(0),
-            textures,
+            cache,
             clip_frame_counts,
-            access_order,
             pending,
             failed_until,
             timeline_req,
-            cached_stats,
+            disk_tracker,
+            path_hash_cache: RwLock::new(HashMap::new()),
             on_ready,
         });
+
+        // One-shot startup scan: seeds known_keys + disk byte stats and enforces MAX_DISK_CACHE_BYTES.
+        {
+            let cache_dir_scan = mgr.cache_dir.clone();
+            let tracker_scan = mgr.disk_tracker.clone();
+            std::thread::Builder::new()
+                .name("thumb-disk-index".into())
+                .spawn(move || {
+                    Self::scan_and_prune_disk_cache(&cache_dir_scan, &tracker_scan);
+                })
+                .ok();
+        }
 
         let num_workers = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -573,12 +712,11 @@ impl ThumbnailManager {
         for _ in 0..num_workers {
             let queue = mgr.job_queue.clone();
             let cache_dir_clone = mgr.cache_dir.clone();
-            let textures_clone = mgr.textures.clone();
-            let access_clone = mgr.access_order.clone();
+            let cache_clone = mgr.cache.clone();
             let on_ready_clone = mgr.on_ready.clone();
             let pending_clone = mgr.pending.clone();
             let failed_clone = mgr.failed_until.clone();
-            let stats_clone = mgr.cached_stats.clone();
+            let tracker_clone = mgr.disk_tracker.clone();
             let counts_clone = mgr.clip_frame_counts.clone();
 
             std::thread::spawn(move || {
@@ -608,17 +746,25 @@ impl ThumbnailManager {
                                     cached_img = Some(img);
                                     true
                                 } else {
-                                    let _ = fs::remove_file(&poster_path);
-                                    if job.warm_only {
-                                        false
-                                    } else {
-                                        cached_img = Self::extract_poster_decoded(
-                                            &job.video_path,
-                                            job.duration_secs,
+                                    Self::remove_corrupt_disk_entry(
+                                        &tracker_clone,
+                                        &job.job_key,
+                                        &poster_path,
+                                    );
+                                    cached_img = Self::extract_poster_decoded(
+                                        &job.video_path,
+                                        job.duration_secs,
+                                        &poster_path,
+                                    );
+                                    if cached_img.is_some() {
+                                        Self::record_disk_file_added(
+                                            &cache_dir_clone,
+                                            &tracker_clone,
+                                            &job.job_key,
                                             &poster_path,
                                         );
-                                        cached_img.is_some()
                                     }
+                                    cached_img.is_some()
                                 }
                             } else if job.warm_only {
                                 false
@@ -628,30 +774,48 @@ impl ThumbnailManager {
                                     job.duration_secs,
                                     &poster_path,
                                 );
+                                if cached_img.is_some() {
+                                    Self::record_disk_file_added(
+                                        &cache_dir_clone,
+                                        &tracker_clone,
+                                        &job.job_key,
+                                        &poster_path,
+                                    );
+                                }
                                 cached_img.is_some()
                             }
                         }
                         ThumbnailKind::HoverClip => {
                             let clip_path = cache_dir_clone.join(format!("{}_clip10.jpg", id));
                             let meta_path = cache_dir_clone.join(format!("{}_clip10.meta", id));
-                            if clip_path.exists() && meta_path.exists() {
-                                if let Some(img) = Self::load_image_file(&clip_path) {
-                                    if let Ok(raw) = fs::read_to_string(&meta_path) {
-                                        if let Ok(n) = raw.trim().parse::<usize>() {
-                                            counts_clone.write().insert(
-                                                job.job_key.clone(),
-                                                n.clamp(1, HOVER_CLIP_MAX_FRAMES),
-                                            );
-                                        }
+                            let loaded_from_disk = if clip_path.exists() && meta_path.exists() {
+                                if let (Some(img), Ok(raw)) = (
+                                    Self::load_image_file(&clip_path),
+                                    fs::read_to_string(&meta_path),
+                                ) {
+                                    if let Ok(n) = raw.trim().parse::<usize>() {
+                                        counts_clone.write().insert(
+                                            job.job_key.clone(),
+                                            n.clamp(1, HOVER_CLIP_MAX_FRAMES),
+                                        );
                                     }
                                     cached_img = Some(img);
                                     true
                                 } else {
-                                    let _ = fs::remove_file(&clip_path);
+                                    Self::remove_corrupt_disk_entry(
+                                        &tracker_clone,
+                                        &job.job_key,
+                                        &clip_path,
+                                    );
                                     let _ = fs::remove_file(&meta_path);
                                     false
                                 }
-                            } else if job.warm_only {
+                            } else {
+                                false
+                            };
+                            if loaded_from_disk {
+                                true
+                            } else if job.warm_only && !clip_path.exists() && !meta_path.exists() {
                                 false
                             } else {
                                 match Self::extract_hover_clip_decoded(
@@ -662,6 +826,12 @@ impl ThumbnailManager {
                                 ) {
                                     Some((img, n)) => {
                                         counts_clone.write().insert(job.job_key.clone(), n);
+                                        Self::record_disk_file_added(
+                                            &cache_dir_clone,
+                                            &tracker_clone,
+                                            &job.job_key,
+                                            &clip_path,
+                                        );
                                         cached_img = Some(img);
                                         true
                                     }
@@ -671,41 +841,48 @@ impl ThumbnailManager {
                         }
                         ThumbnailKind::TimelineSheet => {
                             let sheet_path = cache_dir_clone.join(format!("{}_tl20.jpg", id));
-                            if sheet_path.exists() {
+                            let loaded_from_disk = if sheet_path.exists() {
                                 if let Some(img) = Self::load_image_file(&sheet_path) {
                                     cached_img = Some(img);
                                     true
                                 } else {
-                                    let _ = fs::remove_file(&sheet_path);
+                                    Self::remove_corrupt_disk_entry(
+                                        &tracker_clone,
+                                        &job.job_key,
+                                        &sheet_path,
+                                    );
                                     false
                                 }
-                            } else if job.warm_only {
+                            } else {
                                 false
+                            };
+                            if loaded_from_disk {
+                                true
                             } else {
                                 cached_img = Self::extract_timeline_sheet_decoded(
                                     &job.video_path,
                                     job.duration_secs,
                                     &sheet_path,
                                 );
+                                if cached_img.is_some() {
+                                    Self::record_disk_file_added(
+                                        &cache_dir_clone,
+                                        &tracker_clone,
+                                        &job.job_key,
+                                        &sheet_path,
+                                    );
+                                }
                                 cached_img.is_some()
                             }
                         }
                     };
 
                     if let Some(img) = cached_img {
-                        Self::insert_texture_maps(
-                            &textures_clone,
-                            &access_clone,
-                            job.job_key.clone(),
-                            img,
-                        );
+                        cache_clone.lock().insert(job.job_key.clone(), img);
                     }
                     pending_clone.write().remove(&job.job_key);
                     if ok {
                         failed_clone.write().remove(&job.job_key);
-                        if !job.warm_only {
-                            *stats_clone.write() = None;
-                        }
                         if let Some(cb) = on_ready_clone.read().as_ref() {
                             cb();
                         }
@@ -722,10 +899,9 @@ impl ThumbnailManager {
         {
             let slot = mgr.timeline_req.clone();
             let cache_dir_clone = mgr.cache_dir.clone();
-            let textures_clone = mgr.textures.clone();
-            let access_clone = mgr.access_order.clone();
+            let cache_clone = mgr.cache.clone();
             let failed_clone = mgr.failed_until.clone();
-            let stats_clone = mgr.cached_stats.clone();
+            let tracker_clone = mgr.disk_tracker.clone();
             let on_ready_clone = mgr.on_ready.clone();
             std::thread::spawn(move || {
                 #[cfg(has_ffmpeg_c_api)]
@@ -747,18 +923,27 @@ impl ThumbnailManager {
 
                     let out_path = cache_dir_clone.join(format!("{}.jpg", req.job_key));
                     let mut cached_img: Option<DecodedImage> = None;
-                    let ok = if out_path.exists() {
+                    let loaded_disk = if out_path.exists() {
                         if let Some(img) = Self::load_image_file(&out_path) {
                             cached_img = Some(img);
                             true
                         } else {
-                            let _ = fs::remove_file(&out_path);
+                            Self::remove_corrupt_disk_entry(
+                                &tracker_clone,
+                                &req.job_key,
+                                &out_path,
+                            );
                             false
                         }
                     } else {
+                        false
+                    };
+                    let ok = if loaded_disk {
+                        true
+                    } else {
                         #[cfg(has_ffmpeg_c_api)]
                         let from_c = session
-                            .extract(&req.video_path, req.time_secs, 320, 4)
+                            .extract(&req.video_path, req.time_secs, 320, 2)
                             .and_then(|(img, dur)| {
                                 if dur > 0.0 {
                                     crate::library::cache_video_duration(&req.video_path, dur);
@@ -773,29 +958,35 @@ impl ThumbnailManager {
                         let from_c: Option<DecodedImage> = None;
 
                         if let Some(img) = from_c {
+                            Self::record_disk_file_added(
+                                &cache_dir_clone,
+                                &tracker_clone,
+                                &req.job_key,
+                                &out_path,
+                            );
                             cached_img = Some(img);
                             true
                         } else if Self::extract_frame(&req.video_path, req.time_secs, &out_path, true)
                         {
+                            Self::record_disk_file_added(
+                                &cache_dir_clone,
+                                &tracker_clone,
+                                &req.job_key,
+                                &out_path,
+                            );
                             cached_img = Self::load_image_file(&out_path);
-                            true
+                            cached_img.is_some()
                         } else {
                             false
                         }
                     };
 
                     if let Some(img) = cached_img {
-                        Self::insert_texture_maps(
-                            &textures_clone,
-                            &access_clone,
-                            req.job_key.clone(),
-                            img,
-                        );
+                        cache_clone.lock().insert(req.job_key.clone(), img);
                     }
 
                     if ok {
                         failed_clone.write().remove(&req.job_key);
-                        *stats_clone.write() = None;
                         if let Some(cb) = on_ready_clone.read().as_ref() {
                             cb();
                         }
@@ -811,6 +1002,144 @@ impl ThumbnailManager {
         mgr
     }
 
+    #[cfg(test)]
+    fn new_headless(cache_dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            cache_dir,
+            job_queue: Arc::new((Mutex::new(JobQueue::default()), Condvar::new())),
+            poster_generation: AtomicU64::new(0),
+            cache: Arc::new(Mutex::new(TextureCache::new(MAX_TEXTURE_CACHE_BYTES))),
+            clip_frame_counts: Arc::new(RwLock::new(HashMap::new())),
+            pending: Arc::new(RwLock::new(HashSet::new())),
+            failed_until: Arc::new(RwLock::new(HashMap::new())),
+            timeline_req: Arc::new((
+                Mutex::new(TimelineSlotState {
+                    req: None,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            disk_tracker: Arc::new(RwLock::new(DiskCacheTracker::default())),
+            path_hash_cache: RwLock::new(HashMap::new()),
+            on_ready: Arc::new(RwLock::new(None)),
+        })
+    }
+
+    fn scan_and_prune_disk_cache(cache_dir: &Path, tracker: &RwLock<DiskCacheTracker>) {
+        let mut count = 0usize;
+        let mut total_bytes = 0u64;
+        let mut known_jpgs: HashSet<String> = HashSet::new();
+        let mut known_metas: HashSet<String> = HashSet::new();
+        let mut entries_with_mtime: Vec<(PathBuf, u64, std::time::SystemTime, Option<String>)> =
+            Vec::new();
+
+        if let Ok(entries) = fs::read_dir(cache_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let len = meta.len();
+                count += 1;
+                total_bytes = total_bytes.saturating_add(len);
+                let name = entry.file_name().to_string_lossy().to_string();
+                let key_opt = if let Some(stem) = name.strip_suffix(".jpg") {
+                    if !stem.ends_with(".tmp") {
+                        known_jpgs.insert(stem.to_string());
+                        Some(stem.to_string())
+                    } else {
+                        None
+                    }
+                } else if let Some(stem) = name.strip_suffix(".meta") {
+                    if !stem.ends_with(".tmp") {
+                        known_metas.insert(stem.to_string());
+                    }
+                    None
+                } else {
+                    None
+                };
+                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                entries_with_mtime.push((path, len, modified, key_opt));
+            }
+        }
+
+        if total_bytes > MAX_DISK_CACHE_BYTES {
+            entries_with_mtime.sort_by_key(|(_, _, mtime, _)| *mtime);
+            for (path, len, _, key_opt) in entries_with_mtime {
+                if total_bytes <= DISK_PRUNE_TARGET_BYTES {
+                    break;
+                }
+                if fs::remove_file(&path).is_ok() {
+                    count = count.saturating_sub(1);
+                    total_bytes = total_bytes.saturating_sub(len);
+                    if let Some(k) = key_opt {
+                        known_jpgs.remove(&k);
+                    }
+                }
+            }
+        }
+
+        known_jpgs.retain(|k| !k.ends_with("_clip10") || known_metas.contains(k));
+
+        let mut g = tracker.write();
+        g.known_keys = known_jpgs;
+        g.file_count = count;
+        g.total_bytes = total_bytes;
+        g.initialized = true;
+        g.pruning = false;
+    }
+
+    fn remove_corrupt_disk_entry(
+        tracker: &RwLock<DiskCacheTracker>,
+        key: &str,
+        path: &Path,
+    ) {
+        let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(path).is_ok() {
+            let mut g = tracker.write();
+            g.known_keys.remove(key);
+            g.file_count = g.file_count.saturating_sub(1);
+            g.total_bytes = g.total_bytes.saturating_sub(len);
+        } else {
+            tracker.write().known_keys.remove(key);
+        }
+    }
+
+    fn record_disk_file_added(
+        cache_dir: &Path,
+        tracker: &Arc<RwLock<DiskCacheTracker>>,
+        key: &str,
+        path: &Path,
+    ) {
+        let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let needs_prune = {
+            let mut g = tracker.write();
+            if g.known_keys.insert(key.to_string()) {
+                g.file_count += 1;
+            }
+            g.total_bytes = g.total_bytes.saturating_add(len);
+            if g.total_bytes > MAX_DISK_CACHE_BYTES && !g.pruning {
+                g.pruning = true;
+                true
+            } else {
+                false
+            }
+        };
+        if needs_prune {
+            let dir = cache_dir.to_path_buf();
+            let tr = tracker.clone();
+            std::thread::Builder::new()
+                .name("thumb-disk-prune".into())
+                .spawn(move || {
+                    Self::scan_and_prune_disk_cache(&dir, &tr);
+                })
+                .ok();
+        }
+    }
+
     /// Registers a UI callback invoked on thumbnail worker completion so GTK can refresh visible cards.
     pub fn set_ready_callback<F>(&self, cb: F)
     where
@@ -819,33 +1148,15 @@ impl ThumbnailManager {
         *self.on_ready.write() = Some(Arc::new(cb));
     }
 
+    #[allow(dead_code)]
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
     }
 
-    /// Returns `(cached_file_count, total_bytes)` for thumbnails on disk (cached with 5s TTL).
+    /// Returns `(cached_file_count, total_bytes)` for thumbnails on disk without blocking UI.
     pub fn cache_stats(&self) -> (usize, u64) {
-        if let Some((ts, stats)) = *self.cached_stats.read() {
-            if ts.elapsed() < Duration::from_secs(5) {
-                return stats;
-            }
-        }
-        let mut count = 0usize;
-        let mut bytes = 0u64;
-        if let Ok(entries) = fs::read_dir(&self.cache_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    if let Ok(meta) = entry.metadata() {
-                        count += 1;
-                        bytes += meta.len();
-                    }
-                }
-            }
-        }
-        let stats = (count, bytes);
-        *self.cached_stats.write() = Some((Instant::now(), stats));
-        stats
+        let g = self.disk_tracker.read();
+        (g.file_count, g.total_bytes)
     }
 
     /// Clears cached thumbnails from disk and memory, returning removed file count.
@@ -869,48 +1180,106 @@ impl ThumbnailManager {
             q.poster_generation = q.poster_generation.wrapping_add(1);
             self.poster_generation.store(q.poster_generation, Ordering::Release);
         }
-        self.textures.write().clear();
+        self.cache.lock().clear();
         self.clip_frame_counts.write().clear();
-        self.access_order.write().clear();
         self.pending.write().clear();
         self.failed_until.write().clear();
+        self.path_hash_cache.write().clear();
         self.timeline_req.0.lock().req = None;
-        *self.cached_stats.write() = None;
+        {
+            let mut g = self.disk_tracker.write();
+            g.known_keys.clear();
+            g.file_count = 0;
+            g.total_bytes = 0;
+            g.initialized = true;
+            g.pruning = false;
+        }
         Ok(removed)
     }
 
     fn hash_path(path: &Path) -> String {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        path.to_string_lossy().hash(&mut hasher);
-        format!("{:016x}", hasher.finish())
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let (size, mtime_ms) = fs::metadata(&canon)
+            .or_else(|_| fs::metadata(path))
+            .ok()
+            .map(|m| {
+                let sz = m.len();
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                (sz, mt)
+            })
+            .unwrap_or((0, 0));
+
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for &b in canon.to_string_lossy().as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        for &b in &size.to_le_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        for &b in &mtime_ms.to_le_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!("{:016x}", hash)
+    }
+
+    fn hash_for_path(&self, path: &Path) -> String {
+        {
+            let map = self.path_hash_cache.read();
+            if let Some((ts, id)) = map.get(path) {
+                if ts.elapsed() < Duration::from_secs(5) {
+                    return id.clone();
+                }
+            }
+        }
+        let id = Self::hash_path(path);
+        let mut map = self.path_hash_cache.write();
+        if map.len() > 2048 {
+            map.clear();
+        }
+        map.insert(path.to_path_buf(), (Instant::now(), id.clone()));
+        id
     }
 
     fn save_rgba_as_jpeg_atomic(img: &DecodedImage, out_path: &Path, quality: u8) -> bool {
-        let mut rgb = Vec::with_capacity((img.width as usize) * (img.height as usize) * 3);
-        for px in img.rgba.as_chunks::<4>().0 {
-            rgb.push(px[0]);
-            rgb.push(px[1]);
-            rgb.push(px[2]);
+        thread_local! {
+            static RGB_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let tmp_path = out_path.with_extension("tmp.jpg");
-        let ok = (|| -> Option<()> {
-            let file = fs::File::create(&tmp_path).ok()?;
-            let mut writer = BufWriter::new(file);
-            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality);
-            image::ImageEncoder::write_image(
-                encoder,
-                &rgb,
-                img.width,
-                img.height,
-                image::ExtendedColorType::Rgb8,
-            )
-            .ok()?;
-            writer.flush().ok()?;
-            Some(())
-        })()
-        .is_some();
+        let ok = RGB_SCRATCH.with(|cell| {
+            let mut rgb = cell.borrow_mut();
+            let needed = (img.width as usize) * (img.height as usize) * 3;
+            rgb.clear();
+            rgb.reserve(needed);
+            for px in img.rgba.as_chunks::<4>().0 {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            }
+            (|| -> Option<()> {
+                let file = fs::File::create(&tmp_path).ok()?;
+                let mut writer = BufWriter::new(file);
+                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality);
+                image::ImageEncoder::write_image(
+                    encoder,
+                    &rgb,
+                    img.width,
+                    img.height,
+                    image::ExtendedColorType::Rgb8,
+                )
+                .ok()?;
+                writer.flush().ok()?;
+                Some(())
+            })()
+            .is_some()
+        });
 
         if ok && fs::rename(&tmp_path, out_path).is_ok() {
             return true;
@@ -958,7 +1327,7 @@ impl ThumbnailManager {
     fn extract_frame(video_path: &Path, time_secs: f64, out_path: &Path, accurate: bool) -> bool {
         #[cfg(has_ffmpeg_c_api)]
         {
-            let threads = if accurate { 4 } else { 1 };
+            let threads = if accurate { 2 } else { 1 };
             if let Some((img, dur)) =
                 ffmpeg_ffi::extract_frame(video_path, time_secs.max(0.0), accurate, 320, threads)
             {
@@ -1038,7 +1407,7 @@ impl ThumbnailManager {
                     tile_h: TILE_H,
                     fps: HOVER_CLIP_FPS,
                     max_frames: HOVER_CLIP_MAX_FRAMES,
-                    thread_count: 4,
+                    thread_count: 2,
                 },
             ) {
                 if dur > 0.0 {
@@ -1102,7 +1471,7 @@ impl ThumbnailManager {
                 "-analyzeduration",
                 "200000",
                 "-threads",
-                "4",
+                "2",
                 "-noaccurate_seek",
             ])
             .arg("-ss")
@@ -1300,18 +1669,11 @@ impl ThumbnailManager {
         if crate::library::is_audio_file(video_path) {
             return;
         }
-        if self.textures.read().contains_key(&job_key) || self.is_in_failure_cooldown(&job_key) {
+        if self.cache.lock().contains_key(&job_key) || self.is_in_failure_cooldown(&job_key) {
             return;
         }
 
-        let jpg_path = self.cache_dir.join(format!("{}.jpg", job_key));
-        let warm_only = match kind {
-            ThumbnailKind::HoverClip => {
-                let meta_path = self.cache_dir.join(format!("{}.meta", job_key));
-                jpg_path.exists() && meta_path.exists()
-            }
-            _ => jpg_path.exists(),
-        };
+        let warm_only = self.disk_tracker.read().known_keys.contains(&job_key);
 
         if !self.pending.write().insert(job_key.clone()) {
             return;
@@ -1352,7 +1714,7 @@ impl ThumbnailManager {
         duration_secs: Option<f64>,
         high_priority: bool,
     ) {
-        let id = Self::hash_path(video_path);
+        let id = self.hash_for_path(video_path);
         self.queue_job(
             video_path,
             duration_secs,
@@ -1368,7 +1730,7 @@ impl ThumbnailManager {
 
     /// Queues 10-second smooth hover preview clip extraction on demand.
     pub fn ensure_hover_previews(&self, video_path: &Path, duration_secs: Option<f64>) {
-        let id = Self::hash_path(video_path);
+        let id = self.hash_for_path(video_path);
         self.queue_job(
             video_path,
             duration_secs,
@@ -1380,7 +1742,7 @@ impl ThumbnailManager {
 
     /// Pre-warms the `5x4` timeline scrub sheet for coarse instant scrubbing feedback.
     pub fn ensure_timeline_sheet(&self, video_path: &Path, duration_secs: Option<f64>) {
-        let id = Self::hash_path(video_path);
+        let id = self.hash_for_path(video_path);
         self.queue_job(
             video_path,
             duration_secs,
@@ -1395,9 +1757,9 @@ impl ThumbnailManager {
         if crate::library::is_audio_file(video_path) {
             return;
         }
-        let id = Self::hash_path(video_path);
+        let id = self.hash_for_path(video_path);
         let job_key = format!("{id}_at_{bucket_ms}");
-        if self.textures.read().contains_key(&job_key) || self.is_in_failure_cooldown(&job_key) {
+        if self.cache.lock().contains_key(&job_key) || self.is_in_failure_cooldown(&job_key) {
             return;
         }
 
@@ -1410,54 +1772,17 @@ impl ThumbnailManager {
         cvar.notify_one();
     }
 
-    fn touch_texture_map(access_order: &RwLock<VecDeque<String>>, key: &str) {
-        let mut order = access_order.write();
-        if let Some(pos) = order.iter().position(|k| k == key) {
-            order.remove(pos);
-        }
-        order.push_back(key.to_string());
-    }
-
-    fn insert_texture_maps(
-        textures_lock: &RwLock<HashMap<String, DecodedImage>>,
-        access_lock: &RwLock<VecDeque<String>>,
-        key: String,
-        img: DecodedImage,
-    ) {
-        let mut textures = textures_lock.write();
-        let mut order = access_lock.write();
-
-        if let Some(pos) = order.iter().position(|k| k == &key) {
-            order.remove(pos);
-        }
-        order.push_back(key.clone());
-        textures.insert(key, img);
-
-        while textures.len() > MAX_CACHED_TEXTURES {
-            if let Some(oldest) = order.pop_front() {
-                textures.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-    }
-
     #[cfg(test)]
     fn insert_texture(&self, key: String, img: DecodedImage) {
-        Self::insert_texture_maps(&self.textures, &self.access_order, key, img);
+        self.cache.lock().insert(key, img);
     }
 
     fn get_cached_texture_mem(&self, key: &str) -> Option<DecodedImage> {
-        let cached = self.textures.read().get(key).cloned();
-        if let Some(img) = cached {
-            Self::touch_texture_map(&self.access_order, key);
-            return Some(img);
-        }
-        None
+        self.cache.lock().get(key)
     }
 
     /// Looks up a cached thumbnail by `key`, loading `{key}.jpg` from disk on miss without
-    /// holding `self.textures` read locks across LRU updates or writes.
+    /// holding `self.cache` locks across disk I/O.
     fn get_or_load_cached_texture(&self, key: &str) -> Option<DecodedImage> {
         if let Some(img) = self.get_cached_texture_mem(key) {
             return Some(img);
@@ -1466,12 +1791,21 @@ impl ThumbnailManager {
         let path = self.cache_dir.join(format!("{key}.jpg"));
         if path.exists() {
             if let Some(img) = Self::load_image_file(&path) {
-                Self::insert_texture_maps(&self.textures, &self.access_order, key.to_string(), img.clone());
+                self.cache.lock().insert(key.to_string(), img.clone());
                 return Some(img);
             }
         }
 
         None
+    }
+
+    fn get_clip_valid_frames_mem(&self, key: &str) -> usize {
+        self.clip_frame_counts
+            .read()
+            .get(key)
+            .copied()
+            .map(|n| n.clamp(1, HOVER_CLIP_MAX_FRAMES))
+            .unwrap_or(HOVER_CLIP_MAX_FRAMES)
     }
 
     fn get_clip_valid_frames(&self, key: &str) -> usize {
@@ -1497,17 +1831,18 @@ impl ThumbnailManager {
         if crate::library::is_audio_file(video_path) {
             return None;
         }
-        let id = Self::hash_path(video_path);
+        let id = self.hash_for_path(video_path);
         let key = format!("{}_poster", id);
         self.get_cached_texture_mem(&key)
     }
 
     /// Gets cached poster thumbnail image, loading from disk cache on demand.
+    #[allow(dead_code)]
     pub fn get_poster_texture(&self, video_path: &Path) -> Option<DecodedImage> {
         if crate::library::is_audio_file(video_path) {
             return None;
         }
-        let id = Self::hash_path(video_path);
+        let id = self.hash_for_path(video_path);
         let key = format!("{}_poster", id);
         self.get_or_load_cached_texture(&key)
     }
@@ -1521,10 +1856,10 @@ impl ThumbnailManager {
         if crate::library::is_audio_file(video_path) {
             return None;
         }
-        let id = Self::hash_path(video_path);
+        let id = self.hash_for_path(video_path);
         let key = format!("{}_clip10", id);
         let sprite = self.get_cached_texture_mem(&key)?;
-        let valid_frames = self.get_clip_valid_frames(&key);
+        let valid_frames = self.get_clip_valid_frames_mem(&key);
         let frame_idx = ((hover_elapsed.as_millis() / HOVER_CLIP_FRAME_MS) as usize) % valid_frames;
         let uv = grid_tile_uv(frame_idx, HOVER_CLIP_COLS, HOVER_CLIP_ROWS);
         Some((sprite, uv, frame_idx))
@@ -1541,7 +1876,7 @@ impl ThumbnailManager {
         if crate::library::is_audio_file(video_path) {
             return None;
         }
-        let id = Self::hash_path(video_path);
+        let id = self.hash_for_path(video_path);
         let key = format!("{}_clip10", id);
         let sprite = self.get_or_load_cached_texture(&key)?;
         let valid_frames = self.get_clip_valid_frames(&key);
@@ -1550,10 +1885,8 @@ impl ThumbnailManager {
         Some((sprite, uv, frame_idx))
     }
 
-    /// Gets timeline hover thumbnail at `time_secs`: prefers the exact frame extracted at that
-    /// timestamp, falling back to the nearest tile of the `5x4` timeline sheet while seeking.
-    /// When `queue_exact_seek` is `false`, returns any already-cached exact/coarse thumbnail without
-    /// enqueuing a new exact seek (useful while fast-scrubbing).
+    /// Gets timeline hover thumbnail at `time_secs` strictly from RAM cache (never blocking UI on disk).
+    /// When `queue_exact_seek` is `true`, schedules background exact/coarse extraction if missing.
     pub fn get_timeline_preview_uv_opts(
         &self,
         video_path: &Path,
@@ -1564,32 +1897,22 @@ impl ThumbnailManager {
         if crate::library::is_audio_file(video_path) || duration_secs <= 0.0 {
             return None;
         }
-        let id = Self::hash_path(video_path);
+        let id = self.hash_for_path(video_path);
         let bucket_ms = quantize_timeline_bucket_ms(time_secs, duration_secs);
         let exact_key = format!("{id}_at_{bucket_ms}");
 
-        let exact_img = if queue_exact_seek {
-            self.get_or_load_cached_texture(&exact_key)
-        } else {
-            self.get_cached_texture_mem(&exact_key)
-        };
-        if let Some(img) = exact_img {
+        if let Some(img) = self.get_cached_texture_mem(&exact_key) {
             return Some((img, NormalizedRect::FULL));
         }
 
         if queue_exact_seek {
             // Queue exact-second seek (latest-wins) and coarse 5x4 sheet if not yet ready
             self.ensure_timeline_frame_at(video_path, bucket_ms as f64 / 1000.0, bucket_ms);
+            self.ensure_timeline_sheet(video_path, Some(duration_secs));
         }
-        self.ensure_timeline_sheet(video_path, Some(duration_secs));
 
         let sheet_key = format!("{id}_tl20");
-        let sheet_img = if queue_exact_seek {
-            self.get_or_load_cached_texture(&sheet_key)
-        } else {
-            self.get_cached_texture_mem(&sheet_key)
-        };
-        if let Some(sheet) = sheet_img {
+        if let Some(sheet) = self.get_cached_texture_mem(&sheet_key) {
             let pct = (time_secs / duration_secs).clamp(0.0, 0.9999);
             let tile_idx =
                 ((pct * TIMELINE_SHEET_TILES as f64).floor() as usize).min(TIMELINE_SHEET_TILES - 1);
@@ -1611,7 +1934,26 @@ impl ThumbnailManager {
         time_secs: f64,
         duration_secs: f64,
     ) -> Option<(DecodedImage, NormalizedRect)> {
-        self.get_timeline_preview_uv_opts(video_path, time_secs, duration_secs, true)
+        if crate::library::is_audio_file(video_path) || duration_secs <= 0.0 {
+            return None;
+        }
+        let id = self.hash_for_path(video_path);
+        let bucket_ms = quantize_timeline_bucket_ms(time_secs, duration_secs);
+        let exact_key = format!("{id}_at_{bucket_ms}");
+        if let Some(img) = self.get_or_load_cached_texture(&exact_key) {
+            return Some((img, NormalizedRect::FULL));
+        }
+        let sheet_key = format!("{id}_tl20");
+        if let Some(sheet) = self.get_or_load_cached_texture(&sheet_key) {
+            let pct = (time_secs / duration_secs).clamp(0.0, 0.9999);
+            let tile_idx =
+                ((pct * TIMELINE_SHEET_TILES as f64).floor() as usize).min(TIMELINE_SHEET_TILES - 1);
+            return Some((
+                sheet,
+                grid_tile_uv(tile_idx, TIMELINE_SHEET_COLS, TIMELINE_SHEET_ROWS),
+            ));
+        }
+        None
     }
 
     fn load_image_file(path: &Path) -> Option<DecodedImage> {
@@ -1637,26 +1979,39 @@ mod tests {
     #[test]
     fn test_thumbnail_lru_eviction() {
         let mgr = ThumbnailManager::new();
+        // 1x1 RGBA = 4 bytes per image; budget of 40 bytes holds 10 items.
+        mgr.cache.lock().set_max_bytes(40);
         let dummy_img = DecodedImage {
             width: 1,
             height: 1,
             rgba: Arc::new(vec![255, 255, 255, 255]),
         };
 
-        // Insert MAX_CACHED_TEXTURES + 10 items
-        for i in 0..(MAX_CACHED_TEXTURES + 10) {
+        for i in 0..20 {
             let key = format!("tex_{}", i);
             mgr.insert_texture(key, dummy_img.clone());
         }
 
-        assert_eq!(mgr.textures.read().len(), MAX_CACHED_TEXTURES);
-        // The first 10 items should have been evicted
-        for i in 0..10 {
-            assert!(!mgr.textures.read().contains_key(&format!("tex_{}", i)));
+        {
+            let cache = mgr.cache.lock();
+            assert_eq!(cache.len(), 10);
+            assert_eq!(cache.total_bytes(), 40);
+            for i in 0..10 {
+                assert!(!cache.contains_key(&format!("tex_{}", i)));
+            }
+            for i in 10..20 {
+                assert!(cache.contains_key(&format!("tex_{}", i)));
+            }
         }
-        // Items from 10 onwards should be present
-        for i in 10..(MAX_CACHED_TEXTURES + 10) {
-            assert!(mgr.textures.read().contains_key(&format!("tex_{}", i)));
+
+        // Touch tex_10 via get_cached_texture_mem so tex_11 becomes oldest and is evicted next.
+        assert!(mgr.get_cached_texture_mem("tex_10").is_some());
+        mgr.insert_texture("tex_20".to_string(), dummy_img);
+        {
+            let cache = mgr.cache.lock();
+            assert!(cache.contains_key("tex_10"));
+            assert!(!cache.contains_key("tex_11"));
+            assert!(cache.contains_key("tex_20"));
         }
     }
 
@@ -1684,25 +2039,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let mgr = Arc::new(ThumbnailManager {
-            cache_dir: dir.clone(),
-            job_queue: Arc::new((Mutex::new(JobQueue::default()), Condvar::new())),
-            poster_generation: AtomicU64::new(0),
-            textures: Arc::new(RwLock::new(HashMap::new())),
-            clip_frame_counts: Arc::new(RwLock::new(HashMap::new())),
-            access_order: Arc::new(RwLock::new(VecDeque::new())),
-            pending: Arc::new(RwLock::new(HashSet::new())),
-            failed_until: Arc::new(RwLock::new(HashMap::new())),
-            timeline_req: Arc::new((
-                Mutex::new(TimelineSlotState {
-                    req: None,
-                    shutdown: false,
-                }),
-                Condvar::new(),
-            )),
-            cached_stats: Arc::new(RwLock::new(None)),
-            on_ready: Arc::new(RwLock::new(None)),
-        });
+        let mgr = ThumbnailManager::new_headless(dir.clone());
 
         let video_path = dir.join("sample_video.mp4");
         let id = ThumbnailManager::hash_path(&video_path);
@@ -1898,25 +2235,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let mgr = Arc::new(ThumbnailManager {
-            cache_dir: dir.clone(),
-            job_queue: Arc::new((Mutex::new(JobQueue::default()), Condvar::new())),
-            poster_generation: AtomicU64::new(0),
-            textures: Arc::new(RwLock::new(HashMap::new())),
-            clip_frame_counts: Arc::new(RwLock::new(HashMap::new())),
-            access_order: Arc::new(RwLock::new(VecDeque::new())),
-            pending: Arc::new(RwLock::new(HashSet::new())),
-            failed_until: Arc::new(RwLock::new(HashMap::new())),
-            timeline_req: Arc::new((
-                Mutex::new(TimelineSlotState {
-                    req: None,
-                    shutdown: false,
-                }),
-                Condvar::new(),
-            )),
-            cached_stats: Arc::new(RwLock::new(None)),
-            on_ready: Arc::new(RwLock::new(None)),
-        });
+        let mgr = ThumbnailManager::new_headless(dir.clone());
 
         let bg = dir.join("bg.mp4");
         let vis = dir.join("vis.mp4");
@@ -1952,6 +2271,28 @@ mod tests {
             assert_eq!(popped_poster.video_path, vis);
             assert!(q.pop().is_none());
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_deterministic_hash_tracks_file_size_and_mtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "funsync_thumb_hash_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vid = dir.join("clip.mp4");
+        fs::write(&vid, b"12345").unwrap();
+        let h1 = ThumbnailManager::hash_path(&vid);
+        let h1_repeat = ThumbnailManager::hash_path(&vid);
+        assert_eq!(h1, h1_repeat);
+        assert_eq!(h1.len(), 16);
+
+        fs::write(&vid, b"1234567890").unwrap();
+        let h2 = ThumbnailManager::hash_path(&vid);
+        assert_ne!(h1, h2, "hash_path must change when video file size changes");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,9 +1,10 @@
 use crate::config::{AspectRatioMode, MpvQualityPreset};
+use crate::ui::debug_console::{log as debug_log, LogLevel, LogSubsystem};
 use anyhow::{Context, Result};
 use glow::HasContext;
-use libmpv2::events::Event;
 use libmpv2::render::{OpenGLInitParams, RenderContext, RenderParam, RenderParamApiType};
-use libmpv2::Mpv;
+use libmpv2::{mpv_format, Format, Mpv};
+use std::cell::Cell;
 use std::ffi::{c_void, CString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,6 +13,20 @@ use std::time::{Duration, Instant};
 const SCRUB_COALESCE_INTERVAL: Duration = Duration::from_millis(33);
 const SCRUB_IN_FLIGHT_TIMEOUT: Duration = Duration::from_millis(180);
 const OPTIMISTIC_POS_TIMEOUT: Duration = Duration::from_millis(350);
+const SCRUB_COMMIT_DEDUP_WINDOW: Duration = Duration::from_millis(500);
+const ASYNC_PAUSE_GUARD_TIMEOUT: Duration = Duration::from_millis(500);
+
+const PROP_TIME_POS: u64 = 1;
+const PROP_DURATION: u64 = 2;
+const PROP_PAUSE: u64 = 3;
+const PROP_PAUSED_FOR_CACHE: u64 = 4;
+const PROP_SEEKING: u64 = 5;
+const PROP_EOF_REACHED: u64 = 6;
+const PROP_SPEED: u64 = 7;
+const PROP_VOLUME: u64 = 8;
+const PROP_AUDIO_DELAY: u64 = 9;
+const PROP_SUB_DELAY: u64 = 10;
+const PROP_TRACK_COUNT: u64 = 11;
 
 /// Precision mode for absolute seeks sent to `libmpv`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +59,7 @@ pub struct SeekCoalescer {
     next_id: u64,
     in_flight: Option<InFlightSeek>,
     pending: Option<(f64, SeekPrecision)>,
-    last_dispatched: Option<(f64, Instant)>,
+    last_dispatched: Option<(f64, SeekPrecision, Instant)>,
     min_scrub_interval: Duration,
     in_flight_timeout: Duration,
 }
@@ -91,6 +106,12 @@ impl SeekCoalescer {
         }
     }
 
+    pub fn on_seeking_finished(&mut self) {
+        if self.in_flight.is_some_and(|inf| inf.replied) {
+            self.in_flight = None;
+        }
+    }
+
     pub fn on_playback_restart(&mut self) {
         self.in_flight = None;
     }
@@ -119,7 +140,7 @@ impl SeekCoalescer {
             }
         }
 
-        if let Some((last_target, last_at)) = self.last_dispatched {
+        if let Some((last_target, _last_prec, last_at)) = self.last_dispatched {
             if (target - last_target).abs() < 0.015 {
                 self.pending = None;
                 return None;
@@ -136,12 +157,45 @@ impl SeekCoalescer {
             dispatched_at: now,
             replied: false,
         });
-        self.last_dispatched = Some((target, now));
+        self.last_dispatched = Some((target, precision, now));
         Some((id, target, precision))
+    }
+
+    /// Returns `true` when releasing a scrub at `seconds` with `Keyframes` precision would repeat
+    /// an identical keyframe seek that was just dispatched during the active scrub.
+    pub fn should_skip_scrub_commit(
+        &mut self,
+        seconds: f64,
+        precision: SeekPrecision,
+        now: Instant,
+    ) -> bool {
+        if precision != SeekPrecision::Keyframes {
+            return false;
+        }
+        let target = seconds.max(0.0);
+        if let Some((last_target, last_prec, last_at)) = self.last_dispatched {
+            if last_prec == SeekPrecision::Keyframes
+                && (target - last_target).abs() < 0.015
+                && now.duration_since(last_at) < SCRUB_COMMIT_DEDUP_WINDOW
+            {
+                self.pending = None;
+                return true;
+            }
+        }
+        false
     }
 
     /// Allocates an async reply ID for an immediate committed seek, discarding queued scrub points.
     pub fn record_commit(&mut self, seconds: f64, now: Instant) -> u64 {
+        self.record_commit_with_precision(seconds, SeekPrecision::Default, now)
+    }
+
+    pub fn record_commit_with_precision(
+        &mut self,
+        seconds: f64,
+        precision: SeekPrecision,
+        now: Instant,
+    ) -> u64 {
         self.pending = None;
         let id = self.alloc_id();
         self.in_flight = Some(InFlightSeek {
@@ -149,7 +203,7 @@ impl SeekCoalescer {
             dispatched_at: now,
             replied: false,
         });
-        self.last_dispatched = Some((seconds.max(0.0), now));
+        self.last_dispatched = Some((seconds.max(0.0), precision, now));
         id
     }
 
@@ -170,7 +224,8 @@ pub struct PlayerSnapshot {
     pub buffering: bool,
     pub speed: f64,
     pub volume: f64,
-    pub tracks: Vec<MediaTrack>,
+    pub tracks: Arc<Vec<MediaTrack>>,
+    pub tracks_revision: u64,
     pub audio_delay: f64,
     pub subtitle_delay: f64,
     pub eof_reached: bool,
@@ -193,7 +248,7 @@ pub fn gl_get_proc_address(_ctx: &(), name: &str) -> *mut c_void {
             if !lib.is_null() {
                 let sym = libc::dlsym(lib, c"eglGetProcAddress".as_ptr());
                 if !sym.is_null() {
-                    return Some(std::mem::transmute(sym));
+                    return Some(std::mem::transmute::<*mut c_void, EglGetProcAddressFn>(sym));
                 }
             }
             None
@@ -213,7 +268,7 @@ pub fn gl_get_proc_address(_ctx: &(), name: &str) -> *mut c_void {
             if !lib.is_null() {
                 let sym = libc::dlsym(lib, c"glXGetProcAddressARB".as_ptr());
                 if !sym.is_null() {
-                    return Some(std::mem::transmute(sym));
+                    return Some(std::mem::transmute::<*mut c_void, GlxGetProcAddressFn>(sym));
                 }
             }
             None
@@ -240,11 +295,27 @@ pub struct EmbeddedPlayer {
     gl: Option<glow::Context>,
     wakeup_cb: Option<WakeupCallback>,
     current_path: Option<PathBuf>,
-    last_known_pos: std::cell::Cell<f64>,
-    last_known_paused: std::cell::Cell<bool>,
-    last_known_duration: std::cell::Cell<f64>,
-    cached_tracks: std::cell::RefCell<Option<(Vec<MediaTrack>, Instant)>>,
-    track_cache_dirty: std::cell::Cell<bool>,
+    last_known_pos: Cell<f64>,
+    last_known_paused: Cell<bool>,
+    last_known_duration: Cell<f64>,
+    observed_time_pos: Cell<Option<f64>>,
+    observed_duration: Cell<Option<f64>>,
+    observed_paused: Cell<bool>,
+    observed_buffering: Cell<bool>,
+    observed_seeking: Cell<bool>,
+    observed_eof: Cell<bool>,
+    observed_speed: Cell<f64>,
+    observed_volume: Cell<f64>,
+    observed_audio_delay: Cell<f64>,
+    observed_sub_delay: Cell<f64>,
+    observed_track_count: Cell<i64>,
+    next_prop_reply_id: Cell<u64>,
+    pending_pause_reply: Cell<Option<(u64, Instant)>>,
+    pending_volume_reply: Cell<Option<(u64, Instant)>>,
+    cached_tracks: std::cell::RefCell<Option<(Arc<Vec<MediaTrack>>, Instant)>>,
+    tracks_revision: Cell<u64>,
+    track_cache_dirty: Cell<bool>,
+    user_deband: Cell<bool>,
     seek_coalescer: SeekCoalescer,
     optimistic_pos: Option<(f64, Instant)>,
 }
@@ -301,6 +372,10 @@ impl EmbeddedPlayer {
 
     pub fn apply_quality_preset(&self, preset: MpvQualityPreset) {
         Self::configure_mpv_quality(&self.mpv, preset);
+        // Always respect user's explicit deband toggle instead of letting quality preset overwrite it.
+        let _ = self
+            .mpv
+            .set_property("deband", if self.user_deband.get() { "yes" } else { "no" });
     }
 
     /// Creates the libmpv backend without requiring an active OpenGL context yet.
@@ -335,17 +410,46 @@ impl EmbeddedPlayer {
         let _ = mpv.set_property("demuxer-max-back-bytes", 67_108_864_i64);
         let _ = mpv.set_property("hr-seek-framedrop", "yes");
 
+        // Observe telemetry properties so 60Hz snapshots & seek polling avoid blocking mpv IPC.
+        let _ = mpv.observe_property("time-pos", Format::Double, PROP_TIME_POS);
+        let _ = mpv.observe_property("duration", Format::Double, PROP_DURATION);
+        let _ = mpv.observe_property("pause", Format::Flag, PROP_PAUSE);
+        let _ = mpv.observe_property("paused-for-cache", Format::Flag, PROP_PAUSED_FOR_CACHE);
+        let _ = mpv.observe_property("seeking", Format::Flag, PROP_SEEKING);
+        let _ = mpv.observe_property("eof-reached", Format::Flag, PROP_EOF_REACHED);
+        let _ = mpv.observe_property("speed", Format::Double, PROP_SPEED);
+        let _ = mpv.observe_property("volume", Format::Double, PROP_VOLUME);
+        let _ = mpv.observe_property("audio-delay", Format::Double, PROP_AUDIO_DELAY);
+        let _ = mpv.observe_property("sub-delay", Format::Double, PROP_SUB_DELAY);
+        let _ = mpv.observe_property("track-list/count", Format::Int64, PROP_TRACK_COUNT);
+
         Ok(Self {
             render_context: None,
             mpv,
             gl: None,
             wakeup_cb: None,
             current_path: None,
-            last_known_pos: std::cell::Cell::new(0.0),
-            last_known_paused: std::cell::Cell::new(false),
-            last_known_duration: std::cell::Cell::new(0.0),
+            last_known_pos: Cell::new(0.0),
+            last_known_paused: Cell::new(false),
+            last_known_duration: Cell::new(0.0),
+            observed_time_pos: Cell::new(None),
+            observed_duration: Cell::new(None),
+            observed_paused: Cell::new(false),
+            observed_buffering: Cell::new(false),
+            observed_seeking: Cell::new(false),
+            observed_eof: Cell::new(false),
+            observed_speed: Cell::new(1.0),
+            observed_volume: Cell::new(100.0),
+            observed_audio_delay: Cell::new(0.0),
+            observed_sub_delay: Cell::new(0.0),
+            observed_track_count: Cell::new(0),
+            next_prop_reply_id: Cell::new(1),
+            pending_pause_reply: Cell::new(None),
+            pending_volume_reply: Cell::new(None),
             cached_tracks: std::cell::RefCell::new(None),
-            track_cache_dirty: std::cell::Cell::new(true),
+            tracks_revision: Cell::new(0),
+            track_cache_dirty: Cell::new(true),
+            user_deband: Cell::new(true),
             seek_coalescer: SeekCoalescer::default(),
             optimistic_pos: None,
         })
@@ -410,21 +514,90 @@ impl EmbeddedPlayer {
         }
     }
 
-    /// Load and start playback of a media file
-    pub fn load_file(&mut self, path: &Path) -> Result<()> {
+    fn alloc_prop_reply_id(&self) -> u64 {
+        let id = self.next_prop_reply_id.get();
+        self.next_prop_reply_id.set(id.wrapping_add(1).max(1));
+        id
+    }
+
+    fn set_flag_async(&self, name: &str, value: bool) -> Result<u64> {
+        let c_name = CString::new(name)?;
+        let mut flag: libc::c_int = if value { 1 } else { 0 };
+        let id = self.alloc_prop_reply_id();
+        let rc = unsafe {
+            libmpv2_sys::mpv_set_property_async(
+                self.mpv.ctx.as_ptr(),
+                id,
+                c_name.as_ptr(),
+                mpv_format::Flag,
+                (&mut flag as *mut libc::c_int).cast(),
+            )
+        };
+        if rc < 0 {
+            anyhow::bail!("mpv_set_property_async({name}) failed with code {rc}");
+        }
+        Ok(id)
+    }
+
+    fn set_double_async(&self, name: &str, value: f64) -> Result<u64> {
+        let c_name = CString::new(name)?;
+        let mut val = value;
+        let id = self.alloc_prop_reply_id();
+        let rc = unsafe {
+            libmpv2_sys::mpv_set_property_async(
+                self.mpv.ctx.as_ptr(),
+                id,
+                c_name.as_ptr(),
+                mpv_format::Double,
+                (&mut val as *mut f64).cast(),
+            )
+        };
+        if rc < 0 {
+            anyhow::bail!("mpv_set_property_async({name}) failed with code {rc}");
+        }
+        Ok(id)
+    }
+
+    /// Load and start playback of a media file, optionally starting at `start_secs`.
+    pub fn load_file_at(&mut self, path: &Path, start_secs: Option<f64>) -> Result<()> {
         let path_str = path.to_str().context("Invalid UTF-8 path")?;
+        let start_val = match start_secs.filter(|&s| s > 0.5) {
+            Some(s) => format!("+{s:.3}"),
+            None => "none".to_string(),
+        };
+        let _ = self.mpv.set_property("start", start_val.as_str());
         self.mpv
             .command("loadfile", &[path_str, "replace"])
             .context("Failed to load file in libmpv")?;
         let _ = self.mpv.set_property("pause", false);
+        let init_pos = start_secs.filter(|&s| s > 0.5).unwrap_or(0.0);
         self.last_known_paused.set(false);
-        self.last_known_pos.set(0.0);
+        self.observed_paused.set(false);
+        self.pending_pause_reply.set(None);
+        self.last_known_pos.set(init_pos);
+        self.observed_time_pos.set(if init_pos > 0.0 { Some(init_pos) } else { None });
         self.last_known_duration.set(0.0);
+        self.observed_duration.set(None);
+        self.observed_buffering.set(false);
+        self.observed_seeking.set(false);
+        self.observed_eof.set(false);
+        self.observed_track_count.set(0);
         self.current_path = Some(path.to_path_buf());
         self.seek_coalescer.reset();
         self.optimistic_pos = None;
         self.invalidate_track_cache();
+        debug_log(
+            LogSubsystem::Mpv,
+            LogLevel::Info,
+            format!("Loaded media: {}", path.display()),
+        );
         Ok(())
+    }
+
+    /// Load and start playback of a media file from the beginning.
+    #[allow(dead_code)]
+    pub fn load_file(&mut self, path: &Path) -> Result<()> {
+        self.load_file_at(path, None)
     }
 
     /// Stops active playback and unloads the current media path.
@@ -434,31 +607,45 @@ impl EmbeddedPlayer {
             .context("Failed to stop playback in libmpv")?;
         self.current_path = None;
         self.last_known_paused.set(true);
+        self.observed_paused.set(true);
+        self.pending_pause_reply.set(None);
         self.last_known_pos.set(0.0);
+        self.observed_time_pos.set(None);
         self.last_known_duration.set(0.0);
+        self.observed_duration.set(None);
+        self.observed_buffering.set(false);
+        self.observed_seeking.set(false);
+        self.observed_eof.set(false);
+        self.observed_track_count.set(0);
         self.seek_coalescer.reset();
         self.optimistic_pos = None;
         self.invalidate_track_cache();
         Ok(())
     }
 
-    /// Pause or resume playback
+    /// Pause or resume playback asynchronously so seeking never blocks the UI thread.
     pub fn play(&mut self) -> Result<()> {
-        self.mpv.set_property("pause", false)?;
+        let id = self.set_flag_async("pause", false)?;
+        self.pending_pause_reply.set(Some((id, Instant::now())));
+        self.observed_paused.set(false);
         self.last_known_paused.set(false);
         Ok(())
     }
 
     pub fn pause(&mut self) -> Result<()> {
-        self.mpv.set_property("pause", true)?;
+        let id = self.set_flag_async("pause", true)?;
+        self.pending_pause_reply.set(Some((id, Instant::now())));
+        self.observed_paused.set(true);
         self.last_known_paused.set(true);
         Ok(())
     }
 
     pub fn toggle_pause(&mut self) -> Result<()> {
-        let paused = self.is_paused();
-        self.mpv.set_property("pause", !paused)?;
-        self.last_known_paused.set(!paused);
+        let next_paused = !self.is_paused();
+        let id = self.set_flag_async("pause", next_paused)?;
+        self.pending_pause_reply.set(Some((id, Instant::now())));
+        self.observed_paused.set(next_paused);
+        self.last_known_paused.set(next_paused);
         Ok(())
     }
 
@@ -499,7 +686,7 @@ impl EmbeddedPlayer {
         if !self.seek_coalescer.has_pending() {
             return;
         }
-        let mpv_seeking = self.is_seeking();
+        let mpv_seeking = self.observed_seeking.get();
         if let Some((id, target, precision)) =
             self.seek_coalescer.take_ready_scrub(Instant::now(), mpv_seeking)
         {
@@ -519,8 +706,11 @@ impl EmbeddedPlayer {
     pub fn commit_seek(&mut self, seconds: f64, precision: SeekPrecision) -> Result<()> {
         let clamped = seconds.max(0.0);
         self.poll_events();
-        let id = self.seek_coalescer.record_commit(clamped, Instant::now());
-        self.optimistic_pos = Some((clamped, Instant::now()));
+        let now = Instant::now();
+        let id = self
+            .seek_coalescer
+            .record_commit_with_precision(clamped, precision, now);
+        self.optimistic_pos = Some((clamped, now));
         match self.seek_async(clamped, precision, id) {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -531,51 +721,217 @@ impl EmbeddedPlayer {
         }
     }
 
-    /// Drains queued `libmpv` events non-blockingly so async seek replies and restarts update state.
-    pub fn poll_events(&mut self) {
-        enum MpvPollAction {
-            CommandReply(u64),
-            PlaybackRestart,
-            ResetSeekState { clear_optimistic: bool },
-            None,
+    /// Commits a final scrub release seek, skipping redundant duplicate keyframe seeks if the
+    /// active scrub already dispatched the same target.
+    pub fn commit_scrub_seek(&mut self, seconds: f64, precision: SeekPrecision) -> Result<()> {
+        let clamped = seconds.max(0.0);
+        self.poll_events();
+        let now = Instant::now();
+        if self
+            .seek_coalescer
+            .should_skip_scrub_commit(clamped, precision, now)
+        {
+            self.optimistic_pos = Some((clamped, now));
+            self.last_known_pos.set(clamped);
+            return Ok(());
         }
-
-        loop {
-            let action = match self.mpv.wait_event(0.0) {
-                None => break,
-                Some(Ok(Event::CommandReply(id))) => MpvPollAction::CommandReply(id),
-                Some(Ok(Event::PlaybackRestart)) => MpvPollAction::PlaybackRestart,
-                Some(Ok(Event::FileLoaded)) => {
-                    MpvPollAction::ResetSeekState { clear_optimistic: false }
-                }
-                Some(Ok(Event::EndFile(_))) => {
-                    MpvPollAction::ResetSeekState { clear_optimistic: true }
-                }
-                Some(Ok(_)) => MpvPollAction::None,
-                Some(Err(_)) => MpvPollAction::PlaybackRestart,
-            };
-
-            match action {
-                MpvPollAction::CommandReply(id) => {
-                    let seeking = self.is_seeking();
-                    self.seek_coalescer.on_command_reply(id, seeking);
-                }
-                MpvPollAction::PlaybackRestart => {
-                    self.seek_coalescer.on_playback_restart();
-                }
-                MpvPollAction::ResetSeekState { clear_optimistic } => {
-                    self.seek_coalescer.reset();
-                    if clear_optimistic {
-                        self.optimistic_pos = None;
-                    }
-                }
-                MpvPollAction::None => {}
+        let id = self
+            .seek_coalescer
+            .record_commit_with_precision(clamped, precision, now);
+        self.optimistic_pos = Some((clamped, now));
+        match self.seek_async(clamped, precision, id) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.seek_coalescer.on_playback_restart();
+                self.optimistic_pos = None;
+                Err(e)
             }
         }
     }
 
+    /// Drains queued `libmpv` events non-blockingly so observed properties, async seek replies,
+    /// and playback restarts update state without blocking on `mpv_get_property`.
+    pub fn poll_events(&mut self) {
+        let ctx = self.mpv.ctx.as_ptr();
+        loop {
+            let ev_ptr = unsafe { libmpv2_sys::mpv_wait_event(ctx, 0.0) };
+            if ev_ptr.is_null() {
+                break;
+            }
+            let ev = unsafe { &*ev_ptr };
+            if ev.event_id == libmpv2_sys::mpv_event_id_MPV_EVENT_NONE {
+                break;
+            }
+
+            match ev.event_id {
+                libmpv2_sys::mpv_event_id_MPV_EVENT_COMMAND_REPLY => {
+                    if ev.error < 0 {
+                        debug_log(
+                            LogSubsystem::Mpv,
+                            LogLevel::Warn,
+                            format!("mpv async command error code {}", ev.error),
+                        );
+                        self.seek_coalescer.on_playback_restart();
+                    } else {
+                        self.seek_coalescer
+                            .on_command_reply(ev.reply_userdata, self.observed_seeking.get());
+                    }
+                }
+                libmpv2_sys::mpv_event_id_MPV_EVENT_SET_PROPERTY_REPLY => {
+                    if let Some((pid, _)) = self.pending_pause_reply.get() {
+                        if pid == ev.reply_userdata {
+                            self.pending_pause_reply.set(None);
+                        }
+                    }
+                    if let Some((vid, _)) = self.pending_volume_reply.get() {
+                        if vid == ev.reply_userdata {
+                            self.pending_volume_reply.set(None);
+                        }
+                    }
+                }
+                libmpv2_sys::mpv_event_id_MPV_EVENT_SEEK => {
+                    self.observed_seeking.set(true);
+                }
+                libmpv2_sys::mpv_event_id_MPV_EVENT_PLAYBACK_RESTART => {
+                    self.observed_seeking.set(false);
+                    self.seek_coalescer.on_playback_restart();
+                }
+                libmpv2_sys::mpv_event_id_MPV_EVENT_FILE_LOADED => {
+                    self.invalidate_track_cache();
+                    self.seek_coalescer.reset();
+                    self.observed_seeking.set(false);
+                }
+                libmpv2_sys::mpv_event_id_MPV_EVENT_END_FILE => {
+                    self.invalidate_track_cache();
+                    self.seek_coalescer.reset();
+                    self.optimistic_pos = None;
+                    self.observed_time_pos.set(None);
+                    self.observed_seeking.set(false);
+                }
+                libmpv2_sys::mpv_event_id_MPV_EVENT_PROPERTY_CHANGE if !ev.data.is_null() => {
+                    let prop = unsafe { &*(ev.data as *const libmpv2_sys::mpv_event_property) };
+                    self.apply_observed_property(ev.reply_userdata, prop);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn apply_observed_property(
+        &mut self,
+        prop_id: u64,
+        prop: &libmpv2_sys::mpv_event_property,
+    ) {
+        let as_double = || -> Option<f64> {
+            if prop.format == mpv_format::Double && !prop.data.is_null() {
+                Some(unsafe { *(prop.data as *const f64) })
+            } else {
+                None
+            }
+        };
+        let as_flag = || -> Option<bool> {
+            if prop.format == mpv_format::Flag && !prop.data.is_null() {
+                Some(unsafe { *(prop.data as *const libc::c_int) != 0 })
+            } else {
+                None
+            }
+        };
+        let as_int64 = || -> Option<i64> {
+            if prop.format == mpv_format::Int64 && !prop.data.is_null() {
+                Some(unsafe { *(prop.data as *const i64) })
+            } else {
+                None
+            }
+        };
+
+        match prop_id {
+            PROP_TIME_POS => {
+                if let Some(pos) = as_double() {
+                    self.observed_time_pos.set(Some(pos));
+                    self.last_known_pos.set(pos);
+                } else if prop.format == mpv_format::None {
+                    self.observed_time_pos.set(None);
+                }
+            }
+            PROP_DURATION => {
+                if let Some(dur) = as_double() {
+                    self.observed_duration.set(Some(dur));
+                    self.last_known_duration.set(dur);
+                } else if prop.format == mpv_format::None {
+                    self.observed_duration.set(None);
+                }
+            }
+            PROP_PAUSE => {
+                let ignore_stale = self
+                    .pending_pause_reply
+                    .get()
+                    .is_some_and(|(_, at)| at.elapsed() < ASYNC_PAUSE_GUARD_TIMEOUT);
+                if !ignore_stale {
+                    self.pending_pause_reply.set(None);
+                    if let Some(p) = as_flag() {
+                        self.observed_paused.set(p);
+                        self.last_known_paused.set(p);
+                    }
+                }
+            }
+            PROP_PAUSED_FOR_CACHE => {
+                if let Some(b) = as_flag() {
+                    self.observed_buffering.set(b);
+                }
+            }
+            PROP_SEEKING => {
+                if let Some(s) = as_flag() {
+                    self.observed_seeking.set(s);
+                    if !s {
+                        self.seek_coalescer.on_seeking_finished();
+                    }
+                }
+            }
+            PROP_EOF_REACHED => {
+                if let Some(e) = as_flag() {
+                    self.observed_eof.set(e);
+                }
+            }
+            PROP_SPEED => {
+                if let Some(sp) = as_double() {
+                    self.observed_speed.set(sp);
+                }
+            }
+            PROP_VOLUME => {
+                let ignore_stale = self
+                    .pending_volume_reply
+                    .get()
+                    .is_some_and(|(_, at)| at.elapsed() < ASYNC_PAUSE_GUARD_TIMEOUT);
+                if !ignore_stale {
+                    self.pending_volume_reply.set(None);
+                    if let Some(v) = as_double() {
+                        self.observed_volume.set(v);
+                    }
+                }
+            }
+            PROP_AUDIO_DELAY => {
+                if let Some(d) = as_double() {
+                    self.observed_audio_delay.set(d);
+                }
+            }
+            PROP_SUB_DELAY => {
+                if let Some(d) = as_double() {
+                    self.observed_sub_delay.set(d);
+                }
+            }
+            PROP_TRACK_COUNT => {
+                if let Some(c) = as_int64() {
+                    if self.observed_track_count.replace(c) != c {
+                        self.invalidate_track_cache();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn is_seeking(&self) -> bool {
-        self.mpv.get_property::<bool>("seeking").unwrap_or(false)
+        self.observed_seeking.get()
     }
 
     /// Drains `libmpv` events, flushes any ready scrub seek, and captures a single-pass telemetry snapshot.
@@ -584,7 +940,7 @@ impl EmbeddedPlayer {
         self.flush_pending_seek();
 
         let now = Instant::now();
-        let raw_pos = self.mpv.get_property::<f64>("time-pos").ok();
+        let raw_pos = self.observed_time_pos.get();
         let (resolved_pos, keep_optimistic) =
             resolve_optimistic_pos(raw_pos, self.optimistic_pos, now);
         if !keep_optimistic {
@@ -598,6 +954,8 @@ impl EmbeddedPlayer {
             None => self.last_known_pos.get().max(0.0),
         };
 
+        let (tracks, tracks_revision) = self.get_track_snapshot();
+
         PlayerSnapshot {
             current_file: self.current_path.clone(),
             position_secs,
@@ -606,7 +964,8 @@ impl EmbeddedPlayer {
             buffering: self.is_paused_for_cache(),
             speed: self.get_speed(),
             volume: self.get_volume(),
-            tracks: self.get_track_list(),
+            tracks,
+            tracks_revision,
             audio_delay: self.get_audio_delay(),
             subtitle_delay: self.get_subtitle_delay(),
             eof_reached: self.eof_reached(),
@@ -614,12 +973,17 @@ impl EmbeddedPlayer {
     }
 
     pub fn set_volume(&mut self, volume: f64) -> Result<()> {
-        self.mpv.set_property("volume", volume.clamp(0.0, 100.0))?;
+        let clamped = volume.clamp(0.0, 100.0);
+        let id = self.set_double_async("volume", clamped)?;
+        self.pending_volume_reply.set(Some((id, Instant::now())));
+        self.observed_volume.set(clamped);
         Ok(())
     }
 
     pub fn set_speed(&mut self, speed: f64) -> Result<()> {
-        self.mpv.set_property("speed", speed.clamp(0.1, 4.0))?;
+        let clamped = speed.clamp(0.1, 4.0);
+        self.mpv.set_property("speed", clamped)?;
+        self.observed_speed.set(clamped);
         Ok(())
     }
 
@@ -640,6 +1004,7 @@ impl EmbeddedPlayer {
     }
 
     pub fn set_deband(&self, enabled: bool) {
+        self.user_deband.set(enabled);
         let _ = self.mpv.set_property("deband", if enabled { "yes" } else { "no" });
     }
 
@@ -668,9 +1033,9 @@ impl EmbeddedPlayer {
         }
     }
 
-    // Queries
+    // Queries (backed by observed libmpv properties; zero synchronous IPC)
     pub fn get_time_pos(&self) -> Option<f64> {
-        if let Ok(pos) = self.mpv.get_property::<f64>("time-pos") {
+        if let Some(pos) = self.observed_time_pos.get() {
             self.last_known_pos.set(pos);
             Some(pos)
         } else {
@@ -684,7 +1049,7 @@ impl EmbeddedPlayer {
     }
 
     pub fn get_duration(&self) -> Option<f64> {
-        if let Ok(dur) = self.mpv.get_property::<f64>("duration") {
+        if let Some(dur) = self.observed_duration.get() {
             self.last_known_duration.set(dur);
             Some(dur)
         } else {
@@ -698,28 +1063,24 @@ impl EmbeddedPlayer {
     }
 
     pub fn is_paused(&self) -> bool {
-        if let Ok(p) = self.mpv.get_property::<bool>("pause") {
-            self.last_known_paused.set(p);
-            p
-        } else {
-            self.last_known_paused.get()
-        }
+        self.observed_paused.get()
     }
 
     pub fn is_paused_for_cache(&self) -> bool {
-        self.mpv.get_property::<bool>("paused-for-cache").unwrap_or(false)
+        self.observed_buffering.get()
     }
 
     pub fn get_speed(&self) -> f64 {
-        self.mpv.get_property::<f64>("speed").unwrap_or(1.0)
+        self.observed_speed.get()
     }
 
+    #[allow(dead_code)]
     pub fn get_demuxer_cache_time(&self) -> Option<f64> {
         self.mpv.get_property::<f64>("demuxer-cache-time").ok()
     }
 
     pub fn get_volume(&self) -> f64 {
-        self.mpv.get_property::<f64>("volume").unwrap_or(100.0)
+        self.observed_volume.get()
     }
 
     pub fn get_path(&self) -> Option<PathBuf> {
@@ -727,10 +1088,11 @@ impl EmbeddedPlayer {
     }
 
     pub fn eof_reached(&self) -> bool {
-        self.mpv.get_property::<bool>("eof-reached").unwrap_or(false)
+        self.observed_eof.get()
     }
 
     /// Video aspect ratio from media properties
+    #[allow(dead_code)]
     pub fn video_aspect_ratio(&self) -> f32 {
         let w = self.mpv.get_property::<i64>("video-params/w").unwrap_or(16);
         let h = self.mpv.get_property::<i64>("video-params/h").unwrap_or(9);
@@ -769,24 +1131,32 @@ impl EmbeddedPlayer {
         self.track_cache_dirty.set(true);
     }
 
-    /// Returns all tracks parsed from libmpv's track-list property, cached for up to 1s
-    /// to avoid per-frame FFI queries across every track.
-    pub fn get_track_list(&self) -> Vec<MediaTrack> {
-        if !self.track_cache_dirty.get() {
-            if let Some((ref tracks, fetched_at)) = *self.cached_tracks.borrow() {
+    /// Returns cached `Arc<Vec<MediaTrack>>` and monotonic revision, re-reading `track-list`
+    /// only when marked dirty by libmpv events or track count changes.
+    pub fn get_track_snapshot(&self) -> (Arc<Vec<MediaTrack>>, u64) {
+        let dirty = self.track_cache_dirty.get();
+        if !dirty {
+            let cached = self.cached_tracks.borrow().clone();
+            if let Some((tracks, fetched_at)) = cached {
                 let ttl = if tracks.is_empty() {
                     Duration::from_millis(250)
                 } else {
-                    Duration::from_secs(1)
+                    Duration::from_secs(2)
                 };
                 if fetched_at.elapsed() < ttl {
-                    return tracks.clone();
+                    return (tracks, self.tracks_revision.get());
+                }
+                let count = self.observed_track_count.get();
+                if count >= 0 && count as usize == tracks.len() {
+                    *self.cached_tracks.borrow_mut() = Some((tracks.clone(), Instant::now()));
+                    return (tracks, self.tracks_revision.get());
                 }
             }
         }
 
         let count = self.mpv.get_property::<i64>("track-list/count").unwrap_or(0);
-        let mut tracks = Vec::with_capacity(count as usize);
+        self.observed_track_count.set(count);
+        let mut tracks = Vec::with_capacity(count.max(0) as usize);
 
         for i in 0..count {
             let track_type = self
@@ -824,24 +1194,43 @@ impl EmbeddedPlayer {
             });
         }
 
+        let changed = self
+            .cached_tracks
+            .borrow()
+            .as_ref()
+            .is_none_or(|(prev, _)| prev.as_slice() != tracks.as_slice());
+        let arc_tracks = Arc::new(tracks);
+        if changed {
+            let next_rev = self.tracks_revision.get().wrapping_add(1);
+            self.tracks_revision.set(next_rev);
+        }
         self.track_cache_dirty.set(false);
-        *self.cached_tracks.borrow_mut() = Some((tracks.clone(), Instant::now()));
-        tracks
+        *self.cached_tracks.borrow_mut() = Some((arc_tracks.clone(), Instant::now()));
+        (arc_tracks, self.tracks_revision.get())
+    }
+
+    #[allow(dead_code)]
+    pub fn get_track_list(&self) -> Arc<Vec<MediaTrack>> {
+        self.get_track_snapshot().0
     }
 
     /// Gets audio tracks
+    #[allow(dead_code)]
     pub fn get_audio_tracks(&self) -> Vec<MediaTrack> {
         self.get_track_list()
-            .into_iter()
+            .iter()
             .filter(|t| t.track_type == "audio")
+            .cloned()
             .collect()
     }
 
     /// Gets subtitle tracks
+    #[allow(dead_code)]
     pub fn get_subtitle_tracks(&self) -> Vec<MediaTrack> {
         self.get_track_list()
-            .into_iter()
+            .iter()
             .filter(|t| t.track_type == "sub")
+            .cloned()
             .collect()
     }
 
@@ -867,22 +1256,26 @@ impl EmbeddedPlayer {
 
     /// Gets the current subtitle delay in seconds
     pub fn get_subtitle_delay(&self) -> f64 {
-        self.mpv.get_property::<f64>("sub-delay").unwrap_or(0.0)
+        self.observed_sub_delay.get()
     }
 
     /// Sets the subtitle delay in seconds (e.g. +0.100s or -0.100s)
     pub fn set_subtitle_delay(&self, delay_sec: f64) -> Result<()> {
-        self.mpv.set_property("sub-delay", delay_sec).context("Failed to set subtitle delay")
+        self.mpv.set_property("sub-delay", delay_sec).context("Failed to set subtitle delay")?;
+        self.observed_sub_delay.set(delay_sec);
+        Ok(())
     }
 
     /// Gets the current audio delay in seconds
     pub fn get_audio_delay(&self) -> f64 {
-        self.mpv.get_property::<f64>("audio-delay").unwrap_or(0.0)
+        self.observed_audio_delay.get()
     }
 
     /// Sets the audio delay in seconds
     pub fn set_audio_delay(&self, delay_sec: f64) -> Result<()> {
-        self.mpv.set_property("audio-delay", delay_sec).context("Failed to set audio delay")
+        self.mpv.set_property("audio-delay", delay_sec).context("Failed to set audio delay")?;
+        self.observed_audio_delay.set(delay_sec);
+        Ok(())
     }
 
     /// Loads an external subtitle file and selects it immediately.
@@ -901,6 +1294,7 @@ impl EmbeddedPlayer {
             .command("frame-step", &[])
             .context("Failed to step forward one frame")?;
         self.last_known_paused.set(true);
+        self.observed_paused.set(true);
         Ok(())
     }
 
@@ -910,6 +1304,7 @@ impl EmbeddedPlayer {
             .command("frame-back-step", &[])
             .context("Failed to step backward one frame")?;
         self.last_known_paused.set(true);
+        self.observed_paused.set(true);
         Ok(())
     }
 
@@ -1099,5 +1494,46 @@ mod tests {
             is_external: false,
         };
         assert_eq!(t3.display_name(), "Track #3");
+    }
+
+    #[test]
+    fn test_get_track_snapshot_ttl_refresh_does_not_reborrow_refcell() {
+        let player = EmbeddedPlayer::new().expect("libmpv should initialize in test");
+        let (tracks1, rev1) = player.get_track_snapshot();
+        assert!(tracks1.is_empty());
+
+        // Simulate expired TTL with clean cache flag so the fast-path timestamp refresh executes.
+        *player.cached_tracks.borrow_mut() =
+            Some((Arc::new(Vec::new()), Instant::now() - Duration::from_secs(1)));
+        player.track_cache_dirty.set(false);
+
+        let (tracks2, rev2) = player.get_track_snapshot();
+        assert!(tracks2.is_empty());
+        assert_eq!(rev1, rev2);
+    }
+
+    #[test]
+    fn test_seek_coalescer_dedups_identical_keyframe_scrub_commit() {
+        let mut c = SeekCoalescer::default();
+        let t0 = Instant::now();
+
+        c.queue_scrub(30.0);
+        let (id1, _, prec) = c.take_ready_scrub(t0, false).unwrap();
+        assert_eq!(prec, SeekPrecision::Keyframes);
+
+        // Identical keyframe target right after scrub -> skip duplicate seek
+        assert!(c.should_skip_scrub_commit(30.005, SeekPrecision::Keyframes, t0 + Duration::from_millis(20)));
+        // Exact precision never skipped (still refines to exact frame)
+        assert!(!c.should_skip_scrub_commit(30.005, SeekPrecision::Exact, t0 + Duration::from_millis(20)));
+        // Different target is not skipped
+        assert!(!c.should_skip_scrub_commit(35.0, SeekPrecision::Keyframes, t0 + Duration::from_millis(20)));
+        // After window expires, same target is no longer skipped
+        assert!(!c.should_skip_scrub_commit(30.005, SeekPrecision::Keyframes, t0 + SCRUB_COMMIT_DEDUP_WINDOW));
+
+        // Seeking finished clears replied in_flight immediately
+        c.on_command_reply(id1, true);
+        c.on_seeking_finished();
+        c.queue_scrub(40.0);
+        assert!(c.take_ready_scrub(t0 + Duration::from_millis(40), false).is_some());
     }
 }
