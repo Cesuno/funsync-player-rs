@@ -1,25 +1,11 @@
-mod ai_generator;
-mod app_controller;
-mod config;
-mod embedded_player;
-mod errors;
-mod funscript;
-mod intiface;
-mod keybindings;
-mod library;
-mod mpv_controller;
-mod sync_worker;
-mod thumbnails;
-mod ui;
-mod vibration_mapper;
-
-use crate::config::AppConfig;
-use crate::intiface::IntifaceClient;
-use crate::library::LibraryManager;
-use crate::mpv_controller::MpvController;
-use crate::sync_worker::SyncWorker;
-use crate::thumbnails::ThumbnailManager;
-use crate::ui::debug_console::{log, LogLevel, LogSubsystem};
+use funsync_player_rs::config::AppConfig;
+use funsync_player_rs::intiface::IntifaceClient;
+use funsync_player_rs::library::LibraryManager;
+use funsync_player_rs::mpv_controller::MpvController;
+use funsync_player_rs::sync_worker::SyncWorker;
+use funsync_player_rs::thumbnails::ThumbnailManager;
+use funsync_player_rs::ui;
+use funsync_player_rs::ui::debug_console::{log, LogLevel, LogSubsystem};
 use gtk4::gio;
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -104,7 +90,7 @@ fn main() {
     let (intiface, _intiface_task) = rt.block_on(async { IntifaceClient::new(intiface_url) });
     intiface.set_config(config.clone());
 
-    let library = LibraryManager::new(initial_dir, show_hidden, central_scripts_dir);
+    let library = LibraryManager::new_async(initial_dir, show_hidden, central_scripts_dir);
     let mpv_ctrl = MpvController::new();
     let thumbnails = ThumbnailManager::new();
     let sync_worker = SyncWorker::new(config.clone(), mpv_ctrl.clone(), intiface.clone());

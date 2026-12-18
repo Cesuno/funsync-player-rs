@@ -1,0 +1,14 @@
+pub mod ai_generator;
+pub mod app_controller;
+pub mod config;
+pub mod embedded_player;
+pub mod errors;
+pub mod funscript;
+pub mod intiface;
+pub mod keybindings;
+pub mod library;
+pub mod mpv_controller;
+pub mod sync_worker;
+pub mod thumbnails;
+pub mod ui;
+pub mod vibration_mapper;
