@@ -220,6 +220,58 @@ progressbar.mini-player-progress progress {
     padding: 10px 14px;
 }
 
+.haptic-mute-pill {
+    background-color: rgba(20, 18, 12, 0.90);
+    color: #f5c211;
+    font-weight: 800;
+    border: 1.5px solid #f5c211;
+    border-radius: 10px;
+    padding: 8px 14px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
+}
+
+.orgasm-button {
+    background-color: rgba(246, 97, 81, 0.14);
+    color: #f66151;
+    font-weight: 700;
+    border: 1px solid rgba(246, 97, 81, 0.50);
+    border-radius: 10px;
+    padding: 9px 14px;
+}
+
+.orgasm-button:hover {
+    background-color: rgba(246, 97, 81, 0.25);
+}
+
+.orgasm-active-button {
+    background-color: #f66151;
+    color: #ffffff;
+    font-weight: 800;
+    border: 2px solid #ffffff;
+    border-radius: 10px;
+    padding: 9px 14px;
+    box-shadow: 0 4px 16px rgba(246, 97, 81, 0.45);
+}
+
+.orgasm-osd-btn {
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-weight: 700;
+    border: 1px solid rgba(246, 97, 81, 0.45);
+    color: #f66151;
+    background-color: rgba(246, 97, 81, 0.12);
+}
+
+.orgasm-osd-btn:hover {
+    background-color: rgba(246, 97, 81, 0.24);
+}
+
+.orgasm-osd-btn:checked {
+    background-color: #f66151;
+    color: #ffffff;
+    border-color: #ffffff;
+}
+
 .meter-edge trough block.filled {
     background-color: #f66151;
 }
@@ -325,13 +377,37 @@ pub fn build_app_css(preset: ThemePreset, ui_scale: f32) -> String {
 .library-card, .thumb-frame, .osd-capsule {
     border-color: rgba(255, 255, 255, 0.28);
 }
+.inspector-sidebar {
+    background-color: #101015;
+    border-left: 1px solid rgba(255, 255, 255, 0.28);
+}
 "#
         }
     };
 
+    let card_pad = (6.0 * scale).round() as i32;
+    let osd_pad_y = (10.0 * scale).round() as i32;
+    let osd_pad_x = (16.0 * scale).round() as i32;
+
     format!(
-        "{preset_overrides}\nwindow {{ font-size: {font_px:.0}px; }}\n{BASE_CSS}"
+        "{preset_overrides}\nwindow {{ font-size: {font_px:.0}px; }}\n{BASE_CSS}\n.library-card {{ padding: {card_pad}px; }}\n.osd-capsule {{ padding: {osd_pad_y}px {osd_pad_x}px; }}\n"
     )
+}
+
+/// Builds a GTK4 button displaying both an icon and a text label cleanly without property conflicts.
+pub fn icon_label_button(icon_name: &str, label_text: &str) -> gtk4::Button {
+    use gtk4::prelude::{BoxExt, ButtonExt};
+    let content = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(6)
+        .halign(gtk4::Align::Center)
+        .valign(gtk4::Align::Center)
+        .build();
+    content.append(&gtk4::Image::from_icon_name(icon_name));
+    content.append(&gtk4::Label::new(Some(label_text)));
+    let btn = gtk4::Button::new();
+    btn.set_child(Some(&content));
+    btn
 }
 
 /// Installs embedded custom symbolic SVG icons into a runtime hicolor directory and registers it
@@ -464,8 +540,12 @@ mod tests {
             assert!(css.contains(".osd-capsule"));
             assert!(css.contains(".mini-player-pill"));
             assert!(css.contains("font-size: 17px;"));
+            assert!(css.contains(".library-card { padding: 8px; }"));
+            assert!(css.contains(".osd-capsule { padding: 13px 20px; }"));
             let _ = CinemaPalette::for_preset(preset);
         }
+        let hc = build_app_css(ThemePreset::HighContrast, 1.0);
+        assert!(hc.contains(".inspector-sidebar"));
     }
 
     #[test]

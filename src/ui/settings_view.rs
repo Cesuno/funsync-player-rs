@@ -3,15 +3,19 @@ use crate::config::{
     clamp_ui_scale, AiInferStyle, AppConfig, AspectRatioMode, KeymapPreset, MpvQualityPreset,
     PlaybackRepeatMode, StartupDirMode, ThemePreset, KEYBINDING_ACTIONS, MAX_UI_SCALE, MIN_UI_SCALE,
 };
-use crate::keybindings::format_captured_gdk_shortcut;
+use crate::keybindings::{find_duplicate_combos, format_captured_gdk_shortcut};
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
+
+type BindingRow = (&'static str, adw::ActionRow, gtk4::Button);
 
 /// Actions emitted by the native Adwaita Preferences dialog back to the app controller.
 #[derive(Debug, Clone)]
@@ -291,7 +295,12 @@ pub fn present_settings_dialog<F>(
     let preset_group = adw::PreferencesGroup::builder()
         .title("Keymap Preset")
         .build();
-    let presets = [KeymapPreset::Default, KeymapPreset::Mpv, KeymapPreset::Vlc];
+    let presets = [
+        KeymapPreset::Default,
+        KeymapPreset::Mpv,
+        KeymapPreset::Vlc,
+        KeymapPreset::Custom,
+    ];
     let preset_names: Vec<&str> = presets.iter().map(|p| p.display_name()).collect();
     let preset_combo = adw::ComboRow::builder()
         .title("Preset Layout")
@@ -303,23 +312,55 @@ pub fn present_settings_dialog<F>(
                 .unwrap_or(0) as u32,
         )
         .build();
+    let preset_syncing = Rc::new(Cell::new(false));
+    let custom_keymap_idx = presets
+        .iter()
+        .position(|p| *p == KeymapPreset::Custom)
+        .unwrap_or(3) as u32;
 
     let bindings_group = adw::PreferencesGroup::builder()
         .title("Custom Shortcut Bindings")
         .description("Click any binding pill to press a new key combination")
         .build();
 
-    let binding_labels: Rc<RefCell<Vec<(&'static str, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    let binding_rows: Rc<RefCell<Vec<BindingRow>>> = Rc::new(RefCell::new(Vec::new()));
 
     let refresh_binding_buttons = {
         let cfg = cfg.clone();
-        let labels = binding_labels.clone();
+        let rows = binding_rows.clone();
         Rc::new(move || {
             let eff = cfg.borrow().effective_keybindings();
-            for (action, btn) in labels.borrow().iter() {
+            let conflicts = build_action_conflict_summaries(&eff);
+            for (action, row, btn) in rows.borrow().iter() {
                 let text = eff.get(*action).cloned().unwrap_or_default();
-                btn.set_label(&text);
+                let is_empty = text.trim().is_empty();
+                btn.set_label(if is_empty { "Unbound" } else { &text });
+                if is_empty {
+                    btn.add_css_class("dim-label");
+                } else {
+                    btn.remove_css_class("dim-label");
+                }
+                if let Some(conflict_msg) = conflicts.get(action) {
+                    btn.add_css_class("warning");
+                    row.set_subtitle(glib::markup_escape_text(conflict_msg).as_str());
+                } else {
+                    btn.remove_css_class("warning");
+                    row.set_subtitle("");
+                }
+            }
+        })
+    };
+
+    let mark_custom_preset: Rc<dyn Fn()> = {
+        let cfg = cfg.clone();
+        let pc = preset_combo.clone();
+        let ps = preset_syncing.clone();
+        Rc::new(move || {
+            cfg.borrow_mut().keymap_preset = KeymapPreset::Custom;
+            if pc.selected() != custom_keymap_idx {
+                ps.set(true);
+                pc.set_selected(custom_keymap_idx);
+                ps.set(false);
             }
         })
     };
@@ -328,12 +369,18 @@ pub fn present_settings_dialog<F>(
         let cfg = cfg.clone();
         let emit_cfg = emit_cfg.clone();
         let refresh = refresh_binding_buttons.clone();
+        let ps = preset_syncing.clone();
         preset_combo.connect_selected_notify(move |c| {
+            if ps.get() {
+                return;
+            }
             if let Some(&preset) = presets.get(c.selected() as usize) {
                 {
                     let mut guard = cfg.borrow_mut();
                     guard.keymap_preset = preset;
-                    guard.keybindings = preset.get_keybindings();
+                    if preset != KeymapPreset::Custom {
+                        guard.keybindings = preset.get_keybindings();
+                    }
                 }
                 refresh();
                 emit_cfg();
@@ -365,17 +412,31 @@ pub fn present_settings_dialog<F>(
     for &(action_id, action_label) in KEYBINDING_ACTIONS {
         let eff = cfg.borrow().effective_keybindings();
         let current_spec = eff.get(action_id).cloned().unwrap_or_default();
-        let row = adw::ActionRow::builder().title(action_label).build();
+        let row = adw::ActionRow::builder()
+            .title(glib::markup_escape_text(action_label).as_str())
+            .build();
+        let is_empty = current_spec.trim().is_empty();
         let key_btn = gtk4::Button::builder()
-            .label(&current_spec)
+            .label(if is_empty { "Unbound" } else { &current_spec })
             .valign(gtk4::Align::Center)
             .build();
         key_btn.add_css_class("shortcut-kbd");
+        if is_empty {
+            key_btn.add_css_class("dim-label");
+        }
+
+        let clear_btn = gtk4::Button::builder()
+            .icon_name("edit-clear-symbolic")
+            .valign(gtk4::Align::Center)
+            .tooltip_text("Unbind shortcut")
+            .build();
+        clear_btn.add_css_class("flat");
 
         {
             let cfg = cfg.clone();
             let emit_cfg = emit_cfg.clone();
             let refresh = refresh_binding_buttons.clone();
+            let mark_custom = mark_custom_preset.clone();
             let dlg_weak = dialog.downgrade();
             let title = action_label.to_string();
             key_btn.connect_clicked(move |_| {
@@ -387,15 +448,32 @@ pub fn present_settings_dialog<F>(
                         cfg.clone(),
                         emit_cfg.clone(),
                         refresh.clone(),
+                        mark_custom.clone(),
                     );
                 }
             });
         }
+        {
+            let cfg = cfg.clone();
+            let emit_cfg = emit_cfg.clone();
+            let refresh = refresh_binding_buttons.clone();
+            let mark_custom = mark_custom_preset.clone();
+            clear_btn.connect_clicked(move |_| {
+                cfg.borrow_mut()
+                    .keybindings
+                    .insert(action_id.to_string(), String::new());
+                mark_custom();
+                refresh();
+                emit_cfg();
+            });
+        }
 
         row.add_suffix(&key_btn);
+        row.add_suffix(&clear_btn);
         bindings_group.add(&row);
-        binding_labels.borrow_mut().push((action_id, key_btn));
+        binding_rows.borrow_mut().push((action_id, row, key_btn));
     }
+    refresh_binding_buttons();
 
     keys_page.add(&preset_group);
     keys_page.add(&bindings_group);
@@ -415,16 +493,52 @@ pub fn present_settings_dialog<F>(
         .show_apply_button(true)
         .text(&cfg.borrow().intiface_url)
         .build();
+    let url_debounce: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    {
+        let cfg = cfg.clone();
+        let emit_cfg = emit_cfg.clone();
+        let debounce = url_debounce.clone();
+        url_row.connect_changed(move |entry| {
+            if let Some(id) = debounce.borrow_mut().take() {
+                id.remove();
+            }
+            let url = entry.text().trim().to_string();
+            if url.is_empty() {
+                return;
+            }
+            let cfg_in = cfg.clone();
+            let emit_in = emit_cfg.clone();
+            let debounce_in = debounce.clone();
+            let sid = glib::timeout_add_local_once(Duration::from_millis(600), move || {
+                *debounce_in.borrow_mut() = None;
+                cfg_in.borrow_mut().intiface_url = url;
+                emit_in();
+            });
+            *debounce.borrow_mut() = Some(sid);
+        });
+    }
     {
         let cfg = cfg.clone();
         let cb = on_event.clone();
         let emit_cfg = emit_cfg.clone();
+        let debounce = url_debounce.clone();
         url_row.connect_apply(move |entry| {
+            if let Some(id) = debounce.borrow_mut().take() {
+                id.remove();
+            }
             let url = entry.text().trim().to_string();
             if !url.is_empty() {
                 cfg.borrow_mut().intiface_url = url.clone();
                 emit_cfg();
                 cb(SettingsEvent::ReconnectIntiface(url));
+            }
+        });
+    }
+    {
+        let debounce = url_debounce.clone();
+        dialog.connect_closed(move |_| {
+            if let Some(id) = debounce.borrow_mut().take() {
+                id.remove();
             }
         });
     }
@@ -443,29 +557,52 @@ pub fn present_settings_dialog<F>(
     }
     intiface_group.add(&global_off_spin);
 
-    let lin_min_spin = adw::SpinRow::with_range(0.0, 90.0, 2.0);
+    let lin_sync = Rc::new(Cell::new(false));
+    let lin_min_spin = adw::SpinRow::with_range(0.0, 95.0, 2.0);
     lin_min_spin.set_title("Linear Stroker Min Position (%)");
     lin_min_spin.set_value(cfg.borrow().linear_min * 100.0);
+
+    let lin_max_spin = adw::SpinRow::with_range(5.0, 100.0, 2.0);
+    lin_max_spin.set_title("Linear Stroker Max Position (%)");
+    lin_max_spin.set_value(cfg.borrow().linear_max * 100.0);
+
     {
         let cfg = cfg.clone();
         let emit_cfg = emit_cfg.clone();
+        let sync = lin_sync.clone();
         lin_min_spin.connect_value_notify(move |s| {
+            if sync.get() {
+                return;
+            }
             let max = cfg.borrow().linear_max;
-            cfg.borrow_mut().linear_min = (s.value() / 100.0).clamp(0.0, (max - 0.05).max(0.0));
+            let clamped = (s.value() / 100.0).clamp(0.0, (max - 0.05).max(0.0));
+            cfg.borrow_mut().linear_min = clamped;
+            if (clamped * 100.0 - s.value()).abs() > 0.05 {
+                sync.set(true);
+                s.set_value((clamped * 100.0).round());
+                sync.set(false);
+            }
             emit_cfg();
         });
     }
     intiface_group.add(&lin_min_spin);
 
-    let lin_max_spin = adw::SpinRow::with_range(10.0, 100.0, 2.0);
-    lin_max_spin.set_title("Linear Stroker Max Position (%)");
-    lin_max_spin.set_value(cfg.borrow().linear_max * 100.0);
     {
         let cfg = cfg.clone();
         let emit_cfg = emit_cfg.clone();
+        let sync = lin_sync.clone();
         lin_max_spin.connect_value_notify(move |s| {
+            if sync.get() {
+                return;
+            }
             let min = cfg.borrow().linear_min;
-            cfg.borrow_mut().linear_max = (s.value() / 100.0).clamp((min + 0.05).min(1.0), 1.0);
+            let clamped = (s.value() / 100.0).clamp((min + 0.05).min(1.0), 1.0);
+            cfg.borrow_mut().linear_max = clamped;
+            if (clamped * 100.0 - s.value()).abs() > 0.05 {
+                sync.set(true);
+                s.set_value((clamped * 100.0).round());
+                sync.set(false);
+            }
             emit_cfg();
         });
     }
@@ -653,6 +790,10 @@ pub fn present_settings_dialog<F>(
         .startup_custom_dir
         .clone()
         .unwrap_or_else(AppConfig::get_default_dir);
+    let custom_dir_idx = startup_modes
+        .iter()
+        .position(|m| *m == StartupDirMode::CustomFolder)
+        .unwrap_or(1) as u32;
     let custom_dir_row = make_folder_picker_row(
         "Custom Startup Folder",
         &init_custom,
@@ -660,9 +801,13 @@ pub fn present_settings_dialog<F>(
         {
             let cfg = cfg.clone();
             let emit_cfg = emit_cfg.clone();
+            let combo = startup_combo.clone();
             move |chosen| {
                 cfg.borrow_mut().startup_custom_dir = Some(chosen);
                 cfg.borrow_mut().startup_dir_mode = StartupDirMode::CustomFolder;
+                if combo.selected() != custom_dir_idx {
+                    combo.set_selected(custom_dir_idx);
+                }
                 emit_cfg();
             }
         },
@@ -784,11 +929,8 @@ where
         .title(glib::markup_escape_text(title).as_str())
         .subtitle(glib::markup_escape_text(initial_path.to_string_lossy().as_ref()).as_str())
         .build();
-    let choose_btn = gtk4::Button::builder()
-        .icon_name("folder-open-symbolic")
-        .label("Browse…")
-        .valign(gtk4::Align::Center)
-        .build();
+    let choose_btn = crate::ui::theme::icon_label_button("folder-open-symbolic", "Browse…");
+    choose_btn.set_valign(gtk4::Align::Center);
     let win_weak = window.downgrade();
     let row_weak = row.downgrade();
     let on_pick = Rc::new(on_pick);
@@ -819,20 +961,24 @@ fn prompt_capture_shortcut(
     cfg: Rc<RefCell<AppConfig>>,
     emit_cfg: Rc<dyn Fn()>,
     refresh_buttons: Rc<dyn Fn()>,
+    mark_custom_preset: Rc<dyn Fn()>,
 ) {
+    let escaped_title = glib::markup_escape_text(action_title);
     let alert = adw::AlertDialog::builder()
-        .heading(format!("Rebind \"{action_title}\""))
+        .heading(format!("Rebind \"{escaped_title}\""))
         .body("Press any key combination now, or click Cancel.")
         .build();
     alert.add_responses(&[("cancel", "Cancel")]);
     alert.set_close_response("cancel");
 
     let key_ctrl = gtk4::EventControllerKey::new();
+    key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let alert_weak = alert.downgrade();
     let action_key = action_id.to_string();
     key_ctrl.connect_key_pressed(move |_, keyval, _, state| {
         if let Some(spec) = format_captured_gdk_shortcut(keyval, state) {
             cfg.borrow_mut().keybindings.insert(action_key.clone(), spec);
+            mark_custom_preset();
             refresh_buttons();
             emit_cfg();
             if let Some(d) = alert_weak.upgrade() {
@@ -844,4 +990,118 @@ fn prompt_capture_shortcut(
     });
     alert.add_controller(key_ctrl);
     alert.present(Some(parent_dialog));
+}
+
+/// Applies Preferences-managed fields from `edited` onto `target`, preserving concurrent runtime
+/// state such as playback resume positions, volume, window geometry, and per-device calibrations.
+pub fn apply_preferences_fields(target: &mut AppConfig, edited: &AppConfig) {
+    target.theme_preset = edited.theme_preset;
+    target.ui_scale = edited.ui_scale;
+    target.show_hidden_files = edited.show_hidden_files;
+    target.mpv_quality = edited.mpv_quality;
+    target.aspect_ratio = edited.aspect_ratio;
+    target.repeat_mode = edited.repeat_mode;
+    target.remember_playback_position = edited.remember_playback_position;
+    target.auto_next_on_eof = edited.auto_next_on_eof;
+    target.osd_auto_hide_secs = edited.osd_auto_hide_secs;
+    target.seek_step_secs = edited.seek_step_secs;
+    target.fast_seek = edited.fast_seek;
+    target.keymap_preset = edited.keymap_preset;
+    target.keybindings = edited.keybindings.clone();
+    target.intiface_url = edited.intiface_url.clone();
+    target.global_offset_ms = edited.global_offset_ms;
+    target.linear_min = edited.linear_min;
+    target.linear_max = edited.linear_max;
+    target.auto_ai_funscript = edited.auto_ai_funscript;
+    target.default_ai_preset = edited.default_ai_preset;
+    target.ai_infer_style = edited.ai_infer_style;
+    target.ai_dsp_only = edited.ai_dsp_only;
+    target.ai_no_bounce = edited.ai_no_bounce;
+    target.ai_generator_dir = edited.ai_generator_dir.clone();
+    target.ai_scripts_dir = edited.ai_scripts_dir.clone();
+    target.startup_dir_mode = edited.startup_dir_mode;
+    target.startup_custom_dir = edited.startup_custom_dir.clone();
+}
+
+fn build_action_conflict_summaries(eff: &HashMap<String, String>) -> HashMap<&'static str, String> {
+    let dupes = find_duplicate_combos(eff);
+    fn label_for(id: &str) -> &str {
+        KEYBINDING_ACTIONS
+            .iter()
+            .find(|&&(k, _)| k == id)
+            .map(|&(_, label)| label)
+            .unwrap_or(id)
+    }
+    let mut per_action: HashMap<&'static str, Vec<String>> = HashMap::new();
+    for actions in dupes.values() {
+        for &(action_id, _) in KEYBINDING_ACTIONS {
+            if actions.iter().any(|a| a == action_id) {
+                let others: Vec<&str> = actions
+                    .iter()
+                    .filter(|a| a.as_str() != action_id)
+                    .map(|a| label_for(a))
+                    .collect();
+                if !others.is_empty() {
+                    let list = per_action.entry(action_id).or_default();
+                    for other in others {
+                        let s = other.to_string();
+                        if !list.contains(&s) {
+                            list.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    per_action
+        .into_iter()
+        .map(|(k, v)| (k, format!("Conflicts with: {}", v.join(", "))))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_preferences_fields_preserves_runtime_state() {
+        let mut live = AppConfig {
+            volume: 42.0,
+            shuffle_mode: true,
+            recent_files: vec![PathBuf::from("/tmp/videos/a.mp4")],
+            current_dir: Some(PathBuf::from("/tmp/videos")),
+            ..AppConfig::default()
+        };
+
+        let edited = AppConfig {
+            theme_preset: ThemePreset::OledBlack,
+            ui_scale: 1.25,
+            keymap_preset: KeymapPreset::Custom,
+            volume: 99.0,
+            shuffle_mode: false,
+            current_dir: Some(PathBuf::from("/other")),
+            ..AppConfig::default()
+        };
+
+        apply_preferences_fields(&mut live, &edited);
+
+        assert_eq!(live.theme_preset, ThemePreset::OledBlack);
+        assert_eq!(live.ui_scale, 1.25);
+        assert_eq!(live.keymap_preset, KeymapPreset::Custom);
+        // Runtime state must not be clobbered by stale preferences snapshot
+        assert_eq!(live.volume, 42.0);
+        assert!(live.shuffle_mode);
+        assert_eq!(live.recent_files, vec![PathBuf::from("/tmp/videos/a.mp4")]);
+        assert_eq!(live.current_dir, Some(PathBuf::from("/tmp/videos")));
+    }
+
+    #[test]
+    fn test_build_action_conflict_summaries_detects_duplicates() {
+        let mut eff = AppConfig::default().effective_keybindings();
+        let play_spec = eff.get("PlayPause").cloned().unwrap();
+        eff.insert("SeekForward".to_string(), play_spec);
+        let conflicts = build_action_conflict_summaries(&eff);
+        assert!(conflicts.contains_key("PlayPause"));
+        assert!(conflicts.contains_key("SeekForward"));
+    }
 }

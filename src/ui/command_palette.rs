@@ -55,6 +55,14 @@ pub fn present_command_palette<F>(
     scroll.set_child(Some(&list_box));
     vbox.append(&scroll);
 
+    let status_label = gtk4::Label::builder()
+        .halign(gtk4::Align::Start)
+        .visible(false)
+        .build();
+    status_label.add_css_class("dim-label");
+    status_label.add_css_class("caption");
+    vbox.append(&status_label);
+
     dialog.set_child(Some(&vbox));
 
     let on_select: Rc<dyn Fn(&str)> = Rc::new(on_select);
@@ -67,6 +75,7 @@ pub fn present_command_palette<F>(
         let visible_ids = visible_ids.clone();
         let on_select = on_select.clone();
         let dlg_weak = dialog.downgrade();
+        let status_lbl = status_label.clone();
 
         Rc::new(move |query: &str| {
             while let Some(c) = list_box.first_child() {
@@ -75,12 +84,17 @@ pub fn present_command_palette<F>(
             visible_ids.borrow_mut().clear();
 
             let q = query.trim().to_ascii_lowercase();
-            let mut shown = 0;
+            let mut total_matches = 0usize;
+            let mut shown = 0usize;
             for act in all_actions.iter() {
                 if !q.is_empty()
                     && !act.title.to_ascii_lowercase().contains(&q)
                     && !act.subtitle.to_ascii_lowercase().contains(&q)
                 {
+                    continue;
+                }
+                total_matches += 1;
+                if shown >= 40 {
                     continue;
                 }
                 let row = adw::ActionRow::builder()
@@ -111,9 +125,18 @@ pub fn present_command_palette<F>(
                 list_box.append(&row);
                 visible_ids.borrow_mut().push(act.id.clone());
                 shown += 1;
-                if shown >= 40 {
-                    break;
-                }
+            }
+
+            if total_matches > shown {
+                status_lbl.set_label(&format!(
+                    "Showing {shown} of {total_matches} matches — type to refine"
+                ));
+                status_lbl.set_visible(true);
+            } else if total_matches == 0 {
+                status_lbl.set_label("No matching actions or media");
+                status_lbl.set_visible(true);
+            } else {
+                status_lbl.set_visible(false);
             }
 
             if let Some(first) = list_box.row_at_index(0) {
@@ -129,6 +152,46 @@ pub fn present_command_palette<F>(
         search_entry.connect_search_changed(move |entry| {
             rebuild(&entry.text());
         });
+    }
+
+    {
+        let key_ctrl = gtk4::EventControllerKey::new();
+        key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let list_ref = list_box.clone();
+        let scroll_ref = scroll.clone();
+        let count_ref = visible_ids.clone();
+        key_ctrl.connect_key_pressed(move |_, keyval, _, _| {
+            let total = count_ref.borrow().len() as i32;
+            if total <= 0 {
+                return glib::Propagation::Proceed;
+            }
+            let cur = list_ref.selected_row().map(|r| r.index()).unwrap_or(0);
+            let next = match keyval {
+                gtk4::gdk::Key::Down => (cur + 1).min(total - 1),
+                gtk4::gdk::Key::Up => (cur - 1).max(0),
+                gtk4::gdk::Key::Page_Down => (cur + 8).min(total - 1),
+                gtk4::gdk::Key::Page_Up => (cur - 8).max(0),
+                _ => return glib::Propagation::Proceed,
+            };
+            if let Some(row) = list_ref.row_at_index(next) {
+                list_ref.select_row(Some(&row));
+                if let Some(bounds) = row.compute_bounds(&list_ref) {
+                    let adj = scroll_ref.vadjustment();
+                    let top = bounds.y() as f64;
+                    let bot = top + bounds.height() as f64;
+                    let cur_top = adj.value();
+                    let page = adj.page_size();
+                    if top < cur_top {
+                        adj.set_value(top);
+                    } else if bot > cur_top + page {
+                        adj.set_value((bot - page).max(0.0));
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        search_entry.add_controller(key_ctrl);
     }
 
     {

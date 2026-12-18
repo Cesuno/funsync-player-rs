@@ -62,12 +62,9 @@ pub fn present_ai_dialog<F>(
         .title("Target Media")
         .build();
     let file_row = adw::ActionRow::builder()
-        .title(filename)
+        .title(glib::markup_escape_text(filename).as_str())
         .subtitle(
-            params
-                .output_path
-                .to_string_lossy()
-                .as_ref(),
+            glib::markup_escape_text(params.output_path.to_string_lossy().as_ref()).as_str(),
         )
         .build();
     file_row.add_prefix(&gtk4::Image::from_icon_name("funsync-ai-symbolic"));
@@ -138,6 +135,28 @@ pub fn present_ai_dialog<F>(
     min_int_spin.set_value(params.min_interval_ms as f64);
     adv_expander.add_row(&min_int_spin);
 
+    let kick_sens_spin = adw::SpinRow::with_range(0.2, 3.0, 0.05);
+    kick_sens_spin.set_digits(2);
+    kick_sens_spin.set_title("Kick Sensitivity");
+    kick_sens_spin.set_value(params.kick_sensitivity as f64);
+    adv_expander.add_row(&kick_sens_spin);
+
+    let kick_boost_spin = adw::SpinRow::with_range(0.5, 3.0, 0.05);
+    kick_boost_spin.set_digits(2);
+    kick_boost_spin.set_title("Kick Boost");
+    kick_boost_spin.set_value(params.kick_boost as f64);
+    adv_expander.add_row(&kick_boost_spin);
+
+    let window_spin = adw::SpinRow::with_range(2.0, 60.0, 1.0);
+    window_spin.set_title("Analysis Window (s)");
+    window_spin.set_value(params.window_sec as f64);
+    adv_expander.add_row(&window_spin);
+
+    let bpm_hint_spin = adw::SpinRow::with_range(0.0, 240.0, 1.0);
+    bpm_hint_spin.set_title("BPM Hint (0 = Auto)");
+    bpm_hint_spin.set_value(params.bpm_hint.unwrap_or(0.0) as f64);
+    adv_expander.add_row(&bpm_hint_spin);
+
     let latency_spin = adw::SpinRow::with_range(-300.0, 300.0, 5.0);
     latency_spin.set_title("Script Lead / Latency (ms)");
     latency_spin.set_value(params.latency_ms as f64);
@@ -160,23 +179,53 @@ pub fn present_ai_dialog<F>(
 
     // Preset sync to advanced rows
     let adv_params = std::rc::Rc::new(std::cell::RefCell::new(params));
+    let syncing = std::rc::Rc::new(std::cell::Cell::new(false));
+    let custom_preset_idx = AiStylePreset::ALL
+        .iter()
+        .position(|p| *p == AiStylePreset::Custom)
+        .unwrap_or(AiStylePreset::ALL.len().saturating_sub(1)) as u32;
+
+    let mark_custom = {
+        let ap = adv_params.clone();
+        let sync = syncing.clone();
+        let pc = preset_combo.clone();
+        std::rc::Rc::new(move || {
+            if sync.get() {
+                return;
+            }
+            ap.borrow_mut().preset = AiStylePreset::Custom;
+            sync.set(true);
+            pc.set_selected(custom_preset_idx);
+            pc.set_subtitle(AiStylePreset::Custom.description());
+            sync.set(false);
+        })
+    };
+
     {
         let ap = adv_params.clone();
+        let sync = syncing.clone();
         let s1 = silence_spin.clone();
         let s2 = min_stroke_spin.clone();
         let s3 = max_speed_spin.clone();
         let s4 = min_int_spin.clone();
         let sw = bounce_switch.clone();
         preset_combo.connect_selected_notify(move |c| {
+            if sync.get() {
+                return;
+            }
             if let Some(&p) = AiStylePreset::ALL.get(c.selected() as usize) {
+                sync.set(true);
                 c.set_subtitle(p.description());
                 let mut guard = ap.borrow_mut();
                 p.apply_to_params(&mut guard);
-                s1.set_value(guard.silence_thresh as f64);
-                s2.set_value(guard.min_stroke as f64);
-                s3.set_value(guard.max_speed as f64);
-                s4.set_value(guard.min_interval_ms as f64);
-                sw.set_active(guard.allow_bounce);
+                if p != AiStylePreset::Custom {
+                    s1.set_value(guard.silence_thresh as f64);
+                    s2.set_value(guard.min_stroke as f64);
+                    s3.set_value(guard.max_speed as f64);
+                    s4.set_value(guard.min_interval_ms as f64);
+                    sw.set_active(guard.allow_bounce);
+                }
+                sync.set(false);
             }
         });
     }
@@ -190,20 +239,67 @@ pub fn present_ai_dialog<F>(
     }
     {
         let ap = adv_params.clone();
-        silence_spin.connect_value_notify(move |s| ap.borrow_mut().silence_thresh = s.value() as f32);
+        let mc = mark_custom.clone();
+        let sync = syncing.clone();
+        silence_spin.connect_value_notify(move |s| {
+            ap.borrow_mut().silence_thresh = s.value() as f32;
+            if !sync.get() {
+                mc();
+            }
+        });
     }
     {
         let ap = adv_params.clone();
-        min_stroke_spin.connect_value_notify(move |s| ap.borrow_mut().min_stroke = s.value() as f32);
+        let mc = mark_custom.clone();
+        let sync = syncing.clone();
+        min_stroke_spin.connect_value_notify(move |s| {
+            ap.borrow_mut().min_stroke = s.value() as f32;
+            if !sync.get() {
+                mc();
+            }
+        });
     }
     {
         let ap = adv_params.clone();
-        max_speed_spin.connect_value_notify(move |s| ap.borrow_mut().max_speed = s.value() as f32);
+        let mc = mark_custom.clone();
+        let sync = syncing.clone();
+        max_speed_spin.connect_value_notify(move |s| {
+            ap.borrow_mut().max_speed = s.value() as f32;
+            if !sync.get() {
+                mc();
+            }
+        });
     }
     {
         let ap = adv_params.clone();
-        min_int_spin
-            .connect_value_notify(move |s| ap.borrow_mut().min_interval_ms = s.value() as u32);
+        let mc = mark_custom.clone();
+        let sync = syncing.clone();
+        min_int_spin.connect_value_notify(move |s| {
+            ap.borrow_mut().min_interval_ms = s.value() as u32;
+            if !sync.get() {
+                mc();
+            }
+        });
+    }
+    {
+        let ap = adv_params.clone();
+        kick_sens_spin
+            .connect_value_notify(move |s| ap.borrow_mut().kick_sensitivity = s.value() as f32);
+    }
+    {
+        let ap = adv_params.clone();
+        kick_boost_spin.connect_value_notify(move |s| ap.borrow_mut().kick_boost = s.value() as f32);
+    }
+    {
+        let ap = adv_params.clone();
+        window_spin.connect_value_notify(move |s| ap.borrow_mut().window_sec = s.value() as f32);
+    }
+    {
+        let ap = adv_params.clone();
+        bpm_hint_spin.connect_value_notify(move |s| {
+            let v = s.value() as f32;
+            ap.borrow_mut().bpm_hint = if v > 0.5 { Some(v) } else { None };
+        });
     }
     {
         let ap = adv_params.clone();
@@ -211,18 +307,31 @@ pub fn present_ai_dialog<F>(
     }
     {
         let ap = adv_params.clone();
-        bounce_switch.connect_active_notify(move |sw| ap.borrow_mut().allow_bounce = sw.is_active());
+        let mc = mark_custom.clone();
+        let sync = syncing.clone();
+        bounce_switch.connect_active_notify(move |sw| {
+            ap.borrow_mut().allow_bounce = sw.is_active();
+            if !sync.get() {
+                mc();
+            }
+        });
     }
     {
         let ap = adv_params.clone();
         dsp_switch.connect_active_notify(move |sw| ap.borrow_mut().dsp_only = sw.is_active());
     }
 
-    // Live Progress Card
+    // Inline error banner + Live Progress Card
+    let error_banner = adw::Banner::builder()
+        .title("AI generation error")
+        .revealed(false)
+        .build();
+    content.append(&error_banner);
+
     let status_group = adw::PreferencesGroup::new();
     let status_row = adw::ActionRow::builder()
         .title("Ready")
-        .subtitle("Audio extraction & stroke synthesis run asynchronously")
+        .subtitle("Audio extraction &amp; stroke synthesis run asynchronously")
         .build();
     let progress_bar = gtk4::ProgressBar::builder()
         .visible(false)
@@ -261,8 +370,9 @@ pub fn present_ai_dialog<F>(
     }
     {
         let ai_gen = ai_generator.clone();
+        let vp_cancel = video_path.clone();
         stop_btn.connect_clicked(move |_| {
-            ai_gen.cancel_current();
+            ai_gen.cancel_job_for(&vp_cancel);
         });
     }
     {
@@ -281,6 +391,7 @@ pub fn present_ai_dialog<F>(
     let ai_poll = ai_generator;
     let vp_poll = video_path;
     let dlg_weak = dialog.downgrade();
+    let eb_weak = error_banner.downgrade();
     let sr_weak = status_row.downgrade();
     let pb_weak = progress_bar.downgrade();
     let sb_weak = start_btn.downgrade();
@@ -293,20 +404,20 @@ pub fn present_ai_dialog<F>(
         if !dlg.is_visible() {
             return glib::ControlFlow::Break;
         }
-        let Some(row) = sr_weak.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        let Some(pb) = pb_weak.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        let (Some(start_b), Some(stop_b), Some(cancel_b)) =
-            (sb_weak.upgrade(), stp_weak.upgrade(), cnl_weak.upgrade())
-        else {
+        let (Some(banner), Some(row), Some(pb), Some(start_b), Some(stop_b), Some(cancel_b)) = (
+            eb_weak.upgrade(),
+            sr_weak.upgrade(),
+            pb_weak.upgrade(),
+            sb_weak.upgrade(),
+            stp_weak.upgrade(),
+            cnl_weak.upgrade(),
+        ) else {
             return glib::ControlFlow::Break;
         };
 
         update_ai_status_widgets(
             &ai_poll.get_state_for(&vp_poll),
+            &banner,
             &row,
             &pb,
             &start_b,
@@ -321,6 +432,7 @@ pub fn present_ai_dialog<F>(
 
 fn update_ai_status_widgets(
     state: &AiJobState,
+    error_banner: &adw::Banner,
     row: &adw::ActionRow,
     pb: &gtk4::ProgressBar,
     start_btn: &gtk4::Button,
@@ -329,6 +441,7 @@ fn update_ai_status_widgets(
 ) {
     match state {
         AiJobState::Idle => {
+            error_banner.set_revealed(false);
             row.set_title("Ready");
             row.set_subtitle("Press Generate Script to start analysis");
             pb.set_visible(false);
@@ -337,6 +450,7 @@ fn update_ai_status_widgets(
             close_btn.set_label("Close");
         }
         AiJobState::Queued { .. } => {
+            error_banner.set_revealed(false);
             row.set_title("Queued");
             row.set_subtitle("Waiting for active AI job to finish…");
             pb.set_visible(true);
@@ -350,8 +464,9 @@ fn update_ai_status_widgets(
             status_msg,
             ..
         } => {
+            error_banner.set_revealed(false);
             row.set_title(&format!("Generating… ({:.0}s)", started_at.elapsed().as_secs_f32()));
-            row.set_subtitle(status_msg);
+            row.set_subtitle(glib::markup_escape_text(status_msg).as_str());
             pb.set_visible(true);
             pb.pulse();
             start_btn.set_sensitive(false);
@@ -365,24 +480,27 @@ fn update_ai_status_widgets(
             output_path,
             ..
         } => {
+            error_banner.set_revealed(false);
             row.set_title(&format!(
                 "Completed ({:.0} BPM • {keyframes} keyframes in {elapsed_secs:.1}s)",
                 bpm
             ));
-            row.set_subtitle(
-                Path::new(output_path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("output.funscript"),
-            );
+            let fname = Path::new(output_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("output.funscript");
+            row.set_subtitle(glib::markup_escape_text(fname).as_str());
             pb.set_visible(false);
             start_btn.set_sensitive(true);
             stop_btn.set_visible(false);
             close_btn.set_label("Done");
         }
         AiJobState::Error { message, .. } => {
+            let escaped = glib::markup_escape_text(message);
+            error_banner.set_title(&format!("Generation Failed: {}", message));
+            error_banner.set_revealed(true);
             row.set_title("Generation Failed");
-            row.set_subtitle(message);
+            row.set_subtitle(escaped.as_str());
             pb.set_visible(false);
             start_btn.set_sensitive(true);
             stop_btn.set_visible(false);

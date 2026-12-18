@@ -34,6 +34,7 @@ impl RightDrawerTab {
 #[derive(Debug, Clone)]
 pub enum InspectorEvent {
     TogglePanic,
+    ToggleOrgasm,
     ScanDevices,
     OpenIntifaceSettings,
     SetGlobalOffset(i64),
@@ -70,7 +71,15 @@ struct ChannelMeta {
 }
 
 type InspectorCallback = Rc<RefCell<Option<Box<dyn Fn(InspectorEvent)>>>>;
-type DeviceSig = (u32, bool, i64, Option<u32>, Option<u32>);
+
+struct DeviceRowEntry {
+    dev_index: u32,
+    row: adw::ExpanderRow,
+    en_switch: gtk4::Switch,
+    offset_spin: adw::SpinRow,
+    last_title: String,
+    last_sub: String,
+}
 
 struct MotorChannelCard {
     row: adw::ExpanderRow,
@@ -277,16 +286,40 @@ impl MotorChannelCard {
         }
         {
             let emit = emit_cfg.clone();
+            let ceil_ref = ceiling_spin.clone();
+            let guard_ref = sync_guard.clone();
             floor_spin.connect_value_notify(move |s| {
+                if guard_ref.get() {
+                    return;
+                }
+                let max_floor = ((ceil_ref.value() - 5.0).max(0.0)) as f32 / 100.0;
                 let v = (s.value() / 100.0) as f32;
-                emit(&|c| c.floor = v.clamp(0.0, c.ceiling.max(0.05) - 0.01));
+                let clamped = v.clamp(0.0, max_floor);
+                if (clamped * 100.0 - s.value() as f32).abs() > 0.05 {
+                    let prev = guard_ref.replace(true);
+                    s.set_value((clamped * 100.0).round() as f64);
+                    guard_ref.set(prev);
+                }
+                emit(&|c| c.floor = clamped);
             });
         }
         {
             let emit = emit_cfg.clone();
+            let floor_ref = floor_spin.clone();
+            let guard_ref = sync_guard.clone();
             ceiling_spin.connect_value_notify(move |s| {
+                if guard_ref.get() {
+                    return;
+                }
+                let min_ceil = ((floor_ref.value() + 5.0).min(100.0)) as f32 / 100.0;
                 let v = (s.value() / 100.0) as f32;
-                emit(&|c| c.ceiling = v.clamp(c.floor + 0.05, 1.0));
+                let clamped = v.clamp(min_ceil, 1.0);
+                if (clamped * 100.0 - s.value() as f32).abs() > 0.05 {
+                    let prev = guard_ref.replace(true);
+                    s.set_value((clamped * 100.0).round() as f64);
+                    guard_ref.set(prev);
+                }
+                emit(&|c| c.ceiling = clamped);
             });
         }
         {
@@ -359,6 +392,9 @@ impl MotorChannelCard {
     }
 
     fn sync_from_config(&self, cfg: &MotorConfig) {
+        if *self.current_cfg.borrow() == *cfg {
+            return;
+        }
         *self.current_cfg.borrow_mut() = cfg.clone();
         self.row.set_subtitle(cfg.mode.display_name());
         if self.enabled_switch.is_active() != cfg.enabled {
@@ -378,15 +414,33 @@ impl MotorChannelCard {
             self.mode_combo.set_selected(mode_idx);
             self.mode_combo.set_subtitle(cfg.mode.description());
         }
-        self.floor_spin.set_value((cfg.floor * 100.0) as f64);
-        self.ceiling_spin.set_value((cfg.ceiling * 100.0) as f64);
-        self.gamma_spin.set_value(cfg.gamma as f64);
-        self.offset_spin.set_value(cfg.offset_ms as f64);
-        self.smoothing_spin.set_value(cfg.smoothing_ms as f64);
-        self.prespin_spin.set_value(cfg.pre_spin_ms as f64);
-        self.smooth_curves_switch.set_active(cfg.smooth_curves);
-        self.extrema_switch.set_active(cfg.extrema_sync);
-        self.invert_switch.set_active(cfg.inverted);
+        if (self.floor_spin.value() - (cfg.floor * 100.0) as f64).abs() > 0.1 {
+            self.floor_spin.set_value((cfg.floor * 100.0) as f64);
+        }
+        if (self.ceiling_spin.value() - (cfg.ceiling * 100.0) as f64).abs() > 0.1 {
+            self.ceiling_spin.set_value((cfg.ceiling * 100.0) as f64);
+        }
+        if (self.gamma_spin.value() - cfg.gamma as f64).abs() > 0.01 {
+            self.gamma_spin.set_value(cfg.gamma as f64);
+        }
+        if (self.offset_spin.value() - cfg.offset_ms as f64).abs() > 0.1 {
+            self.offset_spin.set_value(cfg.offset_ms as f64);
+        }
+        if (self.smoothing_spin.value() - cfg.smoothing_ms as f64).abs() > 0.1 {
+            self.smoothing_spin.set_value(cfg.smoothing_ms as f64);
+        }
+        if (self.prespin_spin.value() - cfg.pre_spin_ms as f64).abs() > 0.1 {
+            self.prespin_spin.set_value(cfg.pre_spin_ms as f64);
+        }
+        if self.smooth_curves_switch.is_active() != cfg.smooth_curves {
+            self.smooth_curves_switch.set_active(cfg.smooth_curves);
+        }
+        if self.extrema_switch.is_active() != cfg.extrema_sync {
+            self.extrema_switch.set_active(cfg.extrema_sync);
+        }
+        if self.invert_switch.is_active() != cfg.inverted {
+            self.invert_switch.set_active(cfg.inverted);
+        }
     }
 }
 
@@ -402,8 +456,12 @@ pub struct CalibrationInspector {
     on_event: InspectorCallback,
 
     // Haptics page widgets
+    orgasm_btn: gtk4::ToggleButton,
+    last_orgasm_state: Cell<Option<bool>>,
     panic_btn: gtk4::Button,
+    last_panic_state: Cell<Option<bool>>,
     intiface_status_row: adw::ActionRow,
+    last_intiface_status: RefCell<(String, String)>,
     edge_assign_combo: adw::ComboRow,
     gush_assign_combo: adw::ComboRow,
     global_offset_spin: adw::SpinRow,
@@ -414,12 +472,15 @@ pub struct CalibrationInspector {
     gush_m1_bar: gtk4::LevelBar,
     gush_m1_pct: gtk4::Label,
     rhythm_bar: gtk4::LevelBar,
+    last_meter_vals: Cell<(i32, i32, i32, i32)>,
     devices_group: adw::PreferencesGroup,
-    device_rows: RefCell<Vec<adw::ExpanderRow>>,
-    last_device_sig: RefCell<Vec<DeviceSig>>,
+    device_rows: RefCell<Vec<DeviceRowEntry>>,
+    empty_device_row: RefCell<Option<adw::ExpanderRow>>,
+    last_device_indices: RefCell<Vec<u32>>,
+    last_assigns: Cell<(Option<u32>, Option<u32>)>,
     motor_cards: [MotorChannelCard; 3],
     script_combo: adw::ComboRow,
-    last_scripts_sig: RefCell<(Vec<PathBuf>, Option<PathBuf>)>,
+    last_scripts_sig: RefCell<(std::sync::Arc<Vec<PathBuf>>, Option<PathBuf>)>,
 
     // Picture page widgets
     aspect_combo: adw::ComboRow,
@@ -434,6 +495,7 @@ pub struct CalibrationInspector {
     queue_count_label: gtk4::Label,
     shuffle_btn: gtk4::ToggleButton,
     repeat_btn: gtk4::Button,
+    last_repeat_label: Cell<&'static str>,
     queue_list: gtk4::ListBox,
     last_queue_sig: RefCell<(Vec<PathBuf>, Option<usize>)>,
 }
@@ -539,7 +601,7 @@ impl CalibrationInspector {
 
         let intiface_status_row = adw::ActionRow::builder()
             .title("Disconnected")
-            .subtitle(&initial_cfg.intiface_url)
+            .subtitle(gtk4::glib::markup_escape_text(&initial_cfg.intiface_url).as_str())
             .build();
         intiface_group.add(&intiface_status_row);
 
@@ -641,11 +703,8 @@ impl CalibrationInspector {
         let script_group = adw::PreferencesGroup::builder()
             .title("Active Funscript")
             .build();
-        let ai_btn = gtk4::Button::builder()
-            .icon_name("funsync-ai-symbolic")
-            .label("Generate AI")
-            .valign(gtk4::Align::Center)
-            .build();
+        let ai_btn = crate::ui::theme::icon_label_button("funsync-ai-symbolic", "Generate AI");
+        ai_btn.set_valign(gtk4::Align::Center);
         ai_btn.add_css_class("flat");
         script_group.set_header_suffix(Some(&ai_btn));
 
@@ -661,14 +720,29 @@ impl CalibrationInspector {
         haptics_scroll.set_child(Some(&haptics_box));
         haptics_outer.append(&haptics_scroll);
 
-        // Sticky Emergency Stop Footer
+        // Sticky Orgasm + Emergency Stop Footer
         let panic_box = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
+            .spacing(8)
             .margin_start(14)
             .margin_end(14)
             .margin_top(8)
             .margin_bottom(12)
             .build();
+        let orgasm_btn = gtk4::ToggleButton::builder().hexpand(true).build();
+        let orgasm_inner = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(8)
+            .halign(gtk4::Align::Center)
+            .build();
+        orgasm_inner.append(&gtk4::Image::from_icon_name("funsync-haptic-symbolic"));
+        let orgasm_label = gtk4::Label::new(Some("ORGASM (MAX)"));
+        orgasm_inner.append(&orgasm_label);
+        orgasm_btn.set_child(Some(&orgasm_inner));
+        orgasm_btn.set_tooltip_text(Some("Toggle Orgasm Mode — Crank all haptics to 100%"));
+        orgasm_btn.add_css_class("orgasm-button");
+        panic_box.append(&orgasm_btn);
+
         let panic_btn = gtk4::Button::builder().hexpand(true).build();
         let panic_inner = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Horizontal)
@@ -839,8 +913,12 @@ impl CalibrationInspector {
             active_tab: Cell::new(RightDrawerTab::Haptics),
             sync_guard,
             on_event,
+            orgasm_btn,
+            last_orgasm_state: Cell::new(None),
             panic_btn,
+            last_panic_state: Cell::new(None),
             intiface_status_row,
+            last_intiface_status: RefCell::new((String::new(), String::new())),
             edge_assign_combo,
             gush_assign_combo,
             global_offset_spin,
@@ -851,12 +929,15 @@ impl CalibrationInspector {
             gush_m1_bar,
             gush_m1_pct,
             rhythm_bar,
+            last_meter_vals: Cell::new((-1, -1, -1, -1)),
             devices_group,
             device_rows: RefCell::new(Vec::new()),
-            last_device_sig: RefCell::new(Vec::new()),
+            empty_device_row: RefCell::new(None),
+            last_device_indices: RefCell::new(Vec::new()),
+            last_assigns: Cell::new((None, None)),
             motor_cards: [edge_m1_card, edge_m2_card, gush_m1_card],
             script_combo,
-            last_scripts_sig: RefCell::new((Vec::new(), None)),
+            last_scripts_sig: RefCell::new((std::sync::Arc::new(Vec::new()), None)),
             aspect_combo,
             quality_combo,
             deband_switch,
@@ -867,6 +948,7 @@ impl CalibrationInspector {
             queue_count_label,
             shuffle_btn,
             repeat_btn,
+            last_repeat_label: Cell::new(""),
             queue_list,
             last_queue_sig: RefCell::new((Vec::new(), None)),
         });
@@ -886,6 +968,10 @@ impl CalibrationInspector {
         &self.root
     }
 
+    pub fn orgasm_btn(&self) -> &gtk4::ToggleButton {
+        &self.orgasm_btn
+    }
+
     pub fn active_tab(&self) -> RightDrawerTab {
         self.active_tab.get()
     }
@@ -898,6 +984,34 @@ impl CalibrationInspector {
             RightDrawerTab::Picture => self.tab_picture_btn.set_active(true),
             RightDrawerTab::Queue => self.tab_queue_btn.set_active(true),
         }
+    }
+
+    pub fn tab_haptics_btn(&self) -> &gtk4::ToggleButton {
+        &self.tab_haptics_btn
+    }
+
+    pub fn tab_picture_btn(&self) -> &gtk4::ToggleButton {
+        &self.tab_picture_btn
+    }
+
+    pub fn tab_queue_btn(&self) -> &gtk4::ToggleButton {
+        &self.tab_queue_btn
+    }
+
+    pub fn brightness_scale(&self) -> &gtk4::Scale {
+        &self.brightness_scale
+    }
+
+    pub fn deband_switch(&self) -> &adw::SwitchRow {
+        &self.deband_switch
+    }
+
+    pub fn queue_list(&self) -> &gtk4::ListBox {
+        &self.queue_list
+    }
+
+    pub fn queue_count_text(&self) -> String {
+        self.queue_count_label.text().to_string()
     }
 
     pub fn connect_event<F>(&self, cb: F)
@@ -949,6 +1063,13 @@ impl CalibrationInspector {
         });
 
         let weak = Rc::downgrade(self);
+        self.orgasm_btn.connect_toggled(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.emit(InspectorEvent::ToggleOrgasm);
+            }
+        });
+
+        let weak = Rc::downgrade(self);
         self.panic_btn.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.emit(InspectorEvent::TogglePanic);
@@ -990,11 +1111,11 @@ impl CalibrationInspector {
                     return;
                 }
                 let idx = c.selected() as usize;
-                let sig = this.last_device_sig.borrow();
+                let indices = this.last_device_indices.borrow();
                 let dev_idx = if idx == 0 {
                     None
                 } else {
-                    sig.get(idx - 1).map(|d| d.0)
+                    indices.get(idx - 1).copied()
                 };
                 this.emit(InspectorEvent::AssignEdgeDevice(dev_idx));
             }
@@ -1007,11 +1128,11 @@ impl CalibrationInspector {
                     return;
                 }
                 let idx = c.selected() as usize;
-                let sig = this.last_device_sig.borrow();
+                let indices = this.last_device_indices.borrow();
                 let dev_idx = if idx == 0 {
                     None
                 } else {
-                    sig.get(idx - 1).map(|d| d.0)
+                    indices.get(idx - 1).copied()
                 };
                 this.emit(InspectorEvent::AssignGushDevice(dev_idx));
             }
@@ -1112,31 +1233,60 @@ impl CalibrationInspector {
         intiface: &IntifaceState,
         metrics: &LivePlaybackMetrics,
         is_panic: bool,
+        is_orgasm_mode: bool,
         queue: &[MediaItem],
         queue_idx: Option<usize>,
     ) {
         self.sync_guard.set(true);
 
-        // Emergency stop button styling
-        if is_panic {
-            self.panic_btn.remove_css_class("panic-stop-button");
-            self.panic_btn.add_css_class("panic-active-button");
-            if let Some(inner) = self.panic_btn.child().and_downcast::<gtk4::Box>() {
-                if let Some(lbl) = inner.last_child().and_downcast::<gtk4::Label>() {
-                    lbl.set_text("PANIC ACTIVE • CLICK TO RESUME");
-                }
+        // Orgasm Mode toggle styling (diff-gated)
+        if self.last_orgasm_state.get() != Some(is_orgasm_mode) {
+            self.last_orgasm_state.set(Some(is_orgasm_mode));
+            if self.orgasm_btn.is_active() != is_orgasm_mode {
+                self.orgasm_btn.set_active(is_orgasm_mode);
             }
-        } else {
-            self.panic_btn.remove_css_class("panic-active-button");
-            self.panic_btn.add_css_class("panic-stop-button");
-            if let Some(inner) = self.panic_btn.child().and_downcast::<gtk4::Box>() {
-                if let Some(lbl) = inner.last_child().and_downcast::<gtk4::Label>() {
-                    lbl.set_text("EMERGENCY STOP ALL");
+            if is_orgasm_mode {
+                self.orgasm_btn.remove_css_class("orgasm-button");
+                self.orgasm_btn.add_css_class("orgasm-active-button");
+                if let Some(inner) = self.orgasm_btn.child().and_downcast::<gtk4::Box>() {
+                    if let Some(lbl) = inner.last_child().and_downcast::<gtk4::Label>() {
+                        lbl.set_text("ORGASM ACTIVE • CLICK TO STOP");
+                    }
+                }
+            } else {
+                self.orgasm_btn.remove_css_class("orgasm-active-button");
+                self.orgasm_btn.add_css_class("orgasm-button");
+                if let Some(inner) = self.orgasm_btn.child().and_downcast::<gtk4::Box>() {
+                    if let Some(lbl) = inner.last_child().and_downcast::<gtk4::Label>() {
+                        lbl.set_text("ORGASM (MAX)");
+                    }
                 }
             }
         }
 
-        // Intiface connection header
+        // Emergency stop button styling (diff-gated)
+        if self.last_panic_state.get() != Some(is_panic) {
+            self.last_panic_state.set(Some(is_panic));
+            if is_panic {
+                self.panic_btn.remove_css_class("panic-stop-button");
+                self.panic_btn.add_css_class("panic-active-button");
+                if let Some(inner) = self.panic_btn.child().and_downcast::<gtk4::Box>() {
+                    if let Some(lbl) = inner.last_child().and_downcast::<gtk4::Label>() {
+                        lbl.set_text("PANIC ACTIVE • CLICK TO RESUME");
+                    }
+                }
+            } else {
+                self.panic_btn.remove_css_class("panic-active-button");
+                self.panic_btn.add_css_class("panic-stop-button");
+                if let Some(inner) = self.panic_btn.child().and_downcast::<gtk4::Box>() {
+                    if let Some(lbl) = inner.last_child().and_downcast::<gtk4::Label>() {
+                        lbl.set_text("EMERGENCY STOP ALL");
+                    }
+                }
+            }
+        }
+
+        // Intiface connection header (diff-gated & Pango-escaped)
         let status_title = match intiface.status {
             ConnectionStatus::Connected => format!(
                 "Connected ({})",
@@ -1160,20 +1310,21 @@ impl CalibrationInspector {
         } else {
             cfg.intiface_url.clone()
         };
-        self.intiface_status_row.set_title(&status_title);
-        self.intiface_status_row.set_subtitle(&status_sub);
+        {
+            let mut prev = self.last_intiface_status.borrow_mut();
+            if prev.0 != status_title || prev.1 != status_sub {
+                self.intiface_status_row
+                    .set_title(gtk4::glib::markup_escape_text(&status_title).as_str());
+                self.intiface_status_row
+                    .set_subtitle(gtk4::glib::markup_escape_text(&status_sub).as_str());
+                *prev = (status_title, status_sub);
+            }
+        }
 
-        // Level bars & Rhythm Guide pulse
-        self.edge_m1_bar.set_value(metrics.edge_m1_power.clamp(0.0, 1.0) as f64);
-        self.edge_m1_pct
-            .set_text(&format!("{:.0}%", metrics.edge_m1_power.clamp(0.0, 1.0) * 100.0));
-        self.edge_m2_bar.set_value(metrics.edge_m2_power.clamp(0.0, 1.0) as f64);
-        self.edge_m2_pct
-            .set_text(&format!("{:.0}%", metrics.edge_m2_power.clamp(0.0, 1.0) * 100.0));
-        self.gush_m1_bar.set_value(metrics.gush_m1_power.clamp(0.0, 1.0) as f64);
-        self.gush_m1_pct
-            .set_text(&format!("{:.0}%", metrics.gush_m1_power.clamp(0.0, 1.0) * 100.0));
-
+        // Level bars & Rhythm Guide pulse (quantized diff gate)
+        let e1 = metrics.edge_m1_power.clamp(0.0, 1.0);
+        let e2 = metrics.edge_m2_power.clamp(0.0, 1.0);
+        let g1 = metrics.gush_m1_power.clamp(0.0, 1.0);
         let rhythm_val = metrics
             .axis_positions
             .get("stroke")
@@ -1187,8 +1338,33 @@ impl CalibrationInspector {
                 } else {
                     0.0
                 }
-            });
-        self.rhythm_bar.set_value(rhythm_val.clamp(0.0, 1.0) as f64);
+            })
+            .clamp(0.0, 1.0);
+        let quantized = (
+            (e1 * 200.0).round() as i32,
+            (e2 * 200.0).round() as i32,
+            (g1 * 200.0).round() as i32,
+            (rhythm_val * 200.0).round() as i32,
+        );
+        let prev_q = self.last_meter_vals.get();
+        if quantized != prev_q {
+            self.last_meter_vals.set(quantized);
+            if quantized.0 != prev_q.0 {
+                self.edge_m1_bar.set_value(e1 as f64);
+                self.edge_m1_pct.set_text(&format!("{:.0}%", e1 * 100.0));
+            }
+            if quantized.1 != prev_q.1 {
+                self.edge_m2_bar.set_value(e2 as f64);
+                self.edge_m2_pct.set_text(&format!("{:.0}%", e2 * 100.0));
+            }
+            if quantized.2 != prev_q.2 {
+                self.gush_m1_bar.set_value(g1 as f64);
+                self.gush_m1_pct.set_text(&format!("{:.0}%", g1 * 100.0));
+            }
+            if quantized.3 != prev_q.3 {
+                self.rhythm_bar.set_value(rhythm_val as f64);
+            }
+        }
 
         // Global offset + motor cards
         if (self.global_offset_spin.value() - cfg.global_offset_ms as f64).abs() > 0.5 {
@@ -1198,23 +1374,27 @@ impl CalibrationInspector {
         self.motor_cards[1].sync_from_config(&cfg.edge_m2);
         self.motor_cards[2].sync_from_config(&cfg.gush_m1);
 
-        // Rebuild devices section only when topology changes
-        let dev_sig: Vec<DeviceSig> = intiface
-            .devices
-            .iter()
-            .map(|d| {
-                (
-                    d.index,
-                    d.enabled,
-                    d.latency_offset_ms,
-                    intiface.user_assigned_edge,
-                    intiface.user_assigned_gush,
-                )
-            })
-            .collect();
-        if *self.last_device_sig.borrow() != dev_sig {
-            *self.last_device_sig.borrow_mut() = dev_sig;
+        // Rebuild devices section only when connected device set changes; otherwise sync in place!
+        let topo_changed = {
+            let prev = self.last_device_indices.borrow();
+            prev.len() != intiface.devices.len()
+                || prev
+                    .iter()
+                    .zip(intiface.devices.iter())
+                    .any(|(&a, b)| a != b.index)
+        };
+        let assigns = (intiface.user_assigned_edge, intiface.user_assigned_gush);
+        if topo_changed {
+            *self.last_device_indices.borrow_mut() =
+                intiface.devices.iter().map(|d| d.index).collect();
+            self.last_assigns.set(assigns);
             self.rebuild_device_widgets(intiface);
+        } else {
+            if self.last_assigns.get() != assigns {
+                self.last_assigns.set(assigns);
+                self.sync_device_assignments(intiface);
+            }
+            self.sync_device_rows_in_place(intiface);
         }
 
         // Available scripts combo
@@ -1263,22 +1443,83 @@ impl CalibrationInspector {
             self.saturation_scale.set_value(cfg.video_saturation);
         }
 
-        // Queue tab
+        // Queue tab (diff-gated without allocating Vec unless changed)
         if self.shuffle_btn.is_active() != cfg.shuffle_mode {
             self.shuffle_btn.set_active(cfg.shuffle_mode);
         }
-        self.repeat_btn.set_label(cfg.repeat_mode.short_label());
-        self.repeat_btn
-            .set_tooltip_text(Some(cfg.repeat_mode.display_name()));
+        let repeat_short = cfg.repeat_mode.short_label();
+        if self.last_repeat_label.get() != repeat_short {
+            self.last_repeat_label.set(repeat_short);
+            self.repeat_btn.set_label(repeat_short);
+            self.repeat_btn
+                .set_tooltip_text(Some(cfg.repeat_mode.display_name()));
+        }
 
-        let queue_paths: Vec<PathBuf> = queue.iter().map(|m| m.video_path.clone()).collect();
-        let q_sig = (queue_paths, queue_idx);
-        if *self.last_queue_sig.borrow() != q_sig {
-            *self.last_queue_sig.borrow_mut() = q_sig;
+        let queue_changed = {
+            let sig = self.last_queue_sig.borrow();
+            sig.1 != queue_idx
+                || sig.0.len() != queue.len()
+                || sig
+                    .0
+                    .iter()
+                    .zip(queue.iter())
+                    .any(|(a, b)| a != &b.video_path)
+        };
+        if queue_changed {
+            let queue_paths: Vec<PathBuf> = queue.iter().map(|m| m.video_path.clone()).collect();
+            *self.last_queue_sig.borrow_mut() = (queue_paths, queue_idx);
             self.rebuild_queue(queue, queue_idx);
         }
 
         self.sync_guard.set(false);
+    }
+
+    fn sync_device_assignments(&self, intiface: &IntifaceState) {
+        let edge_sel = intiface
+            .user_assigned_edge
+            .and_then(|idx| intiface.devices.iter().position(|d| d.index == idx))
+            .map(|p| (p + 1) as u32)
+            .unwrap_or(0);
+        if self.edge_assign_combo.selected() != edge_sel {
+            self.edge_assign_combo.set_selected(edge_sel);
+        }
+
+        let gush_sel = intiface
+            .user_assigned_gush
+            .and_then(|idx| intiface.devices.iter().position(|d| d.index == idx))
+            .map(|p| (p + 1) as u32)
+            .unwrap_or(0);
+        if self.gush_assign_combo.selected() != gush_sel {
+            self.gush_assign_combo.set_selected(gush_sel);
+        }
+    }
+
+    fn sync_device_rows_in_place(&self, intiface: &IntifaceState) {
+        let mut rows = self.device_rows.borrow_mut();
+        for (entry, dev) in rows.iter_mut().zip(intiface.devices.iter()) {
+            if entry.dev_index != dev.index {
+                continue;
+            }
+            let (title, sub) = format_device_labels(dev);
+            if entry.last_title != title {
+                entry
+                    .row
+                    .set_title(gtk4::glib::markup_escape_text(&title).as_str());
+                entry.last_title = title;
+            }
+            if entry.last_sub != sub {
+                entry
+                    .row
+                    .set_subtitle(gtk4::glib::markup_escape_text(&sub).as_str());
+                entry.last_sub = sub;
+            }
+            if entry.en_switch.is_active() != dev.enabled {
+                entry.en_switch.set_active(dev.enabled);
+            }
+            if (entry.offset_spin.value() - dev.latency_offset_ms as f64).abs() > 0.5 {
+                entry.offset_spin.set_value(dev.latency_offset_ms as f64);
+            }
+        }
     }
 
     fn rebuild_device_widgets(self: &Rc<Self>, intiface: &IntifaceState) {
@@ -1292,22 +1533,13 @@ impl CalibrationInspector {
         self.gush_assign_combo
             .set_model(Some(&gtk4::StringList::new(&str_refs)));
 
-        let edge_sel = intiface
-            .user_assigned_edge
-            .and_then(|idx| intiface.devices.iter().position(|d| d.index == idx))
-            .map(|p| (p + 1) as u32)
-            .unwrap_or(0);
-        self.edge_assign_combo.set_selected(edge_sel);
-
-        let gush_sel = intiface
-            .user_assigned_gush
-            .and_then(|idx| intiface.devices.iter().position(|d| d.index == idx))
-            .map(|p| (p + 1) as u32)
-            .unwrap_or(0);
-        self.gush_assign_combo.set_selected(gush_sel);
+        self.sync_device_assignments(intiface);
 
         for old in self.device_rows.borrow_mut().drain(..) {
-            self.devices_group.remove(&old);
+            self.devices_group.remove(&old.row);
+        }
+        if let Some(empty) = self.empty_device_row.borrow_mut().take() {
+            self.devices_group.remove(&empty);
         }
 
         if intiface.devices.is_empty() {
@@ -1317,14 +1549,14 @@ impl CalibrationInspector {
                 .sensitive(false)
                 .build();
             self.devices_group.add(&empty_row);
-            self.device_rows.borrow_mut().push(empty_row);
+            *self.empty_device_row.borrow_mut() = Some(empty_row);
             return;
         }
 
         for dev in &intiface.devices {
-            let row = build_device_row(dev, self.sync_guard.clone(), self.on_event.clone());
-            self.devices_group.add(&row);
-            self.device_rows.borrow_mut().push(row);
+            let entry = build_device_row(dev, self.sync_guard.clone(), self.on_event.clone());
+            self.devices_group.add(&entry.row);
+            self.device_rows.borrow_mut().push(entry);
         }
     }
 
@@ -1458,23 +1690,29 @@ fn make_slider_row(title: &str, initial: f64) -> (adw::ActionRow, gtk4::Scale) {
     (row, scale)
 }
 
-fn build_device_row(
-    dev: &DiscoveredDevice,
-    sync_guard: Rc<Cell<bool>>,
-    on_event: InspectorCallback,
-) -> adw::ExpanderRow {
+fn format_device_labels(dev: &DiscoveredDevice) -> (String, String) {
     let bat = dev
         .battery_level
         .map(|b| format!("Battery {:.0}%", b * 100.0))
         .unwrap_or_else(|| "Connected".to_string());
     let title = if dev.display_name.is_empty() {
-        &dev.name
+        dev.name.clone()
     } else {
-        &dev.display_name
+        dev.display_name.clone()
     };
+    let sub = format!("{bat} • {} actuator(s)", dev.actuators_count);
+    (title, sub)
+}
+
+fn build_device_row(
+    dev: &DiscoveredDevice,
+    sync_guard: Rc<Cell<bool>>,
+    on_event: InspectorCallback,
+) -> DeviceRowEntry {
+    let (title, sub) = format_device_labels(dev);
     let row = adw::ExpanderRow::builder()
-        .title(gtk4::glib::markup_escape_text(title).as_str())
-        .subtitle(format!("{bat} • {} actuator(s)", dev.actuators_count))
+        .title(gtk4::glib::markup_escape_text(&title).as_str())
+        .subtitle(gtk4::glib::markup_escape_text(&sub).as_str())
         .build();
 
     let en_switch = gtk4::Switch::builder()
@@ -1527,5 +1765,12 @@ fn build_device_row(
     });
     row.add_row(&offset_spin);
 
-    row
+    DeviceRowEntry {
+        dev_index: dev_idx,
+        row,
+        en_switch,
+        offset_spin,
+        last_title: title,
+        last_sub: sub,
+    }
 }

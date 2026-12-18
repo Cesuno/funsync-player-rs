@@ -66,6 +66,7 @@ type ConfirmCallback = Box<dyn FnOnce(&Rc<LibraryView>)>;
 struct SidebarSig {
     section: LibrarySidebarSection,
     favorites_count: usize,
+    recent_count: usize,
     pinned: Vec<PathBuf>,
     collections: Vec<(String, usize, bool)>,
     playlists: Vec<(String, usize)>,
@@ -81,7 +82,9 @@ struct ContentSig {
     sort_by: SortOption,
     view_mode: ViewMode,
     favorites_len: usize,
+    recent_files: Vec<PathBuf>,
     resume_len: usize,
+    resume_max_updated: i64,
     collection_sig: Vec<(String, Vec<PathBuf>, bool)>,
     playlist_sig: Vec<(String, Vec<PathBuf>)>,
 }
@@ -90,6 +93,7 @@ struct PosterSlot {
     video_path: PathBuf,
     picture: gtk4::Picture,
     placeholder: gtk4::Image,
+    cached_texture: Rc<RefCell<Option<gdk::MemoryTexture>>>,
     loaded: bool,
 }
 
@@ -135,10 +139,13 @@ pub struct LibraryView {
     mini_sub: gtk4::Label,
     mini_play_btn: gtk4::Button,
     mini_stop_btn: gtk4::Button,
+    mini_open_btn: gtk4::Button,
 
     active_section: RefCell<LibrarySidebarSection>,
     search_query: RefCell<String>,
     active_filter: Cell<MediaFilter>,
+    filter_checks: RefCell<Vec<(MediaFilter, gtk4::Image)>>,
+    sort_checks: RefCell<Vec<(SortOption, gtk4::Image)>>,
     sync_guard: Rc<Cell<bool>>,
     on_event: LibraryCallback,
 
@@ -581,9 +588,12 @@ impl LibraryView {
             mini_sub,
             mini_play_btn,
             mini_stop_btn,
+            mini_open_btn: mini_open_btn.clone(),
             active_section: RefCell::new(initial_section),
             search_query: RefCell::new(String::new()),
             active_filter: Cell::new(MediaFilter::All),
+            filter_checks: RefCell::new(Vec::new()),
+            sort_checks: RefCell::new(Vec::new()),
             sync_guard,
             on_event,
             last_sidebar_sig: RefCell::new(None),
@@ -610,6 +620,86 @@ impl LibraryView {
 
     pub fn widget(&self) -> &adw::NavigationSplitView {
         &self.split_view
+    }
+
+    pub fn active_section(&self) -> LibrarySidebarSection {
+        self.active_section.borrow().clone()
+    }
+
+    pub fn back_btn(&self) -> &gtk4::Button {
+        &self.back_btn
+    }
+
+    pub fn forward_btn(&self) -> &gtk4::Button {
+        &self.forward_btn
+    }
+
+    pub fn up_btn(&self) -> &gtk4::Button {
+        &self.up_btn
+    }
+
+    pub fn path_entry(&self) -> &gtk4::Entry {
+        &self.path_entry
+    }
+
+    pub fn edit_path_btn(&self) -> &gtk4::ToggleButton {
+        &self.edit_path_btn
+    }
+
+    pub fn search_bar(&self) -> &gtk4::SearchBar {
+        &self.search_bar
+    }
+
+    pub fn search_entry(&self) -> &gtk4::SearchEntry {
+        &self.search_entry
+    }
+
+    pub fn view_mode_btn(&self) -> &gtk4::Button {
+        &self.view_mode_btn
+    }
+
+    pub fn filter_btn(&self) -> &gtk4::MenuButton {
+        &self.filter_btn
+    }
+
+    pub fn sort_btn(&self) -> &gtk4::MenuButton {
+        &self.sort_btn
+    }
+
+    pub fn pin_folder_btn(&self) -> &gtk4::ToggleButton {
+        &self.pin_folder_btn
+    }
+
+    pub fn subheader_stats_text(&self) -> String {
+        self.subheader_stats.text().to_string()
+    }
+
+    pub fn content_box(&self) -> &gtk4::Box {
+        &self.content_box
+    }
+
+    pub fn sidebar_list(&self) -> &gtk4::ListBox {
+        &self.sidebar_list
+    }
+
+    pub fn mini_revealer_revealed(&self) -> bool {
+        self.mini_revealer.reveals_child()
+    }
+
+    pub fn mini_title_text(&self) -> String {
+        self.mini_title.text().to_string()
+    }
+
+    pub fn mini_play_btn(&self) -> &gtk4::Button {
+        &self.mini_play_btn
+    }
+
+    pub fn mini_stop_btn(&self) -> &gtk4::Button {
+        &self.mini_stop_btn
+    }
+
+    pub fn mini_open_btn(&self) -> &gtk4::Button {
+        &self.mini_open_btn
     }
 
     pub fn connect_event<F>(&self, cb: F)
@@ -654,6 +744,7 @@ impl LibraryView {
                     let tex = texture_from_decoded_image(&img);
                     slot.picture.set_paintable(Some(&tex));
                     slot.placeholder.set_visible(false);
+                    *slot.cached_texture.borrow_mut() = Some(tex);
                     slot.loaded = true;
                 }
             }
@@ -719,7 +810,7 @@ impl LibraryView {
             }));
 
             let mut thumb_loaded = false;
-            if let Some(img) = self.thumbnails.get_poster_texture(path) {
+            if let Some(img) = self.thumbnails.get_poster_texture_mem(path) {
                 let tex = texture_from_decoded_image(&img);
                 self.mini_thumb.set_paintable(Some(&tex));
                 self.mini_placeholder.set_visible(false);
@@ -854,13 +945,25 @@ impl LibraryView {
             .margin_bottom(6)
             .build();
         let filter_pop = gtk4::Popover::builder().child(&filter_box).build();
+        let mut filter_checks = Vec::new();
         for f in [
             MediaFilter::All,
             MediaFilter::ScriptedOnly,
             MediaFilter::MissingScript,
         ] {
-            let btn = gtk4::Button::builder().label(f.display_name()).build();
+            let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            let chk = gtk4::Image::from_icon_name("object-select-symbolic");
+            chk.set_opacity(if f == MediaFilter::All { 1.0 } else { 0.0 });
+            let lbl = gtk4::Label::builder()
+                .label(f.display_name())
+                .halign(gtk4::Align::Start)
+                .hexpand(true)
+                .build();
+            row_box.append(&chk);
+            row_box.append(&lbl);
+            let btn = gtk4::Button::builder().child(&row_box).build();
             btn.add_css_class("flat");
+            filter_checks.push((f, chk));
             let weak = Rc::downgrade(self);
             let pop = filter_pop.clone();
             btn.connect_clicked(move |_| {
@@ -872,6 +975,7 @@ impl LibraryView {
             });
             filter_box.append(&btn);
         }
+        *self.filter_checks.borrow_mut() = filter_checks;
         self.filter_btn.set_popover(Some(&filter_pop));
 
         // Sort Popover
@@ -884,9 +988,21 @@ impl LibraryView {
             .margin_bottom(6)
             .build();
         let sort_pop = gtk4::Popover::builder().child(&sort_box).build();
+        let mut sort_checks = Vec::new();
         for s in SortOption::ALL {
-            let btn = gtk4::Button::builder().label(s.display_name()).build();
+            let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            let chk = gtk4::Image::from_icon_name("object-select-symbolic");
+            chk.set_opacity(0.0);
+            let lbl = gtk4::Label::builder()
+                .label(s.display_name())
+                .halign(gtk4::Align::Start)
+                .hexpand(true)
+                .build();
+            row_box.append(&chk);
+            row_box.append(&lbl);
+            let btn = gtk4::Button::builder().child(&row_box).build();
             btn.add_css_class("flat");
+            sort_checks.push((s, chk));
             let weak = Rc::downgrade(self);
             let pop = sort_pop.clone();
             btn.connect_clicked(move |_| {
@@ -898,6 +1014,7 @@ impl LibraryView {
             });
             sort_box.append(&btn);
         }
+        *self.sort_checks.borrow_mut() = sort_checks;
         self.sort_btn.set_popover(Some(&sort_pop));
     }
 
@@ -996,21 +1113,74 @@ impl LibraryView {
             if let Some(this) = weak.upgrade() {
                 let raw = entry.text().to_string();
                 let target = PathBuf::from(raw.trim());
-                if target.is_dir() {
+                if target.is_dir() && crate::library::is_path_allowed_in_sandbox(&target) {
+                    entry.remove_css_class("error");
+                    this.path_entry.set_tooltip_text(None);
                     this.edit_path_btn.set_active(false);
                     this.header_stack.set_visible_child_name("crumbs");
                     this.set_section(LibrarySidebarSection::Folder(target.clone()));
                     this.emit(LibraryEvent::NavigateTo(target));
+                } else {
+                    entry.add_css_class("error");
+                    this.path_entry
+                        .set_tooltip_text(Some("Folder does not exist or is not a directory"));
                 }
             }
         });
 
+        // Live validation feedback while typing
+        self.path_entry.connect_changed(move |entry| {
+            let raw = entry.text();
+            let trimmed = raw.trim();
+            let target = PathBuf::from(trimmed);
+            if trimmed.is_empty()
+                || (target.is_dir() && crate::library::is_path_allowed_in_sandbox(&target))
+            {
+                entry.remove_css_class("error");
+                entry.set_tooltip_text(None);
+            } else {
+                entry.add_css_class("error");
+            }
+        });
+
+        // Escape cancels path editing and returns to breadcrumbs
+        {
+            let weak = Rc::downgrade(self);
+            let key_ctrl = gtk4::EventControllerKey::new();
+            key_ctrl.connect_key_pressed(move |_, keyval, _, _| {
+                if keyval == gdk::Key::Escape {
+                    if let Some(this) = weak.upgrade() {
+                        this.path_entry.remove_css_class("error");
+                        this.edit_path_btn.set_active(false);
+                        this.header_stack.set_visible_child_name("crumbs");
+                        return glib::Propagation::Stop;
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+            self.path_entry.add_controller(key_ctrl);
+        }
+
+        // Debounced (~120 ms) search filtering so fast typing doesn't rebuild the grid per keystroke
+        let search_seq = Rc::new(Cell::new(0_u64));
         let weak = Rc::downgrade(self);
         self.search_entry.connect_search_changed(move |entry| {
-            if let Some(this) = weak.upgrade() {
-                *this.search_query.borrow_mut() = entry.text().to_string();
-                *this.last_content_sig.borrow_mut() = None;
-            }
+            let seq = search_seq.get().wrapping_add(1);
+            search_seq.set(seq);
+            let text = entry.text().to_string();
+            let weak_in = weak.clone();
+            let seq_ref = search_seq.clone();
+            glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                if seq_ref.get() != seq {
+                    return;
+                }
+                if let Some(this) = weak_in.upgrade() {
+                    if *this.search_query.borrow() != text {
+                        *this.search_query.borrow_mut() = text;
+                        *this.last_content_sig.borrow_mut() = None;
+                    }
+                }
+            });
         });
 
         let weak = Rc::downgrade(self);
@@ -1036,6 +1206,8 @@ impl LibraryView {
             mini_thumb_frame.upcast_ref::<gtk4::Widget>(),
             mini_text.upcast_ref::<gtk4::Widget>(),
         ] {
+            target.set_focusable(true);
+            target.set_accessible_role(gtk4::AccessibleRole::Button);
             let weak = Rc::downgrade(self);
             let click = gtk4::GestureClick::builder().button(1).build();
             click.connect_released(move |_, _, _, _| {
@@ -1044,6 +1216,22 @@ impl LibraryView {
                 }
             });
             target.add_controller(click);
+
+            let weak_k = Rc::downgrade(self);
+            let key_ctrl = gtk4::EventControllerKey::new();
+            key_ctrl.connect_key_pressed(move |_, keyval, _, _| {
+                if matches!(
+                    keyval,
+                    gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space
+                ) {
+                    if let Some(this) = weak_k.upgrade() {
+                        this.emit(LibraryEvent::MiniPlayerOpenCinema);
+                        return glib::Propagation::Stop;
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+            target.add_controller(key_ctrl);
         }
     }
 
@@ -1133,12 +1321,31 @@ impl LibraryView {
             ViewMode::List => "view-grid-symbolic",
         });
 
+        let cur_filter = self.active_filter.get();
+        if cur_filter != MediaFilter::All {
+            self.filter_btn.add_css_class("accent");
+            self.filter_btn
+                .set_tooltip_text(Some(&format!("Filter: {}", cur_filter.display_name())));
+        } else {
+            self.filter_btn.remove_css_class("accent");
+            self.filter_btn.set_tooltip_text(Some("Filter Script Status"));
+        }
+        for (f, chk) in self.filter_checks.borrow().iter() {
+            chk.set_opacity(if *f == cur_filter { 1.0 } else { 0.0 });
+        }
+        self.sort_btn
+            .set_tooltip_text(Some(&format!("Sort: {}", cfg.sort_by.display_name())));
+        for (s, chk) in self.sort_checks.borrow().iter() {
+            chk.set_opacity(if *s == cfg.sort_by { 1.0 } else { 0.0 });
+        }
+
         let active_section = self.active_section.borrow().clone();
 
         // Sidebar rebuild diff check
         let sidebar_sig = SidebarSig {
             section: active_section.clone(),
             favorites_count: cfg.favorites.len(),
+            recent_count: cfg.recent_files.len(),
             pinned: cfg.pinned_folders.clone(),
             collections: cfg
                 .monitored_collections
@@ -1174,16 +1381,25 @@ impl LibraryView {
             .collect();
         pl_sig.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let resume_max_updated = cfg
+            .resume_history
+            .values()
+            .map(|r| r.last_played_timestamp)
+            .max()
+            .unwrap_or(0);
+
         let content_sig = ContentSig {
             section: active_section.clone(),
             revision: lib_state.revision,
             dir: lib_state.current_dir.clone(),
             search_query: self.search_query.borrow().clone(),
-            filter: self.active_filter.get(),
+            filter: cur_filter,
             sort_by: cfg.sort_by,
             view_mode: cfg.view_mode,
             favorites_len: cfg.favorites.len(),
+            recent_files: cfg.recent_files.clone(),
             resume_len: cfg.resume_history.len(),
+            resume_max_updated,
             collection_sig: col_sig,
             playlist_sig: pl_sig,
         };
@@ -1316,12 +1532,13 @@ impl LibraryView {
 
         self.add_sidebar_header("PLACES");
         for place in get_system_places() {
+            let is_already_pinned = cfg.pinned_folders.contains(&place.path);
             let sec = LibrarySidebarSection::Folder(place.path.clone());
             self.add_sidebar_item(
                 &place.name,
-                "folder-symbolic",
+                place.icon,
                 None,
-                *active == sec,
+                !is_already_pinned && *active == sec,
                 sec,
                 None,
             );
@@ -1591,7 +1808,11 @@ impl LibraryView {
                 self.breadcrumb_box.append(&lbl);
             }
             LibrarySidebarSection::Folder(_) => {
-                let mut crumbs: Vec<PathBuf> = cur_dir.ancestors().map(|p| p.to_path_buf()).collect();
+                let mut crumbs: Vec<PathBuf> = cur_dir
+                    .ancestors()
+                    .filter(|p| crate::library::is_path_allowed_in_sandbox(p))
+                    .map(|p| p.to_path_buf())
+                    .collect();
                 crumbs.reverse();
                 // Show up to the trailing 4 path segments to keep headerbar airy
                 let skip = crumbs.len().saturating_sub(4);
@@ -1690,10 +1911,8 @@ impl LibraryView {
             });
             self.subheader_actions.append(&add_btn);
 
-            let ai_batch = gtk4::Button::builder()
-                .icon_name("funsync-ai-symbolic")
-                .label("Generate Missing AI")
-                .build();
+            let ai_batch =
+                crate::ui::theme::icon_label_button("funsync-ai-symbolic", "Generate Missing AI");
             let col_n2 = name.clone();
             let w2 = Rc::downgrade(self);
             ai_batch.connect_clicked(move |_| {
@@ -1727,7 +1946,8 @@ impl LibraryView {
                     .halign(gtk4::Align::Start)
                     .build();
 
-                let queue_cw: Vec<MediaItem> = cw.iter().map(|(m, _)| m.clone()).collect();
+                let queue_cw: Rc<Vec<MediaItem>> =
+                    Rc::new(cw.iter().map(|(m, _)| m.clone()).collect());
                 for (item, resume) in cw {
                     self.thumbnails
                         .ensure_thumbnails_prioritized(&item.video_path, item.duration_secs, true);
@@ -1748,7 +1968,12 @@ impl LibraryView {
 
         let raw_items = self.resolve_section_items(cfg, lib_state, section);
         let search = self.search_query.borrow().clone();
-        let items = filter_and_sort_items(&raw_items, &search, self.active_filter.get(), cfg.sort_by);
+        let items: Rc<Vec<MediaItem>> = Rc::new(filter_and_sort_items(
+            &raw_items,
+            &search,
+            self.active_filter.get(),
+            cfg.sort_by,
+        ));
 
         // Statistics subheader
         let stats = calculate_library_stats(&items);
@@ -1765,19 +1990,17 @@ impl LibraryView {
         }
 
         if !items.is_empty() {
-            let play_all_btn = gtk4::Button::builder()
-                .icon_name("media-playback-start-symbolic")
-                .label("Play All")
-                .build();
+            let play_all_btn =
+                crate::ui::theme::icon_label_button("media-playback-start-symbolic", "Play All");
             play_all_btn.add_css_class("suggested-action");
             let first = items[0].clone();
-            let q = items.clone();
+            let q = Rc::clone(&items);
             let weak = Rc::downgrade(self);
             play_all_btn.connect_clicked(move |_| {
                 if let Some(this) = weak.upgrade() {
                     this.emit(LibraryEvent::PlayItem {
                         item: first.clone(),
-                        queue: q.clone(),
+                        queue: (*q).clone(),
                         resume_pos: None,
                     });
                 }
@@ -1994,7 +2217,7 @@ impl LibraryView {
         self: &Rc<Self>,
         cfg: &AppConfig,
         item: &MediaItem,
-        queue: &[MediaItem],
+        queue: &Rc<Vec<MediaItem>>,
         resume: Option<&crate::config::PlaybackResumeEntry>,
         active_playlist: Option<&str>,
         fixed_width: Option<i32>,
@@ -2004,6 +2227,8 @@ impl LibraryView {
             .spacing(6)
             .valign(gtk4::Align::Start)
             .hexpand(fixed_width.is_none())
+            .focusable(true)
+            .accessible_role(gtk4::AccessibleRole::Button)
             .build();
         card.add_css_class("library-card");
         card.set_cursor_from_name(Some("pointer"));
@@ -2058,10 +2283,12 @@ impl LibraryView {
             .build();
         placeholder.add_css_class("thumb-placeholder-icon");
 
+        let cached_poster: Rc<RefCell<Option<gdk::MemoryTexture>>> = Rc::new(RefCell::new(None));
         let poster_loaded = if let Some(img) = self.thumbnails.get_poster_texture_mem(&item.video_path) {
             let tex = texture_from_decoded_image(&img);
             picture.set_paintable(Some(&tex));
             placeholder.set_visible(false);
+            *cached_poster.borrow_mut() = Some(tex);
             true
         } else {
             false
@@ -2071,6 +2298,7 @@ impl LibraryView {
             video_path: item.video_path.clone(),
             picture: picture.clone(),
             placeholder: placeholder.clone(),
+            cached_texture: cached_poster.clone(),
             loaded: poster_loaded,
         });
 
@@ -2264,6 +2492,7 @@ impl LibraryView {
                 let thumbs = self.thumbnails.clone();
                 let video_path = item.video_path.clone();
                 let dur = item.duration_secs;
+                let cached_poster_leave = cached_poster.clone();
                 motion.connect_leave(move |_| {
                     hovered.set(false);
                     clip_started_at.set(None);
@@ -2272,12 +2501,12 @@ impl LibraryView {
                         id.remove();
                     }
                     if let Some(pic) = pic_weak.upgrade() {
-                        if let Some(img) = thumbs
-                            .get_poster_texture_mem(&video_path)
-                            .or_else(|| thumbs.get_poster_texture(&video_path))
-                        {
+                        if let Some(ref tex) = *cached_poster_leave.borrow() {
+                            pic.set_paintable(Some(tex));
+                        } else if let Some(img) = thumbs.get_poster_texture_mem(&video_path) {
                             let tex = texture_from_decoded_image(&img);
                             pic.set_paintable(Some(&tex));
+                            *cached_poster_leave.borrow_mut() = Some(tex);
                         } else {
                             thumbs.ensure_thumbnails(&video_path, dur);
                         }
@@ -2287,9 +2516,9 @@ impl LibraryView {
             overlay.add_controller(motion);
         }
 
-        // Left-Click Play
+        // Left-Click & Keyboard Enter/Space Play
         let item_play = item.clone();
-        let queue_play = queue.to_vec();
+        let queue_play = Rc::clone(queue);
         let resume_pos = resume.map(|r| r.position_secs);
         let weak = Rc::downgrade(self);
         let lclick = gtk4::GestureClick::builder().button(1).build();
@@ -2297,16 +2526,40 @@ impl LibraryView {
             if let Some(this) = weak.upgrade() {
                 this.emit(LibraryEvent::PlayItem {
                     item: item_play.clone(),
-                    queue: queue_play.clone(),
+                    queue: (*queue_play).clone(),
                     resume_pos,
                 });
             }
         });
         card.add_controller(lclick);
 
+        {
+            let item_key = item.clone();
+            let queue_key = Rc::clone(queue);
+            let weak_k = Rc::downgrade(self);
+            let key_ctrl = gtk4::EventControllerKey::new();
+            key_ctrl.connect_key_pressed(move |_, keyval, _, _| {
+                if matches!(
+                    keyval,
+                    gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space
+                ) {
+                    if let Some(this) = weak_k.upgrade() {
+                        this.emit(LibraryEvent::PlayItem {
+                            item: item_key.clone(),
+                            queue: (*queue_key).clone(),
+                            resume_pos,
+                        });
+                        return glib::Propagation::Stop;
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+            card.add_controller(key_ctrl);
+        }
+
         // Right-Click Context Popover
         let item_ctx = item.clone();
-        let queue_ctx = queue.to_vec();
+        let queue_ctx = Rc::clone(queue);
         let playlist_ctx = active_playlist.map(|s| s.to_string());
         let card_weak = card.downgrade();
         let weak = Rc::downgrade(self);
@@ -2333,57 +2586,140 @@ impl LibraryView {
         self: &Rc<Self>,
         cfg: &AppConfig,
         item: &MediaItem,
-        queue: &[MediaItem],
+        queue: &Rc<Vec<MediaItem>>,
         active_playlist: Option<&str>,
     ) -> adw::ActionRow {
+        let resume = cfg.resume_history.get(&item.video_path);
         let dur_str = item
             .duration_secs
             .map(format_time)
             .unwrap_or_else(|| "--:--".to_string());
+        let resume_str = resume
+            .map(|r| format!(" • Resume at {}", format_time(r.position_secs)))
+            .unwrap_or_default();
         let sub = format!(
-            "{dur_str} • {}{}",
+            "{dur_str} • {}{}{}",
             format_file_size(item.file_size_bytes),
             if item.primary_funscript.is_some() {
                 " • Scripted"
             } else {
                 ""
-            }
+            },
+            resume_str
         );
         let row = adw::ActionRow::builder()
             .title(gtk4::glib::markup_escape_text(&item.title).as_str())
-            .subtitle(sub)
+            .subtitle(gtk4::glib::markup_escape_text(&sub).as_str())
             .activatable(true)
             .build();
-        let icon = gtk4::Image::from_icon_name(if item.primary_funscript.is_some() {
-            "funsync-script-symbolic"
+
+        // Compact 16:9 thumbnail frame + resume progress bar in List View
+        let thumb_frame = gtk4::Overlay::builder()
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::Center)
+            .margin_top(4)
+            .margin_bottom(4)
+            .build();
+        thumb_frame.add_css_class("thumb-frame");
+        thumb_frame.set_overflow(gtk4::Overflow::Hidden);
+
+        let thumb_spacer = gtk4::Box::builder()
+            .width_request(72)
+            .height_request(40)
+            .hexpand(false)
+            .vexpand(false)
+            .build();
+        let placeholder = gtk4::Image::builder()
+            .icon_name(if is_audio_file(&item.video_path) {
+                "audio-x-generic-symbolic"
+            } else {
+                "video-x-generic-symbolic"
+            })
+            .pixel_size(20)
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::Center)
+            .can_target(false)
+            .build();
+        placeholder.add_css_class("thumb-placeholder-icon");
+        let picture = gtk4::Picture::builder()
+            .halign(gtk4::Align::Fill)
+            .valign(gtk4::Align::Fill)
+            .content_fit(gtk4::ContentFit::Cover)
+            .can_shrink(true)
+            .can_target(false)
+            .build();
+
+        let cached_poster: Rc<RefCell<Option<gdk::MemoryTexture>>> = Rc::new(RefCell::new(None));
+        let poster_loaded = if let Some(img) = self.thumbnails.get_poster_texture_mem(&item.video_path) {
+            let tex = texture_from_decoded_image(&img);
+            picture.set_paintable(Some(&tex));
+            placeholder.set_visible(false);
+            *cached_poster.borrow_mut() = Some(tex);
+            true
         } else {
-            "video-x-generic-symbolic"
+            false
+        };
+        self.poster_slots.borrow_mut().push(PosterSlot {
+            video_path: item.video_path.clone(),
+            picture: picture.clone(),
+            placeholder: placeholder.clone(),
+            cached_texture: cached_poster,
+            loaded: poster_loaded,
         });
-        row.add_prefix(&icon);
+
+        thumb_frame.set_child(Some(&thumb_spacer));
+        thumb_frame.add_overlay(&placeholder);
+        thumb_frame.set_measure_overlay(&placeholder, false);
+        thumb_frame.add_overlay(&picture);
+        thumb_frame.set_measure_overlay(&picture, false);
+        thumb_frame.set_clip_overlay(&picture, true);
+
+        if let Some(res) = resume {
+            if res.duration_secs > 1.0 {
+                let prog = gtk4::ProgressBar::builder()
+                    .fraction((res.position_secs / res.duration_secs).clamp(0.0, 1.0))
+                    .valign(gtk4::Align::End)
+                    .hexpand(true)
+                    .build();
+                thumb_frame.add_overlay(&prog);
+                thumb_frame.set_measure_overlay(&prog, false);
+            }
+        }
+        row.add_prefix(&thumb_frame);
+
+        if item.primary_funscript.is_some() {
+            let badge = gtk4::Box::builder()
+                .orientation(gtk4::Orientation::Horizontal)
+                .spacing(4)
+                .valign(gtk4::Align::Center)
+                .build();
+            badge.add_css_class("badge-pill");
+            badge.add_css_class("badge-script");
+            badge.append(&gtk4::Image::from_icon_name("funsync-script-symbolic"));
+            badge.append(&gtk4::Label::new(Some("SYNC")));
+            row.add_suffix(&badge);
+        }
 
         if cfg.favorites.contains(&item.video_path) {
             row.add_suffix(&gtk4::Image::from_icon_name("emblem-favorite-symbolic"));
         }
 
         let item_p = item.clone();
-        let queue_p = queue.to_vec();
-        let resume_pos = cfg
-            .resume_history
-            .get(&item.video_path)
-            .map(|r| r.position_secs);
+        let queue_p = Rc::clone(queue);
+        let resume_pos = resume.map(|r| r.position_secs);
         let weak = Rc::downgrade(self);
         row.connect_activated(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.emit(LibraryEvent::PlayItem {
                     item: item_p.clone(),
-                    queue: queue_p.clone(),
+                    queue: (*queue_p).clone(),
                     resume_pos,
                 });
             }
         });
 
         let item_c = item.clone();
-        let queue_c = queue.to_vec();
+        let queue_c = Rc::clone(queue);
         let pl_c = active_playlist.map(|s| s.to_string());
         let row_weak = row.downgrade();
         let weak = Rc::downgrade(self);
@@ -2413,7 +2749,7 @@ impl LibraryView {
         x: f64,
         y: f64,
         item: &MediaItem,
-        queue: &[MediaItem],
+        queue: &Rc<Vec<MediaItem>>,
         resume_pos: Option<f64>,
         active_playlist: Option<&str>,
     ) {
@@ -2470,13 +2806,13 @@ impl LibraryView {
             let p = pop.clone();
             let w = Rc::downgrade(self);
             let it = item.clone();
-            let q = queue.to_vec();
+            let q = Rc::clone(queue);
             play_btn.connect_clicked(move |_| {
                 p.popdown();
                 if let Some(this) = w.upgrade() {
                     this.emit(LibraryEvent::PlayItem {
                         item: it.clone(),
-                        queue: q.clone(),
+                        queue: (*q).clone(),
                         resume_pos,
                     });
                 }

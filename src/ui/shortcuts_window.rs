@@ -26,6 +26,7 @@ pub fn config_spec_to_gtk_accel(spec: &str) -> String {
                 "ctrl" | "control" | "primary" => mod_prefix.push_str("<Control>"),
                 "shift" => mod_prefix.push_str("<Shift>"),
                 "alt" | "meta" => mod_prefix.push_str("<Alt>"),
+                "super" | "win" => mod_prefix.push_str("<Super>"),
                 _ => {}
             }
         }
@@ -42,8 +43,38 @@ pub fn config_spec_to_gtk_accel(spec: &str) -> String {
             "-" => "minus",
             "=" => "equal",
             "?" => "question",
+            ";" => "semicolon",
+            ":" => "colon",
+            "'" => "apostrophe",
+            "\"" => "quotedbl",
+            "*" => "asterisk",
+            "!" => "exclam",
+            "@" => "at",
+            "#" => "numbersign",
+            "$" => "dollar",
+            "%" => "percent",
+            "^" => "asciicircum",
+            "&" => "ampersand",
+            "(" => "parenleft",
+            ")" => "parenright",
+            "_" => "underscore",
+            "<" => "less",
+            ">" => "greater",
+            "~" => "asciitilde",
+            "`" => "grave",
             "Esc" | "esc" => "Escape",
             "Enter" | "enter" => "Return",
+            "Backspace" | "backspace" => "BackSpace",
+            "PageUp" | "pageup" | "Page_Up" => "Page_Up",
+            "PageDown" | "pagedown" | "Page_Down" => "Page_Down",
+            "Up" | "up" => "Up",
+            "Down" | "down" => "Down",
+            "Left" | "left" => "Left",
+            "Right" | "right" => "Right",
+            "Home" | "home" => "Home",
+            "End" | "end" => "End",
+            "Tab" | "tab" => "Tab",
+            "Delete" | "delete" | "Del" | "del" => "Delete",
             other if other.len() == 1 => {
                 // Keep ASCII letters lowercase for clean GTK keycap rendering
                 let ch = other.chars().next().unwrap_or('a');
@@ -100,11 +131,11 @@ pub fn present_shortcuts_window(parent: &gtk4::Window, cfg: &AppConfig) {
     };
 
     for &(action_id, label) in KEYBINDING_ACTIONS {
-        let Some(spec) = eff.get(action_id) else {
+        let Some(spec) = eff.get(action_id).filter(|s| !s.trim().is_empty()) else {
             continue;
         };
         match action_id {
-            "PanicStop" | "SyncOffsetMinus" | "SyncOffsetPlus" => {
+            "PanicStop" | "MuteHaptics" | "ToggleOrgasm" | "SyncOffsetMinus" | "SyncOffsetPlus" => {
                 add_entry(&haptic_grp, label, spec)
             }
             "OpenFile" | "EditPath" | "ToggleQueue" => add_entry(&app_grp, label, spec),
@@ -114,6 +145,10 @@ pub fn present_shortcuts_window(parent: &gtk4::Window, cfg: &AppConfig) {
 
     // Built-in application shortcuts
     add_entry(&app_grp, "Open Command Palette", "Ctrl+K");
+    add_entry(&app_grp, "Search Library", "Ctrl+F");
+    add_entry(&app_grp, "Navigate Back", "Alt+Left");
+    add_entry(&app_grp, "Navigate Forward", "Alt+Right");
+    add_entry(&app_grp, "Parent Folder", "Alt+Up");
     add_entry(&app_grp, "Open Preferences", "Ctrl+comma");
     add_entry(&app_grp, "Show Keyboard Shortcuts", "Ctrl+question");
     add_entry(&app_grp, "Toggle Diagnostics Console", "F12");
@@ -137,5 +172,10 @@ mod tests {
         assert_eq!(config_spec_to_gtk_accel("["), "bracketleft");
         assert_eq!(config_spec_to_gtk_accel("\\"), "backslash");
         assert_eq!(config_spec_to_gtk_accel("Space"), "space");
+        assert_eq!(config_spec_to_gtk_accel("Backspace"), "BackSpace");
+        assert_eq!(config_spec_to_gtk_accel("Alt+Left"), "<Alt>Left");
+        assert_eq!(config_spec_to_gtk_accel("Super+PageUp"), "<Super>Page_Up");
+        assert_eq!(config_spec_to_gtk_accel("Shift+^"), "<Shift>asciicircum");
+        assert_eq!(config_spec_to_gtk_accel("Delete / ;"), "Delete semicolon");
     }
 }

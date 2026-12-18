@@ -6,7 +6,7 @@ use crate::app_controller::{
 use crate::config::{AppConfig, AspectRatioMode, KEYBINDING_ACTIONS};
 use crate::embedded_player::{EmbeddedPlayer, SeekPrecision};
 use crate::intiface::IntifaceClient;
-use crate::keybindings::matches_action;
+use crate::keybindings::{CompiledKeybindings, KeyCombo};
 use crate::library::{
     is_media_file, LibraryManager, MediaItem, SUPPORTED_MEDIA_EXTENSIONS,
 };
@@ -61,7 +61,10 @@ pub struct FunsyncWindow {
     css_provider: gtk4::CssProvider,
 
     config: Arc<RwLock<AppConfig>>,
+    config_saver: crate::config::ConfigSaver,
+    compiled_keys: RefCell<CompiledKeybindings>,
     intiface: Arc<IntifaceClient>,
+    cached_intiface: RefCell<(u64, crate::intiface::IntifaceState)>,
     library: Arc<LibraryManager>,
     mpv_ctrl: Arc<MpvController>,
     sync_worker: Arc<SyncWorker>,
@@ -78,6 +81,7 @@ pub struct FunsyncWindow {
     current_playlist_idx: Cell<Option<usize>>,
     is_scrubbing: Cell<bool>,
     was_playing_before_scrub: Cell<bool>,
+    active_mute_combo: Cell<Option<KeyCombo>>,
     ai_tx: mpsc::Sender<AiEvent>,
     ai_rx: RefCell<mpsc::Receiver<AiEvent>>,
     last_resume_save: Cell<Instant>,
@@ -91,6 +95,31 @@ impl FunsyncWindow {
     pub fn build_and_present(
         app: &adw::Application,
         config: Arc<RwLock<AppConfig>>,
+        intiface: Arc<IntifaceClient>,
+        library: Arc<LibraryManager>,
+        mpv_ctrl: Arc<MpvController>,
+        sync_worker: Arc<SyncWorker>,
+        thumbnails: Arc<ThumbnailManager>,
+        initial_media: Option<PathBuf>,
+    ) -> Rc<Self> {
+        Self::build_and_present_with_saver(
+            app,
+            config,
+            crate::config::ConfigSaver::new(),
+            intiface,
+            library,
+            mpv_ctrl,
+            sync_worker,
+            thumbnails,
+            initial_media,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_and_present_with_saver(
+        app: &adw::Application,
+        config: Arc<RwLock<AppConfig>>,
+        config_saver: crate::config::ConfigSaver,
         intiface: Arc<IntifaceClient>,
         library: Arc<LibraryManager>,
         mpv_ctrl: Arc<MpvController>,
@@ -222,6 +251,10 @@ impl FunsyncWindow {
             .build();
 
         let (ai_tx, ai_rx) = mpsc::channel();
+        let initial_compiled_keys =
+            CompiledKeybindings::compile(&cfg_snapshot.effective_keybindings());
+        let initial_intiface_state = intiface.get_state();
+        let initial_intiface_rev = intiface.state_revision();
 
         let controller = Rc::new(Self {
             window,
@@ -230,7 +263,10 @@ impl FunsyncWindow {
             drop_overlay_revealer,
             css_provider,
             config,
+            config_saver,
+            compiled_keys: RefCell::new(initial_compiled_keys),
             intiface,
+            cached_intiface: RefCell::new((initial_intiface_rev, initial_intiface_state)),
             library,
             mpv_ctrl,
             sync_worker,
@@ -245,6 +281,7 @@ impl FunsyncWindow {
             current_playlist_idx: Cell::new(None),
             is_scrubbing: Cell::new(false),
             was_playing_before_scrub: Cell::new(false),
+            active_mute_combo: Cell::new(None),
             ai_tx,
             ai_rx: RefCell::new(ai_rx),
             last_resume_save: Cell::new(Instant::now()),
@@ -271,7 +308,68 @@ impl FunsyncWindow {
         }
 
         controller.window.present();
+
+        let startup_warning = controller.config.read().load_warning.clone();
+        if let Some(w) = startup_warning {
+            controller.show_toast(&w);
+        }
         controller
+    }
+
+    pub fn window(&self) -> &adw::ApplicationWindow {
+        &self.window
+    }
+
+    pub fn is_player_view(&self) -> bool {
+        self.active_view.get() == AppViewMode::Player
+    }
+
+    pub fn is_library_view(&self) -> bool {
+        self.active_view.get() == AppViewMode::Library
+    }
+
+    pub fn library_view(&self) -> &Rc<LibraryView> {
+        &self.library_view
+    }
+
+    pub fn player_view(&self) -> &Rc<PlayerView> {
+        &self.player_view
+    }
+
+    pub fn inspector(&self) -> &Rc<CalibrationInspector> {
+        &self.inspector
+    }
+
+    pub fn embedded_player(&self) -> &Rc<RefCell<Option<EmbeddedPlayer>>> {
+        &self.embedded_player
+    }
+
+    pub fn sync_worker(&self) -> &Arc<SyncWorker> {
+        &self.sync_worker
+    }
+
+    pub fn intiface(&self) -> &Arc<IntifaceClient> {
+        &self.intiface
+    }
+
+    pub fn config(&self) -> &Arc<RwLock<AppConfig>> {
+        &self.config
+    }
+
+    pub fn library(&self) -> &Arc<LibraryManager> {
+        &self.library
+    }
+
+    pub fn playlist_len(&self) -> usize {
+        self.playlist.borrow().len()
+    }
+
+    pub fn current_playlist_idx(&self) -> Option<usize> {
+        self.current_playlist_idx.get()
+    }
+
+    pub fn flush_config_saver(&self) {
+        self.config_saver.flush_blocking();
     }
 
     fn show_toast(&self, msg: &str) {
@@ -292,14 +390,10 @@ impl FunsyncWindow {
         }
     }
 
+    /// Queues a debounced, atomic, off-thread config save (never blocks a GTK frame).
     fn save_config(&self) {
-        if let Err(e) = self.config.read().save() {
-            log(
-                LogSubsystem::General,
-                LogLevel::Warn,
-                format!("Failed to save config: {e}"),
-            );
-        }
+        let snapshot = self.config.read().clone();
+        self.config_saver.request_save(snapshot);
     }
 
     fn save_current_resume_position(&self) {
@@ -342,11 +436,9 @@ impl FunsyncWindow {
         }
 
         let load_res = if let Some(ref mut player) = *self.embedded_player.borrow_mut() {
-            let res = player.load_file(path);
+            let start = resume_pos.filter(|&t| t > crate::config::RESUME_MIN_POSITION_SECS);
+            let res = player.load_file_at(path, start);
             if res.is_ok() {
-                if let Some(pos) = resume_pos.filter(|&t| t > 2.0) {
-                    let _ = player.seek(pos);
-                }
                 let ar = self.config.read().aspect_ratio;
                 player.set_aspect_mode(ar);
             }
@@ -432,6 +524,8 @@ impl FunsyncWindow {
             self.library_view
                 .set_section(LibrarySidebarSection::Folder(path.to_path_buf()));
             self.library.navigate_to_async(path.to_path_buf());
+            self.config.write().current_dir = Some(path.to_path_buf());
+            self.save_config();
             self.switch_view(AppViewMode::Library);
             return;
         }
@@ -485,14 +579,31 @@ impl FunsyncWindow {
                 .resolve_media_item_cached(path)
                 .or_else(|| MediaItem::from_video_path(path))
             {
-                let mut queue = self.library.get_state().items;
-                if let Some(pos) = queue.iter().position(|m| m.video_path == item.video_path) {
+                let mut pl = self.playlist.borrow_mut();
+                if let Some(pos) = pl.iter().position(|m| m.video_path == item.video_path) {
                     self.current_playlist_idx.set(Some(pos));
                 } else {
-                    queue = vec![item.clone()];
-                    self.current_playlist_idx.set(Some(0));
+                    let lib_items = self.library.get_state().items;
+                    if let Some(pos) = lib_items
+                        .iter()
+                        .position(|m| m.video_path == item.video_path)
+                    {
+                        *pl = lib_items;
+                        self.current_playlist_idx.set(Some(pos));
+                    } else if pl.is_empty() {
+                        *pl = vec![item.clone()];
+                        self.current_playlist_idx.set(Some(0));
+                    } else {
+                        let insert_pos = self
+                            .current_playlist_idx
+                            .get()
+                            .map(|i| (i + 1).min(pl.len()))
+                            .unwrap_or(pl.len());
+                        pl.insert(insert_pos, item.clone());
+                        self.current_playlist_idx.set(Some(insert_pos));
+                    }
                 }
-                *self.playlist.borrow_mut() = queue;
+                drop(pl);
                 let resume = self
                     .config
                     .read()
@@ -613,7 +724,7 @@ impl FunsyncWindow {
                     } else {
                         SeekPrecision::Exact
                     };
-                    let _ = p.commit_seek(final_target, precision);
+                    let _ = p.commit_scrub_seek(final_target, precision);
                     if self.was_playing_before_scrub.replace(false) {
                         let _ = p.play();
                     }
@@ -640,6 +751,7 @@ impl FunsyncWindow {
                 }
                 self.config.write().volume = v;
                 self.mpv_ctrl.set_volume(v.round() as i64);
+                self.save_config();
             }
             PlayerEvent::ToggleMute => {
                 let mut cfg = self.config.write();
@@ -658,11 +770,16 @@ impl FunsyncWindow {
                 if let Some(ref mut p) = *self.embedded_player.borrow_mut() {
                     let _ = p.set_volume(v);
                 }
-                self.player_view.show_hud(if v <= 0.5 {
+                let msg = if v <= 0.5 {
                     "Muted".to_string()
                 } else {
                     format!("Volume {v:.0}%")
-                });
+                };
+                if self.active_view.get() == AppViewMode::Library {
+                    self.show_toast(&msg);
+                } else {
+                    self.player_view.show_hud(msg);
+                }
                 self.save_config();
             }
             PlayerEvent::SetSpeed(spd) => {
@@ -843,11 +960,29 @@ impl FunsyncWindow {
             PlayerEvent::TogglePanic => {
                 self.sync_worker.toggle_panic();
                 let panic = self.sync_worker.is_panic();
-                self.player_view.show_hud(if panic {
+                let msg = if panic {
                     "EMERGENCY STOP ACTIVE"
                 } else {
                     "Haptics Resumed"
-                });
+                };
+                if self.active_view.get() == AppViewMode::Library {
+                    self.show_toast(msg);
+                } else {
+                    self.player_view.show_hud(msg);
+                }
+            }
+            PlayerEvent::ToggleOrgasm => {
+                let active = self.sync_worker.toggle_orgasm_mode();
+                let msg = if active {
+                    "ORGASM MODE: MAX"
+                } else {
+                    "Orgasm Mode Off"
+                };
+                if self.active_view.get() == AppViewMode::Library {
+                    self.show_toast(msg);
+                } else {
+                    self.player_view.show_hud(msg);
+                }
             }
         }
     }
@@ -868,14 +1003,37 @@ impl FunsyncWindow {
                 self.load_and_play_media(&item.video_path, resume_pos);
             }
             LibraryEvent::EnqueueNext(item) => {
+                let is_idle = self
+                    .embedded_player
+                    .borrow()
+                    .as_ref()
+                    .and_then(|p| p.get_path())
+                    .is_none();
                 let mut pl = self.playlist.borrow_mut();
-                let insert_pos = self
-                    .current_playlist_idx
-                    .get()
-                    .map(|i| (i + 1).min(pl.len()))
-                    .unwrap_or(pl.len());
-                pl.insert(insert_pos, item.clone());
-                self.show_toast(&format!("Queued next: {}", item.title));
+                if is_idle && pl.is_empty() {
+                    pl.push(item.clone());
+                    self.current_playlist_idx.set(Some(0));
+                    drop(pl);
+                    let resume = self
+                        .config
+                        .read()
+                        .resume_history
+                        .get(&item.video_path)
+                        .map(|r| r.position_secs);
+                    self.load_and_play_media(&item.video_path, resume);
+                } else {
+                    let insert_pos = self
+                        .current_playlist_idx
+                        .get()
+                        .map(|i| (i + 1).min(pl.len()))
+                        .unwrap_or(pl.len());
+                    pl.insert(insert_pos, item.clone());
+                    if self.current_playlist_idx.get().is_none() {
+                        self.current_playlist_idx.set(Some(0));
+                    }
+                    drop(pl);
+                    self.show_toast(&format!("Queued next: {}", item.title));
+                }
             }
             LibraryEvent::OpenFileDialog => self.open_media_file_dialog(),
             LibraryEvent::OpenSettings => self.open_settings_dialog(),
@@ -907,12 +1065,27 @@ impl FunsyncWindow {
             }
             LibraryEvent::NavigateBack => {
                 self.library.navigate_back_async();
+                let dir = self.library.get_state().current_dir;
+                self.library_view
+                    .set_section(LibrarySidebarSection::Folder(dir.clone()));
+                self.config.write().current_dir = Some(dir);
+                self.save_config();
             }
             LibraryEvent::NavigateForward => {
                 self.library.navigate_forward_async();
+                let dir = self.library.get_state().current_dir;
+                self.library_view
+                    .set_section(LibrarySidebarSection::Folder(dir.clone()));
+                self.config.write().current_dir = Some(dir);
+                self.save_config();
             }
             LibraryEvent::NavigateUp => {
                 self.library.navigate_up_async();
+                let dir = self.library.get_state().current_dir;
+                self.library_view
+                    .set_section(LibrarySidebarSection::Folder(dir.clone()));
+                self.config.write().current_dir = Some(dir);
+                self.save_config();
             }
             LibraryEvent::Refresh => {
                 self.library.refresh_async();
@@ -1131,6 +1304,10 @@ impl FunsyncWindow {
                 self.switch_view(AppViewMode::Player);
             }
             LibraryEvent::RevealInFileManager(path) => {
+                if crate::library::sandbox_root().is_some() {
+                    self.show_toast("External file manager disabled in sandbox");
+                    return;
+                }
                 let target = path.parent().unwrap_or(&path);
                 let _ = std::process::Command::new("xdg-open").arg(target).spawn();
             }
@@ -1140,6 +1317,7 @@ impl FunsyncWindow {
     fn handle_inspector_event(self: &Rc<Self>, ev: InspectorEvent) {
         match ev {
             InspectorEvent::TogglePanic => self.handle_player_event(PlayerEvent::TogglePanic),
+            InspectorEvent::ToggleOrgasm => self.handle_player_event(PlayerEvent::ToggleOrgasm),
             InspectorEvent::ScanDevices => {
                 self.intiface.start_scanning();
                 self.show_toast("Scanning for Bluetooth / Intiface devices…");
@@ -1339,11 +1517,23 @@ impl FunsyncWindow {
                         this.library.set_show_hidden_async(new_cfg.show_hidden_files);
                         this.library
                             .set_central_scripts_dir(new_cfg.ai_scripts_dir.clone());
+                        this.intiface.apply_config(&new_cfg);
                         if let Some(ref p) = *this.embedded_player.borrow() {
                             p.apply_quality_preset(new_cfg.mpv_quality);
                             p.set_aspect_mode(new_cfg.aspect_ratio);
                         }
-                        *this.config.write() = new_cfg;
+                        // Patch only Preferences-owned fields so concurrent runtime state
+                        // (resume history, volume, current dir, calibration) is never clobbered.
+                        let eff_kb = {
+                            let mut cfg_guard = this.config.write();
+                            crate::ui::settings_view::apply_preferences_fields(
+                                &mut cfg_guard,
+                                &new_cfg,
+                            );
+                            cfg_guard.effective_keybindings()
+                        };
+                        *this.compiled_keys.borrow_mut() = CompiledKeybindings::compile(&eff_kb);
+                        this.release_haptic_mute();
                         this.save_config();
                         this.library_view.invalidate_content();
                     }
@@ -1360,6 +1550,15 @@ impl FunsyncWindow {
                         let def = AppConfig::default();
                         theme::apply_theme(&this.css_provider, def.theme_preset, def.ui_scale);
                         this.library.set_show_hidden_async(def.show_hidden_files);
+                        this.library
+                            .set_central_scripts_dir(def.ai_scripts_dir.clone());
+                        this.intiface.apply_config(&def);
+                        if let Some(ref p) = *this.embedded_player.borrow() {
+                            p.apply_quality_preset(def.mpv_quality);
+                            p.set_aspect_mode(def.aspect_ratio);
+                        }
+                        let eff_kb = def.effective_keybindings();
+                        *this.compiled_keys.borrow_mut() = CompiledKeybindings::compile(&eff_kb);
                         *this.config.write() = def;
                         this.save_config();
                         this.library_view.invalidate_content();
@@ -1374,7 +1573,7 @@ impl FunsyncWindow {
     }
 
     fn open_command_palette(self: &Rc<Self>) {
-        let eff = self.config.read().effective_keybindings();
+        let kb = self.compiled_keys.borrow();
         let mut actions = vec![
             PaletteAction {
                 id: "view:library".into(),
@@ -1394,7 +1593,7 @@ impl FunsyncWindow {
                 id: "app:open_file".into(),
                 title: "Open Video / Audio File…".into(),
                 subtitle: "Choose a file from disk".into(),
-                shortcut: eff.get("OpenFile").cloned(),
+                shortcut: Some(kb.display_for("OpenFile")).filter(|s| !s.is_empty()),
                 icon_name: "document-open-symbolic",
             },
             PaletteAction {
@@ -1443,8 +1642,15 @@ impl FunsyncWindow {
                 id: "haptic:panic".into(),
                 title: "Toggle Emergency Panic Stop".into(),
                 subtitle: "Immediately halt or resume all Intiface actuators".into(),
-                shortcut: eff.get("PanicStop").cloned(),
+                shortcut: Some(kb.display_for("PanicStop")).filter(|s| !s.is_empty()),
                 icon_name: "funsync-panic-symbolic",
+            },
+            PaletteAction {
+                id: "haptic:orgasm".into(),
+                title: "Toggle Orgasm Mode (Max Haptics)".into(),
+                subtitle: "Crank all enabled haptic actuators to 100%".into(),
+                shortcut: Some(kb.display_for("ToggleOrgasm")).filter(|s| !s.is_empty()),
+                icon_name: "funsync-haptic-symbolic",
             },
             PaletteAction {
                 id: "haptic:scan".into(),
@@ -1456,14 +1662,19 @@ impl FunsyncWindow {
         ];
 
         for &(act_id, act_label) in KEYBINDING_ACTIONS {
+            // Hold-only actions require a key-release event and should not latch from the palette.
+            if act_id == "MuteHaptics" {
+                continue;
+            }
             actions.push(PaletteAction {
                 id: format!("key:{act_id}"),
                 title: act_label.to_string(),
                 subtitle: "Execute hotkey action".into(),
-                shortcut: eff.get(act_id).cloned(),
+                shortcut: Some(kb.display_for(act_id)).filter(|s| !s.is_empty()),
                 icon_name: "media-playback-start-symbolic",
             });
         }
+        drop(kb);
 
         let lib_state = self.library.get_state();
         for item in lib_state
@@ -1518,6 +1729,7 @@ impl FunsyncWindow {
                     this.player_view.open_inspector_tab(RightDrawerTab::Picture);
                 }
                 "haptic:panic" => this.handle_player_event(PlayerEvent::TogglePanic),
+                "haptic:orgasm" => this.handle_player_event(PlayerEvent::ToggleOrgasm),
                 "haptic:scan" => {
                     this.intiface.start_scanning();
                     this.show_toast("Scanning for devices…");
@@ -1535,6 +1747,7 @@ impl FunsyncWindow {
             "PlayPause" => self.handle_player_event(PlayerEvent::TogglePause),
             "Fullscreen" => self.handle_player_event(PlayerEvent::ToggleFullscreen),
             "PanicStop" => self.handle_player_event(PlayerEvent::TogglePanic),
+            "ToggleOrgasm" => self.handle_player_event(PlayerEvent::ToggleOrgasm),
             "Mute" => self.handle_player_event(PlayerEvent::ToggleMute),
             "OpenFile" => self.open_media_file_dialog(),
             "CycleAspectRatio" => self.handle_player_event(PlayerEvent::CycleAspectRatio),
@@ -1547,12 +1760,22 @@ impl FunsyncWindow {
             "VolumeUp" => {
                 let v = (cur_vol + 5.0).clamp(0.0, 100.0);
                 self.handle_player_event(PlayerEvent::SetVolume(v));
-                self.player_view.show_hud(format!("Volume {v:.0}%"));
+                let msg = format!("Volume {v:.0}%");
+                if self.active_view.get() == AppViewMode::Library {
+                    self.show_toast(&msg);
+                } else {
+                    self.player_view.show_hud(msg);
+                }
             }
             "VolumeDown" => {
                 let v = (cur_vol - 5.0).clamp(0.0, 100.0);
                 self.handle_player_event(PlayerEvent::SetVolume(v));
-                self.player_view.show_hud(format!("Volume {v:.0}%"));
+                let msg = format!("Volume {v:.0}%");
+                if self.active_view.get() == AppViewMode::Library {
+                    self.show_toast(&msg);
+                } else {
+                    self.player_view.show_hud(msg);
+                }
             }
             "SyncOffsetMinus" => {
                 let next = {
@@ -1578,6 +1801,23 @@ impl FunsyncWindow {
             "Screenshot" => self.handle_player_event(PlayerEvent::TakeScreenshot),
             "NextTrack" => self.step_playlist(true),
             "PrevTrack" => self.step_playlist(false),
+            "SpeedDown" | "SpeedUp" => {
+                const STEPS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+                let cur = self
+                    .embedded_player
+                    .borrow()
+                    .as_ref()
+                    .map(|p| p.get_speed())
+                    .unwrap_or(1.0);
+                let next = if action == "SpeedUp" {
+                    STEPS.iter().copied().find(|s| *s > cur + 0.01)
+                } else {
+                    STEPS.iter().rev().copied().find(|s| *s < cur - 0.01)
+                };
+                if let Some(spd) = next {
+                    self.handle_player_event(PlayerEvent::SetSpeed(spd));
+                }
+            }
             "EditPath" => {
                 self.switch_view(AppViewMode::Library);
                 self.library_view.focus_path_bar();
@@ -1609,6 +1849,27 @@ impl FunsyncWindow {
         });
     }
 
+    fn activate_haptic_mute(&self, combo: KeyCombo) {
+        if self.active_mute_combo.get().is_some() {
+            return;
+        }
+        self.active_mute_combo.set(Some(combo));
+        self.sync_worker.set_haptic_muted(true);
+        if self.active_view.get() == AppViewMode::Player {
+            self.player_view.show_hud("Haptics Muted");
+        }
+    }
+
+    fn release_haptic_mute(&self) {
+        if self.active_mute_combo.take().is_none() {
+            return;
+        }
+        self.sync_worker.set_haptic_muted(false);
+        if self.active_view.get() == AppViewMode::Player && !self.sync_worker.is_panic() {
+            self.player_view.show_hud("Haptics Resumed");
+        }
+    }
+
     fn setup_keyboard_shortcuts(self: &Rc<Self>) {
         let ctrl = gtk4::EventControllerKey::new();
         ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -1632,27 +1893,38 @@ impl FunsyncWindow {
 
             // Global app shortcuts (always active)
             if has_ctrl && (keyval == gdk::Key::k || keyval == gdk::Key::K) {
+                this.release_haptic_mute();
                 this.open_command_palette();
                 return glib::Propagation::Stop;
             }
             if has_ctrl && keyval == gdk::Key::comma {
+                this.release_haptic_mute();
                 this.open_settings_dialog();
                 return glib::Propagation::Stop;
             }
             if has_ctrl && (keyval == gdk::Key::question || (has_shift && keyval == gdk::Key::slash))
             {
+                this.release_haptic_mute();
                 let cfg = this.config.read().clone();
                 present_shortcuts_window(this.window.upcast_ref(), &cfg);
                 return glib::Propagation::Stop;
             }
             if has_ctrl && (keyval == gdk::Key::f || keyval == gdk::Key::F) {
+                this.release_haptic_mute();
                 this.switch_view(AppViewMode::Library);
                 this.library_view.toggle_search();
                 return glib::Propagation::Stop;
             }
             if keyval == gdk::Key::F12 {
+                this.release_haptic_mute();
                 present_debug_console(this.window.upcast_ref());
                 return glib::Propagation::Stop;
+            }
+
+            // While a modal AdwDialog (Preferences, AI, Palette, Console…) is open, never hijack its keys.
+            if libadwaita::prelude::AdwApplicationWindowExt::visible_dialog(&this.window).is_some() {
+                this.release_haptic_mute();
+                return glib::Propagation::Proceed;
             }
 
             if keyval == gdk::Key::Escape && !has_shift {
@@ -1679,34 +1951,96 @@ impl FunsyncWindow {
                 return glib::Propagation::Proceed;
             }
 
-            let bindings = this.config.read().effective_keybindings();
-            for &(action_id, _) in KEYBINDING_ACTIONS {
-                if matches_action(&bindings, action_id, keyval, state) {
-                    // Library-safe subset vs Player shortcuts
-                    let allowed = match this.active_view.get() {
-                        AppViewMode::Library => matches!(
-                            action_id,
-                            "OpenFile"
-                                | "EditPath"
-                                | "PanicStop"
-                                | "Fullscreen"
-                                | "PlayPause"
-                                | "Mute"
-                                | "VolumeUp"
-                                | "VolumeDown"
-                                | "NextTrack"
-                                | "PrevTrack"
-                        ),
-                        AppViewMode::Player => true,
-                    };
-                    if allowed {
-                        this.execute_keybinding_action(action_id);
+            // Built-in Library directory navigation shortcuts (Alt+Left / Alt+Right / Alt+Up)
+            if this.active_view.get() == AppViewMode::Library
+                && state.contains(gdk::ModifierType::ALT_MASK)
+                && !has_ctrl
+                && !has_shift
+            {
+                match keyval {
+                    gdk::Key::Left => {
+                        this.handle_library_event(LibraryEvent::NavigateBack);
                         return glib::Propagation::Stop;
                     }
+                    gdk::Key::Right => {
+                        this.handle_library_event(LibraryEvent::NavigateForward);
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::Up => {
+                        this.handle_library_event(LibraryEvent::NavigateUp);
+                        return glib::Propagation::Stop;
+                    }
+                    _ => {}
+                }
+            }
+
+            let matched_action = {
+                let kb = this.compiled_keys.borrow();
+                KEYBINDING_ACTIONS
+                    .iter()
+                    .find_map(|&(action_id, _)| {
+                        kb.matches_action(action_id, keyval, state)
+                            .then_some(action_id)
+                    })
+            };
+            if let Some(action_id) = matched_action {
+                // Library-safe subset vs Player shortcuts
+                let allowed = match this.active_view.get() {
+                    AppViewMode::Library => matches!(
+                        action_id,
+                        "OpenFile"
+                            | "EditPath"
+                            | "PanicStop"
+                            | "ToggleOrgasm"
+                            | "MuteHaptics"
+                            | "Fullscreen"
+                            | "PlayPause"
+                            | "Mute"
+                            | "VolumeUp"
+                            | "VolumeDown"
+                            | "NextTrack"
+                            | "PrevTrack"
+                    ),
+                    AppViewMode::Player => true,
+                };
+                if allowed {
+                    if action_id == "MuteHaptics" {
+                        if let Some(combo) = this
+                            .compiled_keys
+                            .borrow()
+                            .matching_combo("MuteHaptics", keyval, state)
+                        {
+                            this.activate_haptic_mute(combo);
+                        }
+                    } else {
+                        this.execute_keybinding_action(action_id);
+                    }
+                    return glib::Propagation::Stop;
                 }
             }
 
             glib::Propagation::Proceed
+        });
+
+        let weak_rel = Rc::downgrade(self);
+        ctrl.connect_key_released(move |_, keyval, _, _| {
+            let Some(this) = weak_rel.upgrade() else {
+                return;
+            };
+            if let Some(combo) = this.active_mute_combo.get() {
+                if combo.is_released_by(keyval) {
+                    this.release_haptic_mute();
+                }
+            }
+        });
+
+        let weak_active = Rc::downgrade(self);
+        self.window.connect_is_active_notify(move |win| {
+            if !win.is_active() {
+                if let Some(this) = weak_active.upgrade() {
+                    this.release_haptic_mute();
+                }
+            }
         });
 
         self.window.add_controller(ctrl);
@@ -1738,11 +2072,27 @@ impl FunsyncWindow {
                     return false;
                 };
                 if let Ok(file_list) = val.get::<gdk::FileList>() {
-                    if let Some(first) = file_list.files().into_iter().next() {
-                        if let Some(path) = first.path() {
-                            this.open_external_path(&path);
-                            return true;
+                    let paths: Vec<PathBuf> =
+                        file_list.files().into_iter().filter_map(|f| f.path()).collect();
+                    if let Some((first, rest)) = paths.split_first() {
+                        this.open_external_path(first);
+                        if !rest.is_empty() {
+                            let extra: Vec<MediaItem> = rest
+                                .iter()
+                                .filter(|p| p.is_file() && is_media_file(p))
+                                .filter_map(|p| {
+                                    this.library
+                                        .resolve_media_item_cached(p)
+                                        .or_else(|| MediaItem::from_video_path(p))
+                                })
+                                .collect();
+                            if !extra.is_empty() {
+                                let n = extra.len();
+                                this.playlist.borrow_mut().extend(extra);
+                                this.show_toast(&format!("Queued {n} more dropped file(s)"));
+                            }
                         }
+                        return true;
                     }
                 } else if let Ok(file) = val.get::<gio::File>() {
                     if let Some(path) = file.path() {
@@ -1763,6 +2113,7 @@ impl FunsyncWindow {
             if let Some(this) = weak.upgrade() {
                 this.save_current_resume_position();
                 this.save_config();
+                this.config_saver.flush_blocking();
             }
             glib::Propagation::Proceed
         });
@@ -1857,8 +2208,17 @@ impl FunsyncWindow {
         // 4. Refresh active view widgets
         let cfg = self.config.read().clone();
         let metrics = self.sync_worker.get_metrics();
-        let intiface_state = self.intiface.get_state();
+        let intiface_rev = self.intiface.state_revision();
+        {
+            let mut cached = self.cached_intiface.borrow_mut();
+            if cached.0 != intiface_rev {
+                *cached = (intiface_rev, self.intiface.get_state());
+            }
+        }
+        let intiface_state = self.cached_intiface.borrow().1.clone();
         let is_panic = self.sync_worker.is_panic();
+        let is_haptic_muted = self.sync_worker.is_haptic_muted();
+        let is_orgasm_mode = self.sync_worker.is_orgasm_mode();
 
         match self.active_view.get() {
             AppViewMode::Library => {
@@ -1882,6 +2242,8 @@ impl FunsyncWindow {
                     &intiface_state,
                     &metrics,
                     is_panic,
+                    is_haptic_muted,
+                    is_orgasm_mode,
                     self.window.is_fullscreen(),
                 );
 
@@ -1892,6 +2254,7 @@ impl FunsyncWindow {
                         &intiface_state,
                         &metrics,
                         is_panic,
+                        is_orgasm_mode,
                         &queue,
                         self.current_playlist_idx.get(),
                     );

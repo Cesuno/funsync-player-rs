@@ -1,10 +1,13 @@
 use crate::config::ThemePreset;
-use crate::thumbnails::{DecodedImage, NormalizedRect, ThumbnailManager};
+use crate::thumbnails::{
+    quantize_timeline_bucket_ms, DecodedImage, NormalizedRect, ThumbnailManager,
+    TIMELINE_SHEET_TILES,
+};
 use crate::ui::theme::{cropped_texture_from_decoded_image, texture_from_decoded_image, CinemaPalette};
 use gtk4::cairo;
 use gtk4::gdk;
 use gtk4::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -26,6 +29,9 @@ struct TimelineRenderData {
     duration_secs: f64,
     pos_secs: f64,
     scrub_pos_secs: Option<f64>,
+    scrub_hold: Option<(f64, Instant)>,
+    last_drawn_play_x: f64,
+    last_hover_drawn_x: Option<f64>,
     heatmap: Arc<Vec<f32>>,
     curve_points: Arc<Vec<f32>>,
     current_video_path: Option<PathBuf>,
@@ -34,7 +40,11 @@ struct TimelineRenderData {
     is_dragging: bool,
     pointer_inside: bool,
     drag_start_x: f64,
+    scrub_emitted: bool,
+    last_scrub_emit_x: f64,
     last_preview_key: Option<(usize, usize, usize)>,
+    last_preview_lookup: Option<(u64, usize)>,
+    last_preview_time_sec: Option<u64>,
     last_preview_time_text: String,
     last_popover_px: Option<i32>,
 }
@@ -45,6 +55,9 @@ impl Default for TimelineRenderData {
             duration_secs: 0.0,
             pos_secs: 0.0,
             scrub_pos_secs: None,
+            scrub_hold: None,
+            last_drawn_play_x: -1.0,
+            last_hover_drawn_x: None,
             heatmap: Arc::new(Vec::new()),
             curve_points: Arc::new(Vec::new()),
             current_video_path: None,
@@ -53,7 +66,11 @@ impl Default for TimelineRenderData {
             is_dragging: false,
             pointer_inside: false,
             drag_start_x: 0.0,
+            scrub_emitted: false,
+            last_scrub_emit_x: -1.0,
             last_preview_key: None,
+            last_preview_lookup: None,
+            last_preview_time_sec: None,
             last_preview_time_text: String::new(),
             last_popover_px: None,
         }
@@ -111,11 +128,15 @@ impl PreviewTileCache {
 
 type ActionCallback = Rc<RefCell<Option<Rc<dyn Fn(TimelineAction)>>>>;
 
+const PREVIEW_THUMB_W: i32 = 168;
+const PREVIEW_THUMB_H: i32 = 94;
+
 /// Interactive Cairo-rendered timeline combining funscript spline, velocity heatmap, and hover
 /// storyboard thumbnail popover.
 pub struct TimelineWidget {
     drawing_area: gtk4::DrawingArea,
     popover: gtk4::Popover,
+    preview_frame: gtk4::Overlay,
     preview_picture: gtk4::Picture,
     preview_time_label: gtk4::Label,
     state: Rc<RefCell<TimelineRenderData>>,
@@ -123,7 +144,9 @@ pub struct TimelineWidget {
     tile_cache: RefCell<PreviewTileCache>,
     on_action: ActionCallback,
     seek_debounce_timer: Rc<RefCell<Option<gtk4::glib::SourceId>>>,
+    scrub_start_timer: Rc<RefCell<Option<gtk4::glib::SourceId>>>,
     last_motion_at: Rc<RefCell<Option<Instant>>>,
+    last_hover_emit_at: Rc<Cell<Option<Instant>>>,
 }
 
 impl TimelineWidget {
@@ -131,18 +154,41 @@ impl TimelineWidget {
         let drawing_area = gtk4::DrawingArea::builder()
             .hexpand(true)
             .height_request(38)
+            .focusable(true)
+            .focus_on_click(false)
+            .accessible_role(gtk4::AccessibleRole::Slider)
             .build();
         drawing_area.set_cursor_from_name(Some("pointer"));
 
-        let preview_picture = gtk4::Picture::builder()
-            .width_request(168)
-            .height_request(94)
-            .content_fit(gtk4::ContentFit::Contain)
-            .can_shrink(true)
+        // Fixed-size preview frame with an unmeasured Picture overlay so swapping between
+        // 192x108 storyboard tiles and 320xH exact frames never resizes the hover popover.
+        let preview_frame = gtk4::Overlay::builder()
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::Center)
             .visible(false)
             .build();
-        preview_picture.add_css_class("thumb-frame");
-        preview_picture.set_overflow(gtk4::Overflow::Hidden);
+        preview_frame.add_css_class("thumb-frame");
+        preview_frame.set_overflow(gtk4::Overflow::Hidden);
+
+        let preview_spacer = gtk4::Box::builder()
+            .width_request(PREVIEW_THUMB_W)
+            .height_request(PREVIEW_THUMB_H)
+            .hexpand(false)
+            .vexpand(false)
+            .build();
+
+        let preview_picture = gtk4::Picture::builder()
+            .halign(gtk4::Align::Fill)
+            .valign(gtk4::Align::Fill)
+            .content_fit(gtk4::ContentFit::Contain)
+            .can_shrink(true)
+            .can_target(false)
+            .build();
+
+        preview_frame.set_child(Some(&preview_spacer));
+        preview_frame.add_overlay(&preview_picture);
+        preview_frame.set_measure_overlay(&preview_picture, false);
+        preview_frame.set_clip_overlay(&preview_picture, true);
 
         let preview_time_label = gtk4::Label::builder()
             .label("0:00")
@@ -155,7 +201,7 @@ impl TimelineWidget {
             .orientation(gtk4::Orientation::Vertical)
             .spacing(4)
             .build();
-        popover_box.append(&preview_picture);
+        popover_box.append(&preview_frame);
         popover_box.append(&preview_time_label);
 
         let popover = gtk4::Popover::builder()
@@ -175,6 +221,7 @@ impl TimelineWidget {
         let widget = Rc::new(Self {
             drawing_area,
             popover,
+            preview_frame,
             preview_picture,
             preview_time_label,
             state,
@@ -182,12 +229,31 @@ impl TimelineWidget {
             tile_cache: RefCell::new(PreviewTileCache::default()),
             on_action,
             seek_debounce_timer: Rc::new(RefCell::new(None)),
+            scrub_start_timer: Rc::new(RefCell::new(None)),
             last_motion_at: Rc::new(RefCell::new(None)),
+            last_hover_emit_at: Rc::new(Cell::new(None)),
         });
 
         widget.setup_draw();
         widget.setup_gestures(thumbnails);
+        widget.setup_cleanup();
         widget
+    }
+
+    fn setup_cleanup(&self) {
+        let timer = self.seek_debounce_timer.clone();
+        let scrub_timer = self.scrub_start_timer.clone();
+        let popover = self.popover.clone();
+        self.drawing_area.connect_destroy(move |_| {
+            if let Some(id) = timer.borrow_mut().take() {
+                id.remove();
+            }
+            if let Some(id) = scrub_timer.borrow_mut().take() {
+                id.remove();
+            }
+            popover.popdown();
+            popover.unparent();
+        });
     }
 
     pub fn widget(&self) -> &gtk4::DrawingArea {
@@ -205,7 +271,28 @@ impl TimelineWidget {
         self.state.borrow().is_dragging
     }
 
-    /// Updates timeline state and triggers a Cairo redraw only when visible values changed.
+    pub fn is_popover_visible(&self) -> bool {
+        self.popover.is_visible()
+    }
+
+    pub fn preview_time_text(&self) -> String {
+        self.preview_time_label.text().to_string()
+    }
+
+    pub fn preview_frame(&self) -> &gtk4::Overlay {
+        &self.preview_frame
+    }
+
+    pub fn position_secs(&self) -> f64 {
+        self.state.borrow().pos_secs
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.state.borrow().duration_secs
+    }
+
+    /// Updates timeline state and triggers a Cairo redraw only when visible pixel movement or
+    /// metadata changes occur.
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &self,
@@ -216,11 +303,20 @@ impl TimelineWidget {
         video_path: Option<&PathBuf>,
         preset: ThemePreset,
     ) {
+        let width = self.drawing_area.width().max(1) as f64;
         let mut clear_tiles = false;
         let should_redraw = {
             let mut st = self.state.borrow_mut();
-            let pos_changed = (st.pos_secs - pos_secs).abs() > 0.008;
-            let dur_changed = (st.duration_secs - duration_secs).abs() > 0.01;
+            let effective_pos = resolve_effective_position(&mut st.scrub_hold, pos_secs.max(0.0));
+            let safe_dur = duration_secs.max(0.0);
+            let new_play_x = if safe_dur > 0.0 {
+                (effective_pos / safe_dur).clamp(0.0, 1.0) * width
+            } else {
+                0.0
+            };
+            let pos_px_moved =
+                st.last_drawn_play_x < 0.0 || (new_play_x - st.last_drawn_play_x).abs() >= 0.5;
+            let dur_changed = (st.duration_secs - safe_dur).abs() > 0.01;
             let heat_changed = !Arc::ptr_eq(&st.heatmap, heatmap);
             let curve_changed = !Arc::ptr_eq(&st.curve_points, curve_points);
             let path_changed = st.current_video_path.as_ref() != video_path;
@@ -229,9 +325,9 @@ impl TimelineWidget {
             let non_pos_changed =
                 dur_changed || heat_changed || curve_changed || path_changed || preset_changed;
 
-            if pos_changed || non_pos_changed {
-                st.pos_secs = pos_secs.max(0.0);
-                st.duration_secs = duration_secs.max(0.0);
+            if (effective_pos - st.pos_secs).abs() > 0.001 || non_pos_changed {
+                st.pos_secs = effective_pos;
+                st.duration_secs = safe_dur;
                 if heat_changed {
                     st.heatmap = Arc::clone(heatmap);
                 }
@@ -240,15 +336,26 @@ impl TimelineWidget {
                 }
                 if path_changed {
                     st.current_video_path = video_path.cloned();
+                    st.scrub_hold = None;
+                    st.last_drawn_play_x = -1.0;
+                    st.last_hover_drawn_x = None;
                     st.last_preview_key = None;
+                    st.last_preview_lookup = None;
+                    st.last_preview_time_sec = None;
                     st.last_preview_time_text.clear();
                     st.last_popover_px = None;
                     clear_tiles = true;
+                } else if dur_changed {
+                    st.last_preview_lookup = None;
                 }
                 st.preset = preset;
             }
             // While actively dragging, playhead follows `scrub_pos_secs`, so ignore `pos_secs`-only ticks.
-            non_pos_changed || (!st.is_dragging && pos_changed)
+            let redraw = non_pos_changed || (!st.is_dragging && pos_px_moved);
+            if redraw {
+                st.last_drawn_play_x = new_play_x;
+            }
+            redraw
         };
 
         if clear_tiles {
@@ -268,6 +375,7 @@ impl TimelineWidget {
 
     /// Refreshes the currently visible hover preview popover when a background seek finishes.
     pub fn refresh_hover_preview(&self, thumbnails: &ThumbnailManager) {
+        self.state.borrow_mut().last_preview_lookup = None;
         self.refresh_hover_preview_inner(thumbnails, false);
     }
 
@@ -281,6 +389,13 @@ impl TimelineWidget {
 
     fn cancel_seek_debounce(&self) {
         let old = self.seek_debounce_timer.borrow_mut().take();
+        if let Some(old) = old {
+            old.remove();
+        }
+    }
+
+    fn cancel_scrub_start_timer(&self) {
+        let old = self.scrub_start_timer.borrow_mut().take();
         if let Some(old) = old {
             old.remove();
         }
@@ -306,8 +421,18 @@ impl TimelineWidget {
         }
 
         let target_secs = frac * dur;
-        let formatted_time = format_time(target_secs);
-        {
+        let target_sec_floor = target_secs.max(0.0).floor() as u64;
+        let need_time_update = {
+            let mut st = self.state.borrow_mut();
+            if st.last_preview_time_sec != Some(target_sec_floor) {
+                st.last_preview_time_sec = Some(target_sec_floor);
+                true
+            } else {
+                false
+            }
+        };
+        if need_time_update {
+            let formatted_time = format_time(target_secs);
             let mut st = self.state.borrow_mut();
             if st.last_preview_time_text != formatted_time {
                 st.last_preview_time_text = formatted_time.clone();
@@ -316,11 +441,28 @@ impl TimelineWidget {
             }
         }
 
-        if let Some(ref path) = path_opt {
-            if let Some((img, uv)) =
-                thumbnails.get_timeline_preview_uv_opts(path, target_secs, dur, queue_exact_seek)
-            {
-                let key = preview_cache_key(&img, uv);
+        let bucket_ms = quantize_timeline_bucket_ms(target_secs, dur);
+        let pct = (target_secs / dur).clamp(0.0, 0.9999);
+        let tile_idx =
+            ((pct * TIMELINE_SHEET_TILES as f64).floor() as usize).min(TIMELINE_SHEET_TILES - 1);
+        let lookup_sig = (bucket_ms, tile_idx);
+        let skip_lookup = !queue_exact_seek && {
+            let st = self.state.borrow();
+            st.last_preview_lookup == Some(lookup_sig)
+        };
+
+        if !skip_lookup {
+            self.state.borrow_mut().last_preview_lookup = Some(lookup_sig);
+            let preview_tex = path_opt.as_ref().and_then(|path| {
+                thumbnails
+                    .get_timeline_preview_uv_opts(path, target_secs, dur, queue_exact_seek)
+                    .map(|(img, uv)| {
+                        let key = preview_cache_key(&img, uv);
+                        (img, uv, key)
+                    })
+            });
+
+            if let Some((img, uv, key)) = preview_tex {
                 let key_changed = {
                     let mut st = self.state.borrow_mut();
                     if st.last_preview_key != Some(key) {
@@ -334,22 +476,28 @@ impl TimelineWidget {
                     let tex = self.tile_cache.borrow_mut().get_or_insert(&img, uv, key.1, key.2);
                     self.preview_picture.set_paintable(Some(&tex));
                 }
-                self.preview_picture.set_visible(true);
+                if !self.preview_frame.is_visible() {
+                    self.preview_frame.set_visible(true);
+                }
             } else {
                 self.state.borrow_mut().last_preview_key = None;
-                self.preview_picture.set_visible(false);
+                if self.preview_frame.is_visible() {
+                    self.preview_frame.set_visible(false);
+                }
+                if self.preview_picture.paintable().is_some() {
+                    self.preview_picture.set_paintable(None::<&gdk::Texture>);
+                }
             }
-        } else {
-            self.state.borrow_mut().last_preview_key = None;
-            self.preview_picture.set_visible(false);
         }
 
-        let px = (x.round() as i32).clamp(4, self.drawing_area.width().max(8) - 4);
+        let max_px = self.drawing_area.width().max(8) - 4;
+        let px = (x.round() as i32).clamp(4, max_px);
         let needs_reposition = {
             let mut st = self.state.borrow_mut();
-            let moved_enough = st
-                .last_popover_px
-                .is_none_or(|prev| (prev - px).abs() >= 2);
+            let at_edge = px <= 8 || px >= max_px - 4;
+            let moved_enough = st.last_popover_px.is_none_or(|prev| {
+                (prev - px).abs() >= 6 || (at_edge && prev != px)
+            });
             if moved_enough || !self.popover.is_visible() {
                 st.last_popover_px = Some(px);
                 true
@@ -364,7 +512,19 @@ impl TimelineWidget {
         if !self.popover.is_visible() {
             self.popover.popup();
         }
-        self.drawing_area.queue_draw();
+        let hover_moved = {
+            let mut st = self.state.borrow_mut();
+            let moved = st
+                .last_hover_drawn_x
+                .is_none_or(|prev| (prev - x).abs() >= 0.5);
+            if moved {
+                st.last_hover_drawn_x = Some(x);
+            }
+            moved
+        };
+        if hover_moved {
+            self.drawing_area.queue_draw();
+        }
     }
 
     fn update_hover_preview_debounced(
@@ -402,13 +562,24 @@ impl TimelineWidget {
         *self.seek_debounce_timer.borrow_mut() = Some(id);
     }
 
-    fn finish_drag_visuals(&self) {
+    fn finish_drag_visuals(&self, committed_target: Option<f64>) {
+        self.cancel_scrub_start_timer();
         let mut st = self.state.borrow_mut();
         st.is_dragging = false;
+        st.scrub_emitted = false;
+        st.last_scrub_emit_x = -1.0;
         st.scrub_pos_secs = None;
+        if let Some(target) = committed_target {
+            st.pos_secs = target;
+            st.scrub_hold = Some((target, Instant::now()));
+            st.last_drawn_play_x = -1.0;
+        } else {
+            st.scrub_hold = None;
+        }
         let inside = st.pointer_inside;
         if !inside {
             st.hover_frac = None;
+            st.last_hover_drawn_x = None;
         }
         drop(st);
 
@@ -430,6 +601,7 @@ impl TimelineWidget {
             if let Some(this) = weak.upgrade() {
                 gesture.set_state(gtk4::EventSequenceState::Claimed);
                 this.cancel_seek_debounce();
+                this.cancel_scrub_start_timer();
 
                 let width = this.drawing_area.width().max(1) as f64;
                 let clamped_x = start_x.clamp(0.0, width);
@@ -437,6 +609,8 @@ impl TimelineWidget {
                     let mut st = this.state.borrow_mut();
                     st.is_dragging = true;
                     st.drag_start_x = start_x;
+                    st.scrub_emitted = false;
+                    st.last_scrub_emit_x = clamped_x;
                     let t = safe_scrub_target(clamped_x, width, st.duration_secs);
                     st.scrub_pos_secs = Some(t);
                     st.hover_frac = Some((clamped_x / width).clamp(0.0, 1.0));
@@ -445,8 +619,31 @@ impl TimelineWidget {
 
                 this.drawing_area.set_cursor_from_name(Some("grabbing"));
                 this.update_hover_preview_display(clamped_x, &thumbs_begin, false);
-                this.emit(TimelineAction::ScrubStarted(target));
                 this.drawing_area.queue_draw();
+
+                // Defer ScrubStarted briefly so a quick click performs a single direct seek
+                // without pausing/unpausing playback or firing a duplicate keyframe seek.
+                let weak_timer = Rc::downgrade(&this);
+                let timer_ref = this.scrub_start_timer.clone();
+                let id = gtk4::glib::timeout_add_local(Duration::from_millis(80), move || {
+                    *timer_ref.borrow_mut() = None;
+                    if let Some(this2) = weak_timer.upgrade() {
+                        let start_target = {
+                            let mut st = this2.state.borrow_mut();
+                            if st.is_dragging && !st.scrub_emitted {
+                                st.scrub_emitted = true;
+                                Some(st.scrub_pos_secs.unwrap_or(target))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(t) = start_target {
+                            this2.emit(TimelineAction::ScrubStarted(t));
+                        }
+                    }
+                    gtk4::glib::ControlFlow::Break
+                });
+                *this.scrub_start_timer.borrow_mut() = Some(id);
             }
         });
 
@@ -456,31 +653,69 @@ impl TimelineWidget {
             if let Some(this) = weak.upgrade() {
                 this.cancel_seek_debounce();
                 let width = this.drawing_area.width().max(1) as f64;
-                let (cur_x, target) = {
+                enum DragStep {
+                    Ignore,
+                    Start(f64, f64),
+                    Move(f64, f64),
+                }
+                let step = {
                     let mut st = this.state.borrow_mut();
                     let cx = (st.drag_start_x + offset_x).clamp(0.0, width);
-                    let t = safe_scrub_target(cx, width, st.duration_secs);
-                    st.scrub_pos_secs = Some(t);
-                    st.hover_frac = Some((cx / width).clamp(0.0, 1.0));
-                    (cx, t)
+                    if !st.scrub_emitted {
+                        if offset_x.abs() < 3.0 {
+                            DragStep::Ignore
+                        } else {
+                            st.scrub_emitted = true;
+                            st.last_scrub_emit_x = cx;
+                            let t = safe_scrub_target(cx, width, st.duration_secs);
+                            st.scrub_pos_secs = Some(t);
+                            st.hover_frac = Some((cx / width).clamp(0.0, 1.0));
+                            DragStep::Start(cx, t)
+                        }
+                    } else if (cx - st.last_scrub_emit_x).abs() < 0.75
+                        && cx > 0.5
+                        && cx < width - 0.5
+                    {
+                        DragStep::Ignore
+                    } else {
+                        st.last_scrub_emit_x = cx;
+                        let t = safe_scrub_target(cx, width, st.duration_secs);
+                        st.scrub_pos_secs = Some(t);
+                        st.hover_frac = Some((cx / width).clamp(0.0, 1.0));
+                        DragStep::Move(cx, t)
+                    }
                 };
 
-                this.update_hover_preview_display(cur_x, &thumbs_update, false);
-                this.emit(TimelineAction::ScrubMoved(target));
-                this.drawing_area.queue_draw();
+                match step {
+                    DragStep::Ignore => {}
+                    DragStep::Start(cx, t) => {
+                        this.cancel_scrub_start_timer();
+                        this.update_hover_preview_display(cx, &thumbs_update, false);
+                        this.emit(TimelineAction::ScrubStarted(t));
+                    }
+                    DragStep::Move(cx, t) => {
+                        this.update_hover_preview_display(cx, &thumbs_update, false);
+                        this.emit(TimelineAction::ScrubMoved(t));
+                    }
+                }
             }
         });
 
         let weak = Rc::downgrade(self);
         drag.connect_drag_end(move |_, offset_x, _| {
             if let Some(this) = weak.upgrade() {
+                this.cancel_scrub_start_timer();
                 let width = this.drawing_area.width().max(1) as f64;
                 let final_target = {
                     let st = this.state.borrow();
-                    let end_x = (st.drag_start_x + offset_x).clamp(0.0, width);
+                    let end_x = if st.scrub_emitted {
+                        (st.drag_start_x + offset_x).clamp(0.0, width)
+                    } else {
+                        st.drag_start_x.clamp(0.0, width)
+                    };
                     safe_scrub_target(end_x, width, st.duration_secs)
                 };
-                this.finish_drag_visuals();
+                this.finish_drag_visuals(Some(final_target));
                 this.emit(TimelineAction::ScrubEnded(final_target));
             }
         });
@@ -488,14 +723,60 @@ impl TimelineWidget {
         let weak = Rc::downgrade(self);
         drag.connect_cancel(move |_, _| {
             if let Some(this) = weak.upgrade() {
-                if this.state.borrow().is_dragging {
-                    this.finish_drag_visuals();
-                    this.emit(TimelineAction::ScrubCancelled);
+                this.cancel_scrub_start_timer();
+                let emitted = {
+                    let st = this.state.borrow();
+                    if st.is_dragging {
+                        Some(st.scrub_emitted)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(was_emitted) = emitted {
+                    this.finish_drag_visuals(None);
+                    if was_emitted {
+                        this.emit(TimelineAction::ScrubCancelled);
+                    }
                 }
             }
         });
 
         self.drawing_area.add_controller(drag);
+
+        // Accessible keyboard slider stepping when timeline is focused
+        let key_ctrl = gtk4::EventControllerKey::new();
+        let weak = Rc::downgrade(self);
+        key_ctrl.connect_key_pressed(move |_, keyval, _, state| {
+            let Some(this) = weak.upgrade() else {
+                return gtk4::glib::Propagation::Proceed;
+            };
+            let (pos, dur) = {
+                let st = this.state.borrow();
+                (st.scrub_pos_secs.unwrap_or(st.pos_secs), st.duration_secs)
+            };
+            if dur <= 0.0 {
+                return gtk4::glib::Propagation::Proceed;
+            }
+            let max_target = if dur > 0.3 { (dur - 0.1).max(0.0) } else { dur };
+            let fine = if state.contains(gdk::ModifierType::SHIFT_MASK) {
+                30.0
+            } else {
+                5.0
+            };
+            let target = match keyval {
+                gdk::Key::Left | gdk::Key::KP_Left => (pos - fine).clamp(0.0, max_target),
+                gdk::Key::Right | gdk::Key::KP_Right => (pos + fine).clamp(0.0, max_target),
+                gdk::Key::Page_Up => (pos + 30.0).clamp(0.0, max_target),
+                gdk::Key::Page_Down => (pos - 30.0).clamp(0.0, max_target),
+                gdk::Key::Home => 0.0,
+                gdk::Key::End => max_target,
+                _ => return gtk4::glib::Propagation::Proceed,
+            };
+            this.finish_drag_visuals(Some(target));
+            this.emit(TimelineAction::ScrubEnded(target));
+            gtk4::glib::Propagation::Stop
+        });
+        self.drawing_area.add_controller(key_ctrl);
 
         // Hover storyboard scrubbing
         let motion = gtk4::EventControllerMotion::new();
@@ -517,7 +798,15 @@ impl TimelineWidget {
                     st.is_dragging
                 };
                 if !dragging {
-                    this.emit(TimelineAction::PointerHovering);
+                    let now = Instant::now();
+                    let should_emit_hover = this
+                        .last_hover_emit_at
+                        .get()
+                        .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(150));
+                    if should_emit_hover {
+                        this.last_hover_emit_at.set(Some(now));
+                        this.emit(TimelineAction::PointerHovering);
+                    }
                     this.update_hover_preview_debounced(x, &thumbs_motion);
                 }
             }
@@ -531,6 +820,7 @@ impl TimelineWidget {
                     st.pointer_inside = false;
                     if !st.is_dragging {
                         st.hover_frac = None;
+                        st.last_hover_drawn_x = None;
                     }
                     st.is_dragging
                 };
@@ -750,6 +1040,19 @@ fn ensure_static_cache<'a>(
     cache.as_ref().map(|c| &c.surface)
 }
 
+fn resolve_effective_position(scrub_hold: &mut Option<(f64, Instant)>, pos_secs: f64) -> f64 {
+    if let Some((held_target, started_at)) = *scrub_hold {
+        if (pos_secs - held_target).abs() < 0.75 || started_at.elapsed() >= Duration::from_millis(350) {
+            *scrub_hold = None;
+            pos_secs
+        } else {
+            held_target
+        }
+    } else {
+        pos_secs
+    }
+}
+
 fn draw_timeline_cairo(
     cr: &cairo::Context,
     w: f64,
@@ -777,17 +1080,19 @@ fn draw_timeline_cairo(
         3.5
     };
 
-    if let Some(surface) = ensure_static_cache(static_cache, w, h, scale, st, palette) {
-        let _ = cr.set_source_surface(surface, 0.0, 0.0);
-        let _ = cr.paint();
-    } else {
-        render_static_layers(
-            cr,
-            &geom,
-            &st.heatmap,
-            &st.curve_points,
-            palette,
-        );
+    if !st.heatmap.is_empty() || st.curve_points.len() >= 2 {
+        if let Some(surface) = ensure_static_cache(static_cache, w, h, scale, st, palette) {
+            let _ = cr.set_source_surface(surface, 0.0, 0.0);
+            let _ = cr.paint();
+        } else {
+            render_static_layers(
+                cr,
+                &geom,
+                &st.heatmap,
+                &st.curve_points,
+                palette,
+            );
+        }
     }
 
     // 3. Base trough + played progress track
@@ -950,5 +1255,21 @@ mod tests {
             assert!((0.0..=1.0).contains(&g));
             assert!((0.0..=1.0).contains(&b));
         }
+    }
+
+    #[test]
+    fn test_scrub_hold_prevents_stale_snapback_then_releases() {
+        let mut hold = Some((45.0, Instant::now()));
+        // Stale MPV position still at old timestamp -> holds 45.0
+        assert_eq!(resolve_effective_position(&mut hold, 12.0), 45.0);
+        assert!(hold.is_some());
+        // MPV caught up within 0.75s -> releases hold
+        assert_eq!(resolve_effective_position(&mut hold, 45.2), 45.2);
+        assert!(hold.is_none());
+
+        // Timeout fallback releases stale hold
+        let mut expired = Some((45.0, Instant::now() - Duration::from_millis(400)));
+        assert_eq!(resolve_effective_position(&mut expired, 12.0), 12.0);
+        assert!(expired.is_none());
     }
 }

@@ -54,15 +54,17 @@ pub enum PlayerEvent {
     OpenCommandPalette,
     OpenSettings,
     TogglePanic,
+    ToggleOrgasm,
 }
 
 type PlayerCallback = Rc<RefCell<Option<Box<dyn Fn(PlayerEvent)>>>>;
-type TracksSignature = (Vec<(i64, String, bool)>, f64, f64, AspectRatioMode);
 
 /// Minimal Floating OSD + Full-Bleed Cinema Stage + Slide-Over Inspector (`AdwOverlaySplitView`).
 pub struct PlayerView {
     split_view: adw::OverlaySplitView,
+    stage_overlay: gtk4::Overlay,
     gl_area: gtk4::GLArea,
+    gl_error_banner: adw::Banner,
     buffering_spinner: adw::Spinner,
     hud_revealer: gtk4::Revealer,
     hud_label: gtk4::Label,
@@ -73,7 +75,10 @@ pub struct PlayerView {
     title_label: gtk4::Label,
     script_pill: gtk4::Box,
     intiface_dot: gtk4::Label,
+    orgasm_btn: gtk4::ToggleButton,
     panic_chip_btn: gtk4::Button,
+    orgasm_chip_btn: gtk4::Button,
+    haptic_mute_chip: gtk4::Box,
 
     // Bottom Auto-Hiding OSD Capsule
     bottom_revealer: gtk4::Revealer,
@@ -85,6 +90,7 @@ pub struct PlayerView {
     volume_scale: gtk4::Scale,
     speed_btn: gtk4::MenuButton,
     tracks_btn: gtk4::MenuButton,
+    tracks_popover: RefCell<Option<gtk4::Popover>>,
     fullscreen_btn: gtk4::Button,
 
     // Inside Playback & Tracks Popover
@@ -103,16 +109,19 @@ pub struct PlayerView {
 
     current_pos_secs: Cell<f64>,
     current_dur_secs: Cell<f64>,
-    last_tracks_sig: RefCell<TracksSignature>,
+    last_tracks_rev: Cell<Option<u64>>,
+    last_delays: Cell<(f64, f64)>,
     last_cursor_hidden: Cell<bool>,
     last_title: RefCell<String>,
     last_script_sig: RefCell<(bool, Option<String>)>,
     last_panic: Cell<Option<bool>>,
+    last_orgasm: Cell<Option<bool>>,
+    last_haptic_muted: Cell<Option<bool>>,
     last_intiface_sig: Cell<Option<(bool, usize)>>,
     last_paused: Cell<Option<bool>>,
-    last_time_text: RefCell<String>,
+    last_time_secs: Cell<Option<(u64, u64)>>,
     last_mute_icon: Cell<&'static str>,
-    last_speed_text: RefCell<String>,
+    last_speed_q: Cell<Option<i64>>,
     last_fullscreen: Cell<Option<bool>>,
     last_repeat_text: Cell<&'static str>,
     last_buffering: Cell<Option<bool>>,
@@ -148,16 +157,28 @@ impl PlayerView {
             *cell.borrow_mut() = Some(gl_area.downgrade());
         });
 
+        let gl_error_banner = adw::Banner::builder()
+            .title("OpenGL video output error")
+            .button_label("Diagnostics")
+            .revealed(false)
+            .build();
+        let banner_weak = gl_error_banner.downgrade();
+
         {
             let emp = embedded_player.clone();
             let sz = fbo_size.clone();
             let resized = has_resized.clone();
+            let bw = banner_weak.clone();
             gl_area.connect_realize(move |area| {
                 area.make_current();
                 if let Some(err) = area.error() {
                     let msg = format!("GtkGLArea realize error: {err}");
                     eprintln!("{msg}");
-                    log(LogSubsystem::Mpv, LogLevel::Error, msg);
+                    log(LogSubsystem::Mpv, LogLevel::Error, msg.clone());
+                    if let Some(b) = bw.upgrade() {
+                        b.set_title(&msg);
+                        b.set_revealed(true);
+                    }
                     return;
                 }
                 if !resized.get() && area.width() > 0 && area.height() > 0 {
@@ -172,8 +193,15 @@ impl PlayerView {
                     if let Err(e) = player.init_gl() {
                         let msg = format!("Failed to initialize libmpv OpenGL context: {e}");
                         eprintln!("{msg}");
-                        log(LogSubsystem::Mpv, LogLevel::Error, msg);
+                        log(LogSubsystem::Mpv, LogLevel::Error, msg.clone());
+                        if let Some(b) = bw.upgrade() {
+                            b.set_title(&msg);
+                            b.set_revealed(true);
+                        }
                         return;
+                    }
+                    if let Some(b) = bw.upgrade() {
+                        b.set_revealed(false);
                     }
                     let queued = Arc::new(AtomicBool::new(false));
                     player.set_wakeup_callback(move || {
@@ -210,6 +238,7 @@ impl PlayerView {
             let sz = fbo_size.clone();
             let resized = has_resized.clone();
             let logged_render_err = Cell::new(false);
+            let bw = banner_weak;
             gl_area.connect_render(move |area, _gl_ctx| {
                 if let Ok(mut guard) = emp.try_borrow_mut() {
                     if let Some(ref mut player) = *guard {
@@ -223,10 +252,16 @@ impl PlayerView {
                             if !logged_render_err.replace(true) {
                                 let msg = format!("libmpv OpenGL render failed: {e}");
                                 eprintln!("{msg}");
-                                log(LogSubsystem::Mpv, LogLevel::Error, msg);
+                                log(LogSubsystem::Mpv, LogLevel::Error, msg.clone());
+                                if let Some(b) = bw.upgrade() {
+                                    b.set_title(&msg);
+                                    b.set_revealed(true);
+                                }
                             }
-                        } else {
-                            logged_render_err.set(false);
+                        } else if logged_render_err.replace(false) {
+                            if let Some(b) = bw.upgrade() {
+                                b.set_revealed(false);
+                            }
                         }
                     }
                 }
@@ -245,6 +280,15 @@ impl PlayerView {
         }
 
         stage_overlay.set_child(Some(&gl_area));
+
+        let banner_wrap = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .halign(gtk4::Align::Fill)
+            .valign(gtk4::Align::Start)
+            .margin_top(58)
+            .build();
+        banner_wrap.append(&gl_error_banner);
+        stage_overlay.add_overlay(&banner_wrap);
 
         // Center Buffering Spinner
         let buffering_spinner = adw::Spinner::builder()
@@ -309,13 +353,39 @@ impl PlayerView {
 
         let spacer = gtk4::Box::builder().hexpand(true).build();
 
-        let panic_chip_btn = gtk4::Button::builder()
-            .icon_name("funsync-panic-symbolic")
-            .label("PANIC ACTIVE")
-            .tooltip_text("Click or Shift+Esc / X to resume")
-            .visible(false)
-            .build();
+        let panic_chip_btn =
+            crate::ui::theme::icon_label_button("funsync-panic-symbolic", "PANIC ACTIVE");
+        panic_chip_btn.set_tooltip_text(Some("Click or Shift+Esc / X to resume"));
+        panic_chip_btn.set_visible(false);
+        panic_chip_btn.set_halign(gtk4::Align::End);
+        panic_chip_btn.set_valign(gtk4::Align::Start);
+        panic_chip_btn.set_margin_top(78);
+        panic_chip_btn.set_margin_end(22);
         panic_chip_btn.add_css_class("panic-active-button");
+
+        let orgasm_chip_btn =
+            crate::ui::theme::icon_label_button("funsync-haptic-symbolic", "ORGASM MAX");
+        orgasm_chip_btn.set_tooltip_text(Some("Orgasm Mode active — click to stop"));
+        orgasm_chip_btn.set_visible(false);
+        orgasm_chip_btn.set_halign(gtk4::Align::End);
+        orgasm_chip_btn.set_valign(gtk4::Align::Start);
+        orgasm_chip_btn.set_margin_top(78);
+        orgasm_chip_btn.set_margin_end(22);
+        orgasm_chip_btn.add_css_class("orgasm-active-button");
+
+        let haptic_mute_chip = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(6)
+            .halign(gtk4::Align::End)
+            .valign(gtk4::Align::Start)
+            .margin_top(78)
+            .margin_end(22)
+            .visible(false)
+            .can_target(false)
+            .build();
+        haptic_mute_chip.add_css_class("haptic-mute-pill");
+        haptic_mute_chip.append(&gtk4::Image::from_icon_name("audio-volume-muted-symbolic"));
+        haptic_mute_chip.append(&gtk4::Label::new(Some("HAPTICS MUTED")));
 
         let intiface_dot = gtk4::Label::builder()
             .label("• Offline")
@@ -323,6 +393,19 @@ impl PlayerView {
             .margin_end(4)
             .build();
         intiface_dot.add_css_class("dim-caption");
+
+        let orgasm_btn = gtk4::ToggleButton::builder()
+            .valign(gtk4::Align::Center)
+            .tooltip_text("Orgasm Mode — Crank all haptics to max")
+            .build();
+        let orgasm_btn_inner = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(5)
+            .build();
+        orgasm_btn_inner.append(&gtk4::Image::from_icon_name("funsync-haptic-symbolic"));
+        orgasm_btn_inner.append(&gtk4::Label::new(Some("Orgasm")));
+        orgasm_btn.set_child(Some(&orgasm_btn_inner));
+        orgasm_btn.add_css_class("orgasm-osd-btn");
 
         let haptics_btn = gtk4::Button::builder()
             .icon_name("funsync-haptic-symbolic")
@@ -370,8 +453,8 @@ impl PlayerView {
         top_bar.append(&title_label);
         top_bar.append(&script_pill);
         top_bar.append(&spacer);
-        top_bar.append(&panic_chip_btn);
         top_bar.append(&intiface_dot);
+        top_bar.append(&orgasm_btn);
         top_bar.append(&haptics_btn);
         top_bar.append(&picture_btn);
         top_bar.append(&queue_btn);
@@ -390,6 +473,10 @@ impl PlayerView {
         let top_motion = gtk4::EventControllerMotion::new();
         top_bar.add_controller(top_motion.clone());
         stage_overlay.add_overlay(&top_revealer);
+        // Keep Emergency Panic, Orgasm Mode & Haptic Mute pills permanently visible above stage even when top OSD hides
+        stage_overlay.add_overlay(&panic_chip_btn);
+        stage_overlay.add_overlay(&orgasm_chip_btn);
+        stage_overlay.add_overlay(&haptic_mute_chip);
 
         // ===== BOTTOM FLOATING OSD CAPSULE =====
         let capsule = gtk4::Box::builder()
@@ -540,7 +627,9 @@ impl PlayerView {
 
         let view = Rc::new(Self {
             split_view,
+            stage_overlay,
             gl_area,
+            gl_error_banner,
             buffering_spinner,
             hud_revealer,
             hud_label,
@@ -549,7 +638,10 @@ impl PlayerView {
             title_label,
             script_pill,
             intiface_dot,
+            orgasm_btn,
             panic_chip_btn,
+            orgasm_chip_btn,
+            haptic_mute_chip,
             bottom_revealer,
             bottom_motion,
             timeline,
@@ -559,6 +651,7 @@ impl PlayerView {
             volume_scale,
             speed_btn,
             tracks_btn,
+            tracks_popover: RefCell::new(None),
             fullscreen_btn,
             audio_tracks_box,
             sub_tracks_box,
@@ -575,21 +668,19 @@ impl PlayerView {
             on_event,
             current_pos_secs: Cell::new(0.0),
             current_dur_secs: Cell::new(0.0),
-            last_tracks_sig: RefCell::new((
-                Vec::new(),
-                0.0,
-                0.0,
-                initial_cfg.aspect_ratio,
-            )),
+            last_tracks_rev: Cell::new(None),
+            last_delays: Cell::new((0.0, 0.0)),
             last_cursor_hidden: Cell::new(false),
             last_title: RefCell::new(String::new()),
             last_script_sig: RefCell::new((false, None)),
             last_panic: Cell::new(None),
+            last_orgasm: Cell::new(None),
+            last_haptic_muted: Cell::new(None),
             last_intiface_sig: Cell::new(None),
             last_paused: Cell::new(None),
-            last_time_text: RefCell::new(String::new()),
+            last_time_secs: Cell::new(None),
             last_mute_icon: Cell::new(""),
-            last_speed_text: RefCell::new(String::new()),
+            last_speed_q: Cell::new(None),
             last_fullscreen: Cell::new(None),
             last_repeat_text: Cell::new(""),
             last_buffering: Cell::new(None),
@@ -649,6 +740,7 @@ impl PlayerView {
         self.osd.borrow_mut().reset_pointer_state();
         self.context_menu_open.set(false);
         if self.last_cursor_hidden.replace(false) {
+            self.stage_overlay.set_cursor_from_name(None);
             self.gl_area.set_cursor_from_name(None);
         }
     }
@@ -674,6 +766,118 @@ impl PlayerView {
         self.gl_area.queue_render();
     }
 
+    pub fn gl_area(&self) -> &gtk4::GLArea {
+        &self.gl_area
+    }
+
+    pub fn gl_error_banner_revealed(&self) -> bool {
+        self.gl_error_banner.is_revealed()
+    }
+
+    pub fn title_text(&self) -> String {
+        self.title_label.text().to_string()
+    }
+
+    pub fn time_text(&self) -> String {
+        self.time_label.text().to_string()
+    }
+
+    pub fn script_pill_visible(&self) -> bool {
+        self.script_pill.is_visible()
+    }
+
+    pub fn intiface_dot_text(&self) -> String {
+        self.intiface_dot.text().to_string()
+    }
+
+    pub fn panic_chip_btn(&self) -> &gtk4::Button {
+        &self.panic_chip_btn
+    }
+
+    pub fn panic_chip_visible(&self) -> bool {
+        self.panic_chip_btn.is_visible()
+    }
+
+    pub fn haptic_mute_chip_visible(&self) -> bool {
+        self.haptic_mute_chip.is_visible()
+    }
+
+    pub fn orgasm_btn(&self) -> &gtk4::ToggleButton {
+        &self.orgasm_btn
+    }
+
+    pub fn orgasm_chip_visible(&self) -> bool {
+        self.orgasm_chip_btn.is_visible()
+    }
+
+    pub fn hud_text(&self) -> String {
+        self.hud_label.text().to_string()
+    }
+
+    pub fn hud_revealed(&self) -> bool {
+        self.hud_revealer.reveals_child()
+    }
+
+    pub fn top_osd_revealed(&self) -> bool {
+        self.top_revealer.reveals_child()
+    }
+
+    pub fn bottom_osd_revealed(&self) -> bool {
+        self.bottom_revealer.reveals_child()
+    }
+
+    pub fn play_btn(&self) -> &gtk4::Button {
+        &self.play_btn
+    }
+
+    pub fn fullscreen_btn(&self) -> &gtk4::Button {
+        &self.fullscreen_btn
+    }
+
+    pub fn mute_btn(&self) -> &gtk4::Button {
+        &self.mute_btn
+    }
+
+    pub fn volume_scale(&self) -> &gtk4::Scale {
+        &self.volume_scale
+    }
+
+    pub fn speed_btn(&self) -> &gtk4::MenuButton {
+        &self.speed_btn
+    }
+
+    pub fn tracks_btn(&self) -> &gtk4::MenuButton {
+        &self.tracks_btn
+    }
+
+    pub fn timeline(&self) -> &Rc<TimelineWidget> {
+        &self.timeline
+    }
+
+    pub fn audio_delay_text(&self) -> String {
+        self.audio_delay_label.text().to_string()
+    }
+
+    pub fn sub_delay_text(&self) -> String {
+        self.sub_delay_label.text().to_string()
+    }
+
+    pub fn repeat_item_btn(&self) -> &gtk4::Button {
+        &self.repeat_item_btn
+    }
+
+    pub fn shuffle_item_btn(&self) -> &gtk4::ToggleButton {
+        &self.shuffle_item_btn
+    }
+
+    pub fn audio_tracks_box(&self) -> &gtk4::Box {
+        &self.audio_tracks_box
+    }
+
+    pub fn sub_tracks_box(&self) -> &gtk4::Box {
+        &self.sub_tracks_box
+    }
+
     fn emit(&self, ev: PlayerEvent) {
         if self.sync_guard.get() {
             return;
@@ -694,9 +898,12 @@ impl PlayerView {
             .build();
         let pop = gtk4::Popover::builder().child(&vbox).build();
         for spd in [0.5_f64, 0.75, 1.0, 1.25, 1.5, 2.0] {
-            let btn = gtk4::Button::builder()
-                .label(format!("{spd:.2}×"))
-                .build();
+            let label = if (spd - 1.0).abs() < 0.01 {
+                "1.00× (Reset)".to_string()
+            } else {
+                format!("{spd:.2}×")
+            };
+            let btn = gtk4::Button::builder().label(label).build();
             btn.add_css_class("flat");
             let p = pop.clone();
             let weak = Rc::downgrade(self);
@@ -781,15 +988,20 @@ impl PlayerView {
 
         let a_delay_row = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Horizontal)
-            .spacing(6)
+            .spacing(4)
             .build();
         a_delay_row.append(&gtk4::Label::builder().label("Audio Delay").hexpand(true).halign(gtk4::Align::Start).build());
         let a_minus = gtk4::Button::with_label("-50ms");
         a_minus.add_css_class("flat");
+        let a_reset = gtk4::Button::builder()
+            .child(&self.audio_delay_label)
+            .tooltip_text("Click to reset audio delay to 0 ms")
+            .build();
+        a_reset.add_css_class("flat");
         let a_plus = gtk4::Button::with_label("+50ms");
         a_plus.add_css_class("flat");
         a_delay_row.append(&a_minus);
-        a_delay_row.append(&self.audio_delay_label);
+        a_delay_row.append(&a_reset);
         a_delay_row.append(&a_plus);
         vbox.append(&a_delay_row);
 
@@ -816,15 +1028,20 @@ impl PlayerView {
 
         let s_delay_row = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Horizontal)
-            .spacing(6)
+            .spacing(4)
             .build();
         s_delay_row.append(&gtk4::Label::builder().label("Subtitle Delay").hexpand(true).halign(gtk4::Align::Start).build());
         let s_minus = gtk4::Button::with_label("-100ms");
         s_minus.add_css_class("flat");
+        let s_reset = gtk4::Button::builder()
+            .child(&self.sub_delay_label)
+            .tooltip_text("Click to reset subtitle delay to 0 ms")
+            .build();
+        s_reset.add_css_class("flat");
         let s_plus = gtk4::Button::with_label("+100ms");
         s_plus.add_css_class("flat");
         s_delay_row.append(&s_minus);
-        s_delay_row.append(&self.sub_delay_label);
+        s_delay_row.append(&s_reset);
         s_delay_row.append(&s_plus);
         vbox.append(&s_delay_row);
 
@@ -838,6 +1055,7 @@ impl PlayerView {
             }
         });
         self.tracks_btn.set_popover(Some(&pop));
+        *self.tracks_popover.borrow_mut() = Some(pop);
 
         let bind_click = |btn: &gtk4::Button, ev: PlayerEvent| {
             let w = Rc::downgrade(self);
@@ -860,34 +1078,45 @@ impl PlayerView {
             }
         });
 
-        let w = Rc::downgrade(self);
-        a_minus.connect_clicked(move |_| {
-            if let Some(this) = w.upgrade() {
-                let cur = this.last_tracks_sig.borrow().1;
-                this.emit(PlayerEvent::SetAudioDelay(cur - 0.05));
+        let apply_audio_delay = |delta_opt: Option<f64>| {
+            let w = Rc::downgrade(self);
+            move |_: &gtk4::Button| {
+                if let Some(this) = w.upgrade() {
+                    let (cur_a, cur_s) = this.last_delays.get();
+                    let next = match delta_opt {
+                        Some(d) => ((cur_a + d) * 1000.0).round() / 1000.0,
+                        None => 0.0,
+                    };
+                    this.last_delays.set((next, cur_s));
+                    this.audio_delay_label
+                        .set_text(&format!("{:+.0} ms", next * 1000.0));
+                    this.emit(PlayerEvent::SetAudioDelay(next));
+                }
             }
-        });
-        let w = Rc::downgrade(self);
-        a_plus.connect_clicked(move |_| {
-            if let Some(this) = w.upgrade() {
-                let cur = this.last_tracks_sig.borrow().1;
-                this.emit(PlayerEvent::SetAudioDelay(cur + 0.05));
+        };
+        a_minus.connect_clicked(apply_audio_delay(Some(-0.05)));
+        a_plus.connect_clicked(apply_audio_delay(Some(0.05)));
+        a_reset.connect_clicked(apply_audio_delay(None));
+
+        let apply_sub_delay = |delta_opt: Option<f64>| {
+            let w = Rc::downgrade(self);
+            move |_: &gtk4::Button| {
+                if let Some(this) = w.upgrade() {
+                    let (cur_a, cur_s) = this.last_delays.get();
+                    let next = match delta_opt {
+                        Some(d) => ((cur_s + d) * 1000.0).round() / 1000.0,
+                        None => 0.0,
+                    };
+                    this.last_delays.set((cur_a, next));
+                    this.sub_delay_label
+                        .set_text(&format!("{:+.0} ms", next * 1000.0));
+                    this.emit(PlayerEvent::SetSubtitleDelay(next));
+                }
             }
-        });
-        let w = Rc::downgrade(self);
-        s_minus.connect_clicked(move |_| {
-            if let Some(this) = w.upgrade() {
-                let cur = this.last_tracks_sig.borrow().2;
-                this.emit(PlayerEvent::SetSubtitleDelay(cur - 0.1));
-            }
-        });
-        let w = Rc::downgrade(self);
-        s_plus.connect_clicked(move |_| {
-            if let Some(this) = w.upgrade() {
-                let cur = this.last_tracks_sig.borrow().2;
-                this.emit(PlayerEvent::SetSubtitleDelay(cur + 0.1));
-            }
-        });
+        };
+        s_minus.connect_clicked(apply_sub_delay(Some(-0.1)));
+        s_plus.connect_clicked(apply_sub_delay(Some(0.1)));
+        s_reset.connect_clicked(apply_sub_delay(None));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -914,6 +1143,14 @@ impl PlayerView {
             });
         };
 
+        let w = Rc::downgrade(self);
+        self.gl_error_banner.connect_button_clicked(move |b| {
+            b.set_revealed(false);
+            if let Some(this) = w.upgrade() {
+                this.emit(PlayerEvent::OpenSettings);
+            }
+        });
+
         bind_simple(&back_btn, PlayerEvent::BackToLibrary);
         bind_simple(&self.play_btn, PlayerEvent::TogglePause);
         bind_simple(&prev_btn, PlayerEvent::PrevTrack);
@@ -924,6 +1161,15 @@ impl PlayerView {
         bind_simple(&palette_btn, PlayerEvent::OpenCommandPalette);
         bind_simple(&settings_btn, PlayerEvent::OpenSettings);
         bind_simple(&self.panic_chip_btn, PlayerEvent::TogglePanic);
+        bind_simple(&self.orgasm_chip_btn, PlayerEvent::ToggleOrgasm);
+
+        let w = Rc::downgrade(self);
+        self.orgasm_btn.connect_toggled(move |_| {
+            if let Some(this) = w.upgrade() {
+                this.record_activity();
+                this.emit(PlayerEvent::ToggleOrgasm);
+            }
+        });
 
         let w = Rc::downgrade(self);
         haptics_btn.connect_clicked(move |_| {
@@ -971,10 +1217,11 @@ impl PlayerView {
                     TimelineAction::ScrubStarted(secs)
                     | TimelineAction::ScrubMoved(secs)
                     | TimelineAction::ScrubEnded(secs) => {
-                        let txt = format!("{} / {}", format_time(secs), format_time(dur));
-                        if *this.last_time_text.borrow() != txt {
+                        let key = (secs.max(0.0).floor() as u64, dur.max(0.0).floor() as u64);
+                        if this.last_time_secs.get() != Some(key) {
+                            this.last_time_secs.set(Some(key));
+                            let txt = format!("{} / {}", format_time(secs), format_time(dur));
                             this.time_label.set_text(&txt);
-                            *this.last_time_text.borrow_mut() = txt;
                         }
                         let ev = match act {
                             TimelineAction::ScrubStarted(s) => PlayerEvent::ScrubStarted(s),
@@ -1004,8 +1251,9 @@ impl PlayerView {
     }
 
     fn setup_stage_gestures(self: &Rc<Self>) {
-        // Motion tracking for OSD wake-up
+        // Motion tracking for OSD wake-up attached at stage_overlay root so margins/overlays never drop events
         let motion = gtk4::EventControllerMotion::new();
+        motion.set_propagation_phase(gtk4::PropagationPhase::Capture);
         {
             let w = Rc::downgrade(self);
             motion.connect_enter(move |_, x, y| {
@@ -1030,7 +1278,7 @@ impl PlayerView {
                 }
             });
         }
-        self.gl_area.add_controller(motion);
+        self.stage_overlay.add_controller(motion);
 
         // Scroll wheel volume adjustment over video stage
         let scroll =
@@ -1041,6 +1289,9 @@ impl PlayerView {
                 this.record_activity();
                 let delta = -dy * 5.0;
                 let next_vol = (this.volume_scale.value() + delta).clamp(0.0, 100.0);
+                let prev_guard = this.sync_guard.replace(true);
+                this.volume_scale.set_value(next_vol);
+                this.sync_guard.set(prev_guard);
                 this.emit(PlayerEvent::SetVolume(next_vol));
                 this.show_hud(format!("Volume {:.0}%", next_vol));
                 return glib::Propagation::Stop;
@@ -1049,7 +1300,7 @@ impl PlayerView {
         });
         self.gl_area.add_controller(scroll);
 
-        // Left-click (single = Play/Pause after double-click grace delay, double = Fullscreen)
+        // Left-click (single = Play/Pause after snappy double-click grace delay, double = Fullscreen)
         let lclick = gtk4::GestureClick::builder().button(1).build();
         let click_seq = Rc::new(Cell::new(0_u64));
         let w = Rc::downgrade(self);
@@ -1058,7 +1309,7 @@ impl PlayerView {
                 return;
             };
             this.record_activity();
-            if n_press >= 2 {
+            if n_press == 2 {
                 click_seq.set(click_seq.get().wrapping_add(1));
                 this.emit(PlayerEvent::ToggleFullscreen);
             } else if n_press == 1 {
@@ -1066,13 +1317,15 @@ impl PlayerView {
                 click_seq.set(seq);
                 let seq_ref = click_seq.clone();
                 let w2 = Rc::downgrade(&this);
-                glib::timeout_add_local_once(Duration::from_millis(210), move || {
+                glib::timeout_add_local_once(Duration::from_millis(150), move || {
                     if seq_ref.get() == seq {
                         if let Some(this2) = w2.upgrade() {
                             this2.emit(PlayerEvent::TogglePause);
                         }
                     }
                 });
+            } else {
+                click_seq.set(click_seq.get().wrapping_add(1));
             }
         });
         self.gl_area.add_controller(lclick);
@@ -1167,11 +1420,13 @@ impl PlayerView {
         intiface: &IntifaceState,
         metrics: &LivePlaybackMetrics,
         is_panic: bool,
+        is_haptic_muted: bool,
+        is_orgasm_mode: bool,
         is_fullscreen: bool,
     ) {
         self.sync_guard.set(true);
 
-        let (pos, dur, paused, buffering, speed, volume, tracks, a_delay, s_delay) =
+        let (pos, dur, paused, buffering, speed, volume, tracks, tracks_rev, a_delay, s_delay) =
             if let Some(s) = snapshot {
                 (
                     s.position_secs,
@@ -1181,11 +1436,12 @@ impl PlayerView {
                     s.speed,
                     s.volume,
                     s.tracks.as_slice(),
+                    s.tracks_revision,
                     s.audio_delay,
                     s.subtitle_delay,
                 )
             } else {
-                (0.0, 0.0, true, false, 1.0, cfg.volume, &[][..], 0.0, 0.0)
+                (0.0, 0.0, true, false, 1.0, cfg.volume, &[][..], 0, 0.0, 0.0)
             };
 
         self.current_pos_secs.set(pos);
@@ -1224,6 +1480,21 @@ impl PlayerView {
             self.panic_chip_btn.set_visible(is_panic);
             self.last_panic.set(Some(is_panic));
         }
+        let show_mute_chip = is_haptic_muted && !is_panic;
+        if self.last_haptic_muted.get() != Some(show_mute_chip) {
+            self.haptic_mute_chip.set_visible(show_mute_chip);
+            self.last_haptic_muted.set(Some(show_mute_chip));
+        }
+        if self.last_orgasm.get() != Some(is_orgasm_mode) {
+            self.last_orgasm.set(Some(is_orgasm_mode));
+            if self.orgasm_btn.is_active() != is_orgasm_mode {
+                self.orgasm_btn.set_active(is_orgasm_mode);
+            }
+        }
+        let show_orgasm_chip = is_orgasm_mode && !is_panic && !is_haptic_muted;
+        if self.orgasm_chip_btn.is_visible() != show_orgasm_chip {
+            self.orgasm_chip_btn.set_visible(show_orgasm_chip);
+        }
         let intiface_sig = (intiface.connected, intiface.devices.len());
         if self.last_intiface_sig.get() != Some(intiface_sig) {
             if intiface.connected {
@@ -1249,10 +1520,11 @@ impl PlayerView {
             self.last_paused.set(Some(paused));
         }
         if !self.timeline.is_dragging() {
-            let time_text = format!("{} / {}", format_time(pos), format_time(dur));
-            if *self.last_time_text.borrow() != time_text {
+            let key = (pos.max(0.0).floor() as u64, dur.max(0.0).floor() as u64);
+            if self.last_time_secs.get() != Some(key) {
+                self.last_time_secs.set(Some(key));
+                let time_text = format!("{} / {}", format_time(pos), format_time(dur));
                 self.time_label.set_text(&time_text);
-                *self.last_time_text.borrow_mut() = time_text;
             }
         }
 
@@ -1272,10 +1544,11 @@ impl PlayerView {
             self.volume_scale.set_value(volume);
             self.sync_guard.set(prev_guard);
         }
-        let speed_text = format!("{speed:.2}×");
-        if *self.last_speed_text.borrow() != speed_text {
+        let speed_q = (speed * 100.0).round() as i64;
+        if self.last_speed_q.get() != Some(speed_q) {
+            self.last_speed_q.set(Some(speed_q));
+            let speed_text = format!("{speed:.2}×");
             self.speed_btn.set_label(&speed_text);
-            *self.last_speed_text.borrow_mut() = speed_text;
         }
         if self.last_fullscreen.get() != Some(is_fullscreen) {
             self.fullscreen_btn.set_icon_name(if is_fullscreen {
@@ -1364,30 +1637,24 @@ impl PlayerView {
             }
             if self.last_cursor_hidden.get() != vis.hide_cursor {
                 self.last_cursor_hidden.set(vis.hide_cursor);
-                self.gl_area.set_cursor_from_name(if vis.hide_cursor {
-                    Some("none")
-                } else {
-                    None
-                });
+                let cursor_name = if vis.hide_cursor { Some("none") } else { None };
+                self.stage_overlay.set_cursor_from_name(cursor_name);
+                self.gl_area.set_cursor_from_name(cursor_name);
             }
         }
 
-        // Tracks & delays inside Unified Popover (diff-gated)
-        let tracks_sig = (
-            tracks
-                .iter()
-                .map(|t| (t.id, t.display_name(), t.is_selected))
-                .collect::<Vec<_>>(),
-            a_delay,
-            s_delay,
-            cfg.aspect_ratio,
-        );
-        if *self.last_tracks_sig.borrow() != tracks_sig {
-            *self.last_tracks_sig.borrow_mut() = tracks_sig;
+        // Delays & Track Menu (independently diff-gated by value / tracks_revision)
+        let (prev_a, prev_s) = self.last_delays.get();
+        if (prev_a - a_delay).abs() > 0.001 || (prev_s - s_delay).abs() > 0.001 {
+            self.last_delays.set((a_delay, s_delay));
             self.audio_delay_label
                 .set_text(&format!("{:+.0} ms", a_delay * 1000.0));
             self.sub_delay_label
                 .set_text(&format!("{:+.0} ms", s_delay * 1000.0));
+        }
+
+        if self.last_tracks_rev.get() != Some(tracks_rev) {
+            self.last_tracks_rev.set(Some(tracks_rev));
             self.rebuild_track_lists(tracks);
         }
 
@@ -1402,6 +1669,36 @@ impl PlayerView {
             self.sub_tracks_box.remove(&c);
         }
 
+        let build_btn = |title: &str, selected: bool, ev: PlayerEvent| -> gtk4::Button {
+            let row_box = gtk4::Box::builder()
+                .orientation(gtk4::Orientation::Horizontal)
+                .spacing(8)
+                .build();
+            let check = gtk4::Image::from_icon_name("object-select-symbolic");
+            check.set_opacity(if selected { 1.0 } else { 0.0 });
+            let lbl = gtk4::Label::builder()
+                .label(title)
+                .halign(gtk4::Align::Start)
+                .hexpand(true)
+                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                .build();
+            row_box.append(&check);
+            row_box.append(&lbl);
+            let btn = gtk4::Button::builder().child(&row_box).build();
+            btn.add_css_class("flat");
+            let w = Rc::downgrade(self);
+            let pop_opt = self.tracks_popover.borrow().clone();
+            btn.connect_clicked(move |_| {
+                if let Some(ref p) = pop_opt {
+                    p.popdown();
+                }
+                if let Some(this) = w.upgrade() {
+                    this.emit(ev.clone());
+                }
+            });
+            btn
+        };
+
         let audio: Vec<&MediaTrack> = tracks.iter().filter(|t| t.track_type == "audio").collect();
         if audio.is_empty() {
             let lbl = gtk4::Label::builder()
@@ -1412,55 +1709,26 @@ impl PlayerView {
             self.audio_tracks_box.append(&lbl);
         } else {
             for t in audio {
-                let prefix = if t.is_selected { "✔ " } else { "" };
-                let lbl = gtk4::Label::builder()
-                    .label(format!("{prefix}{}", t.display_name()))
-                    .halign(gtk4::Align::Start)
-                    .ellipsize(gtk4::pango::EllipsizeMode::End)
-                    .build();
-                let btn = gtk4::Button::builder().child(&lbl).build();
-                btn.add_css_class("flat");
-                let tid = t.id;
-                let w = Rc::downgrade(self);
-                btn.connect_clicked(move |_| {
-                    if let Some(this) = w.upgrade() {
-                        this.emit(PlayerEvent::SelectAudioTrack(tid));
-                    }
-                });
+                let btn = build_btn(
+                    &t.display_name(),
+                    t.is_selected,
+                    PlayerEvent::SelectAudioTrack(t.id),
+                );
                 self.audio_tracks_box.append(&btn);
             }
         }
 
         let subs: Vec<&MediaTrack> = tracks.iter().filter(|t| t.track_type == "sub").collect();
         let none_selected = subs.iter().all(|t| !t.is_selected);
-        let off_btn = gtk4::Button::builder()
-            .label(if none_selected { "✔ Off" } else { "Off" })
-            .build();
-        off_btn.add_css_class("flat");
-        let w = Rc::downgrade(self);
-        off_btn.connect_clicked(move |_| {
-            if let Some(this) = w.upgrade() {
-                this.emit(PlayerEvent::DisableSubtitles);
-            }
-        });
+        let off_btn = build_btn("Off", none_selected, PlayerEvent::DisableSubtitles);
         self.sub_tracks_box.append(&off_btn);
 
         for t in subs {
-            let prefix = if t.is_selected { "✔ " } else { "" };
-            let lbl = gtk4::Label::builder()
-                .label(format!("{prefix}{}", t.display_name()))
-                .halign(gtk4::Align::Start)
-                .ellipsize(gtk4::pango::EllipsizeMode::End)
-                .build();
-            let btn = gtk4::Button::builder().child(&lbl).build();
-            btn.add_css_class("flat");
-            let tid = t.id;
-            let w = Rc::downgrade(self);
-            btn.connect_clicked(move |_| {
-                if let Some(this) = w.upgrade() {
-                    this.emit(PlayerEvent::SelectSubtitleTrack(tid));
-                }
-            });
+            let btn = build_btn(
+                &t.display_name(),
+                t.is_selected,
+                PlayerEvent::SelectSubtitleTrack(t.id),
+            );
             self.sub_tracks_box.append(&btn);
         }
     }
