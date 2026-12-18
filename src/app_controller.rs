@@ -1,5 +1,7 @@
 use crate::ai_generator::AiJobResult;
-use crate::config::{AppConfig, PlaybackRepeatMode, PlaybackResumeEntry, SortOption};
+use crate::config::{
+    AppConfig, PlaybackRepeatMode, PlaybackResumeEntry, SortOption, RESUME_MIN_POSITION_SECS,
+};
 use crate::library::{LibraryManager, MediaItem};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -122,14 +124,14 @@ pub fn pick_next_playlist_index(
     }
 }
 
-/// Builds a collision-resistant screenshot output path in the user's Pictures or Videos folder.
+/// Builds a collision-resistant screenshot output path in the user's Pictures folder
+/// without blocking to create directories (call `ensure_parent_dir` when writing).
 pub fn build_screenshot_path(video_path: Option<&Path>) -> PathBuf {
     let base_dir = directories::UserDirs::new()
         .and_then(|u| u.picture_dir().map(|p| p.to_path_buf()))
         .or_else(|| directories::UserDirs::new().map(|u| u.home_dir().join("Pictures")))
         .unwrap_or_else(std::env::temp_dir)
         .join("FunSync Screenshots");
-    let _ = std::fs::create_dir_all(&base_dir);
 
     let stem = video_path
         .and_then(|p| p.file_stem())
@@ -143,6 +145,13 @@ pub fn build_screenshot_path(video_path: Option<&Path>) -> PathBuf {
         .unwrap_or(0);
 
     base_dir.join(format!("{stem}_{millis}.png"))
+}
+
+#[allow(dead_code)]
+pub fn ensure_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
 }
 
 /// Filters and sorts media items according to search query, script filter pill, and sort option.
@@ -227,7 +236,7 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
-/// Updates resume history for `path` if position exceeds 5s; clears it once playback reaches >= 97%.
+/// Updates resume history for `path` if position exceeds `RESUME_MIN_POSITION_SECS`; clears it once playback reaches >= 97%.
 pub fn update_resume_position(config: &mut AppConfig, path: &Path, pos_secs: f64, dur_secs: f64) {
     if !config.remember_playback_position || dur_secs <= 1.0 {
         return;
@@ -237,7 +246,7 @@ pub fn update_resume_position(config: &mut AppConfig, path: &Path, pos_secs: f64
         config.resume_history.remove(path);
         return;
     }
-    if pos_secs < 5.0 {
+    if pos_secs < RESUME_MIN_POSITION_SECS {
         return;
     }
     let now = SystemTime::now()
@@ -253,6 +262,7 @@ pub fn update_resume_position(config: &mut AppConfig, path: &Path, pos_secs: f64
             last_played_timestamp: now,
         },
     );
+    config.prune_history();
 }
 
 /// Resolves media items for the "Continue Watching" Home shelf, newest-played first.
@@ -264,7 +274,11 @@ pub fn build_continue_watching_items(
     let mut entries: Vec<PlaybackResumeEntry> = config
         .resume_history
         .values()
-        .filter(|e| e.duration_secs > 1.0 && (e.position_secs / e.duration_secs) < 0.97 && e.path.exists())
+        .filter(|e| {
+            e.duration_secs > 1.0
+                && e.position_secs >= RESUME_MIN_POSITION_SECS
+                && (e.position_secs / e.duration_secs) < 0.97
+        })
         .cloned()
         .collect();
     entries.sort_by_key(|a| std::cmp::Reverse(a.last_played_timestamp));
@@ -367,5 +381,19 @@ mod tests {
 
         assert_eq!(format_total_duration(5400.0), "1h 30m");
         assert_eq!(format_file_size(1_572_864), "1.5 MB");
+    }
+
+    #[test]
+    fn test_update_resume_position_unified_threshold() {
+        let mut cfg = AppConfig::default();
+        let clip = PathBuf::from("/videos/test.mp4");
+        update_resume_position(&mut cfg, &clip, 1.5, 120.0);
+        assert!(!cfg.resume_history.contains_key(&clip));
+
+        update_resume_position(&mut cfg, &clip, 2.5, 120.0);
+        assert!(cfg.resume_history.contains_key(&clip));
+
+        update_resume_position(&mut cfg, &clip, 118.0, 120.0);
+        assert!(!cfg.resume_history.contains_key(&clip));
     }
 }

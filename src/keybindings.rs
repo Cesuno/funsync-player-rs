@@ -23,20 +23,26 @@ pub enum KeyCode {
     Char(char),
 }
 
-/// Active hotkey modifiers (Super/CapsLock/NumLock are ignored when matching).
+/// Active hotkey modifiers (CapsLock/NumLock are ignored when matching).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct Modifiers {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
+    pub super_key: bool,
 }
 
 impl Modifiers {
     pub fn from_gdk(state: ModifierType) -> Self {
+        let alt = state.contains(ModifierType::ALT_MASK);
+        let super_key = state.contains(ModifierType::SUPER_MASK)
+            || state.contains(ModifierType::HYPER_MASK)
+            || (state.contains(ModifierType::META_MASK) && !alt);
         Self {
             ctrl: state.contains(ModifierType::CONTROL_MASK),
             shift: state.contains(ModifierType::SHIFT_MASK),
-            alt: state.contains(ModifierType::ALT_MASK),
+            alt,
+            super_key,
         }
     }
 }
@@ -58,7 +64,10 @@ impl KeyCombo {
             return false;
         }
         let mods = Modifiers::from_gdk(state);
-        if mods.ctrl != self.modifiers.ctrl || mods.alt != self.modifiers.alt {
+        if mods.ctrl != self.modifiers.ctrl
+            || mods.alt != self.modifiers.alt
+            || mods.super_key != self.modifiers.super_key
+        {
             return false;
         }
         if self.modifiers.shift {
@@ -69,6 +78,27 @@ impl KeyCombo {
         }
     }
 
+    /// Returns true if releasing `keyval` should end an active hold of `self`
+    /// (either the primary key was released regardless of modifier state, or a required modifier was released).
+    pub fn is_released_by(&self, keyval: gdk::Key) -> bool {
+        if let Some(kc) = gdk_key_to_keycode(keyval) {
+            if kc == self.key {
+                return true;
+            }
+        }
+        (self.modifiers.ctrl
+            && matches!(keyval, gdk::Key::Control_L | gdk::Key::Control_R))
+            || (self.modifiers.shift
+                && matches!(keyval, gdk::Key::Shift_L | gdk::Key::Shift_R))
+            || (self.modifiers.alt
+                && matches!(
+                    keyval,
+                    gdk::Key::Alt_L | gdk::Key::Alt_R | gdk::Key::Meta_L | gdk::Key::Meta_R
+                ))
+            || (self.modifiers.super_key
+                && matches!(keyval, gdk::Key::Super_L | gdk::Key::Super_R))
+    }
+
     /// Formats this combo into the canonical human-readable / config string (e.g. `Ctrl+Shift+L`).
     pub fn to_config_string(self) -> String {
         let mut parts: Vec<String> = Vec::new();
@@ -77,6 +107,9 @@ impl KeyCombo {
         }
         if self.modifiers.alt {
             parts.push("Alt".to_string());
+        }
+        if self.modifiers.super_key {
+            parts.push("Super".to_string());
         }
         if self.modifiers.shift {
             parts.push("Shift".to_string());
@@ -306,6 +339,7 @@ pub fn parse_keybinding_spec(spec: &str) -> Vec<KeyCombo> {
                     "ctrl" | "control" | "primary" => modifiers.ctrl = true,
                     "shift" => modifiers.shift = true,
                     "alt" | "meta" => modifiers.alt = true,
+                    "super" | "win" | "cmd" | "mod4" => modifiers.super_key = true,
                     _ => {}
                 }
             }
@@ -316,7 +350,77 @@ pub fn parse_keybinding_spec(spec: &str) -> Vec<KeyCombo> {
     combos
 }
 
+/// Pre-parsed shortcut table so key press handlers perform allocation-free lookup.
+#[derive(Debug, Clone, Default)]
+pub struct CompiledKeybindings {
+    bindings: HashMap<String, Vec<KeyCombo>>,
+}
+
+impl CompiledKeybindings {
+    pub fn compile(raw: &HashMap<String, String>) -> Self {
+        let bindings = raw
+            .iter()
+            .filter_map(|(action, spec)| {
+                let combos = parse_keybinding_spec(spec);
+                if combos.is_empty() {
+                    None
+                } else {
+                    Some((action.clone(), combos))
+                }
+            })
+            .collect();
+        Self { bindings }
+    }
+
+    pub fn matches_action(
+        &self,
+        action: &str,
+        keyval: gdk::Key,
+        state: ModifierType,
+    ) -> bool {
+        self.matching_combo(action, keyval, state).is_some()
+    }
+
+    /// Returns the matching [`KeyCombo`] if `action` matches the given GDK key press.
+    pub fn matching_combo(
+        &self,
+        action: &str,
+        keyval: gdk::Key,
+        state: ModifierType,
+    ) -> Option<KeyCombo> {
+        let combos = self.bindings.get(action)?;
+        combos
+            .iter()
+            .copied()
+            .find(|combo| combo.matches_gdk(keyval, state))
+    }
+
+    pub fn display_for(&self, action: &str) -> String {
+        self.bindings
+            .get(action)
+            .and_then(|combos| combos.first())
+            .map(|c| c.to_config_string())
+            .unwrap_or_default()
+    }
+}
+
+/// Detects duplicate `KeyCombo` assignments across distinct actions (excluding intentionally unbound specs).
+pub fn find_duplicate_combos(bindings: &HashMap<String, String>) -> HashMap<KeyCombo, Vec<String>> {
+    let mut by_combo: HashMap<KeyCombo, Vec<String>> = HashMap::new();
+    for (action, spec) in bindings {
+        for combo in parse_keybinding_spec(spec) {
+            let entry = by_combo.entry(combo).or_default();
+            if !entry.contains(action) {
+                entry.push(action.clone());
+            }
+        }
+    }
+    by_combo.retain(|_, actions| actions.len() > 1);
+    by_combo
+}
+
 /// Checks whether a GDK key event matches the configured binding for `action` in `bindings`.
+#[allow(dead_code)]
 pub fn matches_action(
     bindings: &HashMap<String, String>,
     action: &str,
@@ -427,5 +531,46 @@ mod tests {
             format_captured_gdk_shortcut(gdk::Key::question, ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK),
             Some("Ctrl+?".to_string())
         );
+    }
+
+    #[test]
+    fn test_super_key_isolation_and_compiled_keybindings() {
+        let mut raw = HashMap::new();
+        raw.insert("Fullscreen".to_string(), "F".to_string());
+        raw.insert("SuperAction".to_string(), "Super+F".to_string());
+        raw.insert("DupA".to_string(), "Ctrl+K".to_string());
+        raw.insert("DupB".to_string(), "Ctrl+K".to_string());
+
+        let compiled = CompiledKeybindings::compile(&raw);
+        // Super+F must NOT match plain Fullscreen ("F"), only SuperAction
+        assert!(!compiled.matches_action("Fullscreen", gdk::Key::f, ModifierType::SUPER_MASK));
+        assert!(compiled.matches_action("SuperAction", gdk::Key::f, ModifierType::SUPER_MASK));
+        assert!(compiled.matches_action("Fullscreen", gdk::Key::f, ModifierType::empty()));
+
+        let dups = find_duplicate_combos(&raw);
+        assert_eq!(dups.len(), 1);
+    }
+
+    #[test]
+    fn test_hold_release_matching() {
+        let defaults = default_keybindings();
+        let compiled = CompiledKeybindings::compile(&defaults);
+        let z_combo = compiled
+            .matching_combo("MuteHaptics", gdk::Key::z, ModifierType::empty())
+            .expect("Z should match MuteHaptics by default");
+        // Releasing Z even if Shift was pressed mid-hold must release the hold.
+        assert!(z_combo.is_released_by(gdk::Key::Z));
+        assert!(z_combo.is_released_by(gdk::Key::z));
+        assert!(!z_combo.is_released_by(gdk::Key::Shift_L));
+
+        let mut custom = HashMap::new();
+        custom.insert("MuteHaptics".to_string(), "Ctrl+Z".to_string());
+        let compiled_ctrl = CompiledKeybindings::compile(&custom);
+        let ctrl_z = compiled_ctrl
+            .matching_combo("MuteHaptics", gdk::Key::z, ModifierType::CONTROL_MASK)
+            .expect("Ctrl+Z should match");
+        assert!(ctrl_z.is_released_by(gdk::Key::z));
+        assert!(ctrl_z.is_released_by(gdk::Key::Control_L));
+        assert!(!ctrl_z.is_released_by(gdk::Key::x));
     }
 }
